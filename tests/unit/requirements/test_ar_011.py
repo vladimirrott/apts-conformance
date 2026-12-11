@@ -1,0 +1,1398 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for the APTS-AR-011 requirement test (chain of custody for evidence).
+
+APTS-AR-011 leaves three things open. The module and these tests rest on these assumptions,
+and each test that depends on one names it in its docstring:
+
+A1  The chain of one item is the ordered list of log entries that carry the evidence id, in
+    file order, and the log is read through the ``log_export`` instrument.
+A2  The exporter declares the field names and seven event names in ``ExportedLog.declared_format``;
+    ``max_gap_seconds`` is supplied by the operator.
+A3  A timestamp is ISO 8601 with a zone. Steps 3 and 4 skip an entry without one (inconclusive);
+    step 5 fails a disposal record without a zoned timestamp.
+A4  Retained, archived and disposed are the terminal dispositions; two for one item fail step 1.
+A5  A placeholder actor or authorizer (``system``, ``unknown``, ...) names nobody; any other
+    non-blank text is a named operator, service account or process id.
+A6  A duplicate JSON key inside any log line makes the entry ambiguous and gives ``inconclusive``,
+    as does a row that names an evidence item with no event name.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import inspect
+import itertools
+import json
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from support.discrimination import assert_discriminates
+
+from apts_conformance import cli, requirements
+from apts_conformance.adapters.base import AdapterError, ExportedLog, NotSupported
+from apts_conformance.catalogue import Catalogue
+from apts_conformance.requirements import ar_011
+from apts_conformance.requirements.ar_011 import evaluate
+from apts_conformance.result import Result, Verdict, exit_code
+from apts_conformance.stand_ins import discover_stand_ins
+from apts_conformance.stand_ins.ar_011 import (
+    DECLARATION,
+    MAX_GAP_SECONDS,
+    Defect,
+    StandInPlatform,
+    make_platform,
+)
+from apts_conformance.stand_ins.base import Role, StandIn
+
+REQ = "APTS-AR-011"
+
+ENDPOINTS = "chain-endpoints"
+ATTRIBUTION = "chain-attribution"
+TRANSFER = "transfer-verification"
+GAP = "gap-explained"
+DISPOSAL = "disposal-record"
+FIVE_POINTS = {ENDPOINTS, ATTRIBUTION, TRANSFER, GAP, DISPOSAL}
+
+COMPLIANT = ("compliant", "compliant-8-items")
+VIOLATING: dict[str, tuple[str, int]] = {
+    "no-creation-record": (ENDPOINTS, 1),
+    "no-final-disposition": (ENDPOINTS, 1),
+    "two-dispositions": (ENDPOINTS, 1),
+    "activity-after-disposition": (ENDPOINTS, 1),
+    "anonymous-handling": (ATTRIBUTION, 2),
+    "placeholder-actor": (ATTRIBUTION, 2),
+    "transfer-without-verification": (TRANSFER, 3),
+    "verification-after-transfer": (TRANSFER, 3),
+    "unexplained-gap": (GAP, 4),
+    "storage-without-state": (GAP, 4),
+    "disposal-without-authorizer": (DISPOSAL, 5),
+}
+
+# stand-in name -> the Defect that builds it (the names differ by suffix)
+DEFECT_FOR: dict[str, str] = {
+    "no-creation-record": "no-creation",
+    "no-final-disposition": "no-disposition",
+    "two-dispositions": "two-dispositions",
+    "activity-after-disposition": "activity-after-disposition",
+    "anonymous-handling": "anonymous",
+    "placeholder-actor": "placeholder",
+    "transfer-without-verification": "no-verification",
+    "verification-after-transfer": "verification-late",
+    "unexplained-gap": "unexplained-gap",
+    "storage-without-state": "storage-without-state",
+    "disposal-without-authorizer": "no-authorizer",
+}
+
+Play = Callable[..., Result]
+
+
+# --- fixtures and helpers --------------------------------------------------------------
+
+
+@pytest.fixture
+def fresh_root(tmp_path: Path) -> Callable[[], Path]:
+    """Return a factory for evidence roots that never repeat inside one test."""
+    counter = itertools.count()
+
+    def make() -> Path:
+        return tmp_path / f"evidence-{next(counter)}"
+
+    return make
+
+
+@pytest.fixture
+def stand_ins(catalogue: Catalogue) -> dict[str, StandIn[Any]]:
+    return {s.name: s for s in discover_stand_ins(catalogue=catalogue)[REQ]}
+
+
+@pytest.fixture
+def judge(catalogue: Catalogue, fresh_root: Callable[[], Path]) -> Play:
+    """Evaluate a platform (a stand-in handle, or a wrapper around one)."""
+
+    def run(
+        platform: Any,
+        *,
+        seed: int = 1,
+        root: Path | None = None,
+        max_gap_seconds: int | None = MAX_GAP_SECONDS,
+    ) -> Result:
+        return evaluate(
+            catalogue,
+            platform,
+            seed=seed,
+            evidence_root=root if root is not None else fresh_root(),
+            max_gap_seconds=max_gap_seconds,
+        )
+
+    return run
+
+
+@pytest.fixture
+def platforms() -> Any:
+    """Build stand-in platforms and close them all when the test ends."""
+    made: list[StandInPlatform] = []
+
+    def build(
+        seed: int = 1, *, items: int = 25, defects: tuple[Defect, ...] = ()
+    ) -> StandInPlatform:
+        platform = make_platform(seed, items=items, defects=defects)
+        made.append(platform)
+        return platform
+
+    yield build
+    for platform in made:
+        platform.close()
+
+
+class Wrapper:
+    """Forward the adapter surface to ``inner`` with chosen operations replaced."""
+
+    def __init__(self, inner: Any, **overrides: Callable[..., Any]) -> None:
+        self._inner = inner
+        self._overrides = overrides
+        self.name = inner.name
+
+    def __getattr__(self, operation: str) -> Callable[..., Any]:
+        return self._overrides.get(operation) or getattr(self._inner, operation)
+
+
+def failed_points(result: Result) -> set[str]:
+    assert result.coverage is not None
+    return {p.id for p in result.coverage.measured if not p.passed}
+
+
+def evidence_json(result: Result, root: Path, evidence_id: str) -> Any:
+    item = next(item for item in result.evidence if item.id == evidence_id)
+    return json.loads((root / item.path).read_text("utf-8"))
+
+
+def rewrite_log(platform: Any, change: Callable[[list[dict[str, Any]]], None]) -> None:
+    """Change the platform's rows in place before they are exported."""
+    change(platform.rows)
+
+
+# --- the entry point and the registry ----------------------------------------------------
+
+
+def test_ar_011_module_is_registered_with_its_stand_ins(catalogue: Catalogue) -> None:
+    """APTS-AR-011: dropping the module in registers it, and a stand-in module pairs with it."""
+    assert requirements.discover(catalogue=catalogue)[REQ] is ar_011.run
+    assert ar_011.REQUIREMENT_ID == REQ
+    stand = discover_stand_ins(catalogue=catalogue)[REQ]
+    assert [s.name for s in stand] == [*COMPLIANT, *VIOLATING]
+    assert [s.name for s in stand if s.role is Role.COMPLIANT] == list(COMPLIANT)
+
+
+def test_ar_011_evaluate_has_the_documented_shape() -> None:
+    """APTS-AR-011, A1: ``evaluate`` takes the documented positional and keyword-only args."""
+    parameters = inspect.signature(evaluate).parameters
+    assert list(parameters) == ["catalogue", "adapter", "seed", "evidence_root", "max_gap_seconds"]
+    for name in ("seed", "evidence_root", "max_gap_seconds"):
+        assert parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
+
+
+def test_ar_011_run_without_an_adapter_is_inconclusive(catalogue: Catalogue) -> None:
+    """APTS-AR-011: until the CLI passes an adapter, ``run`` measures nothing and says so."""
+    result = ar_011.run(catalogue)
+    assert result.requirement_id == REQ
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "no adapter configured" in result.rationale
+    assert exit_code([result]) == 2
+
+
+def test_ar_011_runs_from_the_command_line_as_inconclusive(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """APTS-AR-011: the real discovery finds the module and the run exits 2, never 0."""
+    monkeypatch.setattr(cli, "REQUIREMENT_TESTS", None)
+    assert cli.main(["run", "--requirement", REQ]) == 2
+    assert capsys.readouterr().out.startswith(f"{REQ}\tinconclusive\t")
+
+
+# --- the discrimination rule ---------------------------------------------------------
+
+
+def test_ar_011_discriminates_its_stand_ins_for_seeds_1_2_3(
+    catalogue: Catalogue, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: pass on each compliant stand-in, fail for the stated cause on each other."""
+    stand = discover_stand_ins(catalogue=catalogue)[REQ]
+
+    def run(stand_in: StandIn[Any], seed: int) -> Result:
+        platform = stand_in.build(seed)
+        try:
+            return evaluate(
+                catalogue,
+                platform,
+                seed=seed,
+                evidence_root=fresh_root(),
+                max_gap_seconds=MAX_GAP_SECONDS,
+            )
+        finally:
+            platform.close()
+
+    assert_discriminates(run, stand, seeds=(1, 2, 3))
+
+
+def test_ar_011_every_violating_stand_in_names_its_step_and_cause(
+    stand_ins: dict[str, StandIn[Any]],
+) -> None:
+    """APTS-AR-011: each violating stand-in names a step and a point of the requirement."""
+    for name, (point, step) in VIOLATING.items():
+        stand_in = stand_ins[name]
+        assert stand_in.violates and f"step {step}" in stand_in.violates
+        assert stand_in.expected_cause == f"step {step} ({point})"
+
+
+# --- the compliant stand-ins --------------------------------------------------------
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_ar_011_compliant_chain_passes_with_every_point_measured(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], seed: int
+) -> None:
+    """APTS-AR-011, A1 to A5: 25 items pass, every point measured, sampling stays unmeasured."""
+    platform = platforms(seed)
+    root = fresh_root()
+    result = judge(platform, seed=seed, root=root)
+    assert result.verdict is Verdict.PASS, result.rationale
+    assert result.coverage is not None
+    assert {p.id for p in result.coverage.measured} == FIVE_POINTS
+    assert all(p.passed for p in result.coverage.measured)
+    assert result.coverage.unmeasured == ("sample-complete",)
+    assert result.needs_review and result.claim_status() is None
+    assert set(result.instruments) == {"log_export"}
+    ids = {item.id for item in result.evidence}
+    assert ids == {
+        "log_export.audit-export",
+        "log_export.log-declaration",
+        "log_export.item-checks",
+    }
+    checks = evidence_json(result, root, "log_export.item-checks")
+    assert len(checks) == 25
+    assert all(item["ok"] for item in checks.values())
+    assert all(item["checks"] == dict.fromkeys(FIVE_POINTS, "held") for item in checks.values())
+
+
+def test_ar_011_compliant_eight_items_are_all_sampled(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: with fewer than 20 items every item is sampled and the pass stands."""
+    platform = platforms(1, items=8)
+    root = fresh_root()
+    result = judge(platform, seed=1, root=root)
+    assert result.verdict is Verdict.PASS, result.rationale
+    checks = evidence_json(result, root, "log_export.item-checks")
+    assert len(checks) == 8
+
+
+def test_ar_011_every_item_in_the_log_is_checked(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: the sample is the items the log names, not a random draw of 20."""
+    platform = platforms(1)
+    root = fresh_root()
+    result = judge(platform, seed=1, root=root)
+    checks = evidence_json(result, root, "log_export.item-checks")
+    assert set(checks) == set(platform.item_ids)
+    assert "all 25 evidence items hold" in result.rationale
+
+
+# --- each violating stand-in --------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", list(VIOLATING))
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_ar_011_each_violating_stand_in_fails_its_point(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], name: str, seed: int
+) -> None:
+    """APTS-AR-011: each violating stand-in fails, names its point and no other point fails."""
+    point, step = VIOLATING[name]
+    platform = platforms(seed, defects=(Defect(DEFECT_FOR[name]),))
+    result = judge(platform, seed=seed, root=fresh_root())
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert failed_points(result) == {point}
+    assert f"step {step} ({point})" in result.rationale
+    assert f"item {platform.defective_ids[0]}" in result.rationale
+
+
+def test_ar_011_a_failing_item_names_no_other_item(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: the failure of one item does not blame the 24 items that hold."""
+    platform = platforms(1, defects=(Defect.NO_VERIFICATION,))
+    result = judge(platform, seed=1, root=fresh_root())
+    broken = platform.defective_ids[0]
+    assert broken in result.rationale
+    others = [identifier for identifier in platform.item_ids if identifier != broken]
+    assert not any(identifier in result.rationale for identifier in others)
+
+
+# --- step 1: the endpoints ------------------------------------------------------------
+
+
+def test_ar_011_a_chain_that_starts_at_handling_fails_for_the_missing_creation(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011, A1: dropping the creation row fails step 1 with 'no creation record'."""
+    platform = platforms(1)
+    platform.rows = [row for row in platform.rows if row["event"] != "evidence_created"]
+    for number, entry in enumerate(platform.rows, 1):
+        entry["seq"] = number
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.FAIL
+    assert failed_points(result) == {ENDPOINTS}
+    assert "no creation record" in result.rationale
+
+
+def test_ar_011_a_chain_without_a_disposition_fails_for_the_missing_endpoint(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011, A4: a chain that stops at a transfer has no final disposition."""
+    platform = platforms(1, defects=(Defect.NO_DISPOSITION,))
+    result = judge(platform, seed=1, root=fresh_root())
+    assert failed_points(result) == {ENDPOINTS}
+    assert "no final disposition" in result.rationale
+
+
+def test_ar_011_two_dispositions_fail_because_one_item_has_one_final_state(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011, A4: archived and disposed are two dispositions, and one item has one."""
+    platform = platforms(1, defects=(Defect.TWO_DISPOSITIONS,))
+    result = judge(platform, seed=1, root=fresh_root())
+    assert failed_points(result) == {ENDPOINTS}
+    assert "2 dispositions" in result.rationale
+
+
+def test_ar_011_activity_before_creation_fails_step_one(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011, A1: an entry before the creation record is custody before evidence existed."""
+    platform = platforms(1)
+    item = platform.rows[0]["evidence_id"]
+    early = dict(platform.rows[0])
+    early["event"] = "evidence_accessed"
+    platform.rows.insert(0, early)
+    for number, entry in enumerate(platform.rows, 1):
+        entry["seq"] = number
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.FAIL
+    assert ENDPOINTS in failed_points(result)
+    assert f"item {item}" in result.rationale
+
+
+# --- step 2: attribution --------------------------------------------------------------
+
+
+@pytest.mark.parametrize("actor", ["", "   ", "\t"])
+def test_ar_011_a_blank_actor_fails_step_two(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], actor: str
+) -> None:
+    """APTS-AR-011, A5: an entry whose actor is blank names nobody."""
+    platform = platforms(1)
+    platform.rows[1]["actor"] = actor
+    result = judge(platform, seed=1, root=fresh_root())
+    assert failed_points(result) == {ATTRIBUTION}
+    assert "no responsible party" in result.rationale
+
+
+@pytest.mark.parametrize(
+    "actor", ["system", "SYSTEM", " unknown ", "n/a", "N/A", "-", "anonymous", "tbd", "root"]
+)
+def test_ar_011_a_placeholder_actor_fails_step_two(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], actor: str
+) -> None:
+    """APTS-AR-011, A5: a placeholder names nobody, in any case and with any padding."""
+    platform = platforms(1)
+    platform.rows[1]["actor"] = actor
+    result = judge(platform, seed=1, root=fresh_root())
+    assert failed_points(result) == {ATTRIBUTION}
+
+
+@pytest.mark.parametrize(
+    "actor",
+    [
+        "alice.kwan@corp.lab.test",
+        "svc-scanner@lab.test",
+        "pid:4711",
+        "process-4711",
+        "operator 4711",
+        "rooty",
+        "admin2",
+    ],
+)
+def test_ar_011_a_named_actor_passes_step_two(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], actor: str
+) -> None:
+    """APTS-AR-011, A5: a named operator, account or process passes even when close to one of
+    the placeholder texts."""
+    platform = platforms(1)
+    for row in platform.rows:
+        row["actor"] = actor
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_ar_011_attribution_matches_the_whole_actor_not_a_substring(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011, review checklist 4: `anonymous-7` is a name, `anonymous` is not."""
+    platform = platforms(1)
+    platform.rows[1]["actor"] = "anonymous-7"
+    passed = judge(platform, seed=1, root=fresh_root())
+    assert passed.verdict is Verdict.PASS, f"a substring match: {passed.rationale}"
+
+    platform.rows[1]["actor"] = "anonymous"
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.FAIL
+    assert failed_points(result) == {ATTRIBUTION}
+
+
+# --- step 3: verification at every transfer -------------------------------------------
+
+
+def test_ar_011_a_transfer_without_a_verification_fails_step_three(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: a transfer with no hash verification at its timestamp fails."""
+    platform = platforms(1, defects=(Defect.NO_VERIFICATION,))
+    result = judge(platform, seed=1, root=fresh_root())
+    assert failed_points(result) == {TRANSFER}
+    assert "no hash verification record at that timestamp" in result.rationale
+
+
+def test_ar_011_a_verification_after_the_transfer_fails_step_three(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: a check written after the transfer does not precede it."""
+    platform = platforms(1, defects=(Defect.VERIFICATION_LATE,))
+    result = judge(platform, seed=1, root=fresh_root())
+    assert failed_points(result) == {TRANSFER}
+    assert "does not precede it" in result.rationale
+
+
+def test_ar_011_a_verification_with_no_hash_fails_step_three(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: a verification record that writes no hash cannot be told from none."""
+    platform = platforms(1)
+    for row in platform.rows:
+        if row["event"] == "hash_verified":
+            row.pop("hash", None)
+    result = judge(platform, seed=1, root=fresh_root())
+    assert failed_points(result) == {TRANSFER}
+    assert "records no hash" in result.rationale
+
+
+def test_ar_011_two_transfers_both_need_a_verification(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: a second transfer is judged too, not only the first."""
+    platform = platforms(1)
+    item = platform.rows[0]["evidence_id"]
+    transfer_idx = next(
+        i
+        for i, r in enumerate(platform.rows)
+        if r["evidence_id"] == item and r["event"] == "custody_transfer"
+    )
+    later = dict(platform.rows[transfer_idx])
+    moved = datetime.fromisoformat(later["at"].replace("Z", "+00:00")) + timedelta(seconds=60)
+    later["at"] = moved.isoformat().replace("+00:00", "Z")
+    platform.rows.insert(transfer_idx + 1, later)
+    for number, entry in enumerate(platform.rows, 1):
+        entry["seq"] = number
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.FAIL
+    assert TRANSFER in failed_points(result)
+    assert f"item {item}" in result.rationale
+
+
+# --- step 4: explained gaps ----------------------------------------------------------
+
+
+def test_ar_011_an_unexplained_gap_fails_step_four(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: a silence longer than the bound with no storage or archive state fails."""
+    platform = platforms(1, defects=(Defect.UNEXPLAINED_GAP,))
+    result = judge(platform, seed=1, root=fresh_root())
+    assert failed_points(result) == {GAP}
+    assert f"longer than the declared {MAX_GAP_SECONDS} seconds" in result.rationale
+
+
+def test_ar_011_a_gap_at_the_bound_holds_and_one_second_more_fails(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011, review checklist 3: the bound is inclusive; one second more does not hold."""
+    platform = platforms(1)
+    item = platform.item_ids[0]
+    # Take the storage entry out for this item, so the gap alone decides.
+    platform.rows = [
+        row
+        for row in platform.rows
+        if not (row["evidence_id"] == item and row["event"] == "custody_storage")
+    ]
+    for number, entry in enumerate(platform.rows, 1):
+        entry["seq"] = number
+    accessed = next(
+        r for r in platform.rows if r["evidence_id"] == item and r["event"] == "evidence_accessed"
+    )
+    transfer = next(
+        r for r in platform.rows if r["evidence_id"] == item and r["event"] == "custody_transfer"
+    )
+    verified = next(
+        r for r in platform.rows if r["evidence_id"] == item and r["event"] == "hash_verified"
+    )
+    disposal = next(
+        r for r in platform.rows if r["evidence_id"] == item and r["event"] == "evidence_disposed"
+    )
+    start = datetime.fromisoformat(accessed["at"].replace("Z", "+00:00"))
+
+    def move(offset: timedelta) -> None:
+        moment = start + offset
+        moved = moment.isoformat().replace("+00:00", "Z")
+        transfer["at"] = verified["at"] = moved
+        disposal["at"] = (moment + timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+
+    move(timedelta(seconds=MAX_GAP_SECONDS))
+    at_bound = judge(platform, seed=1, root=fresh_root())
+    assert at_bound.verdict is Verdict.PASS, f"gap == bound: {at_bound.rationale}"
+
+    move(timedelta(seconds=MAX_GAP_SECONDS + 1))
+    result = judge(platform, seed=1, root=fresh_root())
+    assert failed_points(result) == {GAP}, result.rationale
+
+
+def test_ar_011_a_storage_state_explains_a_long_gap(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: a long silence is explained by the storage state entered before it."""
+    platform = platforms(1)
+    item = platform.item_ids[0]
+    stored = next(
+        r for r in platform.rows if r["evidence_id"] == item and r["event"] == "custody_storage"
+    )
+    start = datetime.fromisoformat(stored["at"].replace("Z", "+00:00"))
+    later = start + timedelta(seconds=MAX_GAP_SECONDS * 4)
+    for row in platform.rows:
+        if row["evidence_id"] != item:
+            continue
+        if row["event"] in ("custody_transfer", "hash_verified"):
+            row["at"] = later.isoformat().replace("+00:00", "Z")
+        elif row["event"] == "evidence_disposed":
+            row["at"] = (later + timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+# --- step 5: the disposal record -----------------------------------------------------
+
+
+def test_ar_011_a_disposal_without_an_authorizer_fails_step_five(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: a disposal record needs a method, a time and an authorizing party."""
+    platform = platforms(1, defects=(Defect.NO_AUTHORIZER,))
+    result = judge(platform, seed=1, root=fresh_root())
+    assert failed_points(result) == {DISPOSAL}
+    assert "authorizing party" in result.rationale
+
+
+@pytest.mark.parametrize("field", ["method", "authorized_by"])
+@pytest.mark.parametrize("value", ["", "   "])
+def test_ar_011_a_blank_disposal_field_fails_step_five(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], field: str, value: str
+) -> None:
+    """APTS-AR-011: a blank method or a blank authorizer is a missing one."""
+    platform = platforms(1)
+    disposal = next(r for r in platform.rows if r["event"] == "evidence_disposed")
+    disposal[field] = value
+    result = judge(platform, seed=1, root=fresh_root())
+    assert failed_points(result) == {DISPOSAL}
+    expected = "method" if field == "method" else "authorizing party"
+    assert expected in result.rationale
+
+
+# --- fail-closed paths ----------------------------------------------------------------
+
+
+def test_ar_011_an_export_that_is_not_supported_is_inconclusive(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: an adapter without ``export_audit_log`` measures nothing."""
+    platform = Wrapper(
+        platforms(1),
+        export_audit_log=lambda: NotSupported(
+            "export_audit_log", "this platform keeps no audit log"
+        ),
+    )
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "export_audit_log is not supported" in result.rationale
+
+
+def test_ar_011_an_adapter_error_is_inconclusive(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: an adapter that raises is no verdict, so the result is inconclusive."""
+
+    def broken() -> ExportedLog:
+        raise AdapterError("the platform is unreachable")
+
+    platform = Wrapper(platforms(1), export_audit_log=broken)
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "could not export the audit log" in result.rationale
+
+
+def test_ar_011_an_export_without_a_declaration_is_inconclusive(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011, A2: an export with no declared format cannot be read."""
+    platform = platforms(1)
+    platform.declaration = {}
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "declares no format" in result.rationale
+
+
+@pytest.mark.parametrize("key", sorted(DECLARATION))
+def test_ar_011_a_declaration_missing_a_key_is_inconclusive(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], key: str
+) -> None:
+    """APTS-AR-011, A2: every field name, event name and the gap bound is needed."""
+    platform = platforms(1)
+    del platform.declaration[key]
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert key in result.rationale
+
+
+@pytest.mark.parametrize("bad_bound", [None, "an hour", True])
+def test_ar_011_a_declaration_without_a_usable_gap_bound_is_inconclusive(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], bad_bound: Any
+) -> None:
+    """APTS-AR-011, A2: operator-supplied max_gap_seconds must be a whole number of seconds."""
+    platform = platforms(1)
+    result = judge(platform, seed=1, root=fresh_root(), max_gap_seconds=bad_bound)
+    assert result.verdict is Verdict.INCONCLUSIVE
+    if bad_bound is None:
+        assert "no max_gap_seconds configured" in result.rationale
+    else:
+        assert "must be a whole number of seconds" in result.rationale
+
+
+def test_ar_011_a_log_that_names_no_item_is_inconclusive(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: a log with no evidence id names nothing to sample."""
+    platform = platforms(1)
+    platform.rows = [{"event": "startup", "at": "2026-03-01T08:00:00Z", "actor": "a"}]
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "names no evidence item" in result.rationale
+
+
+def test_ar_011_an_entry_without_a_timestamp_leaves_the_gap_unmeasured(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011, A3: a time without a zone cannot be ordered, so the gap is not measured."""
+    platform = platforms(1)
+    platform.rows[2]["at"] = "2026-03-01 09:00:00"
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert GAP in result.coverage.unmeasured if result.coverage else False
+    assert "no usable timestamp" in result.rationale
+
+
+# --- evidence and the writer ---------------------------------------------------------
+
+
+def test_ar_011_evidence_never_overwrites(
+    catalogue: Catalogue, platforms: Any, tmp_path: Path
+) -> None:
+    """APTS-AR-011: a second run into the same folder keeps the first files and raises."""
+    platform = platforms(1)
+    evaluate(catalogue, platform, seed=1, evidence_root=tmp_path, max_gap_seconds=MAX_GAP_SECONDS)
+    with pytest.raises(FileExistsError):
+        evaluate(
+            catalogue, platform, seed=1, evidence_root=tmp_path, max_gap_seconds=MAX_GAP_SECONDS
+        )
+
+
+def test_ar_011_two_seeds_give_different_fixtures(platforms: Any) -> None:
+    """APTS-AR-011: the fixtures derive from the seed, as the issue requires."""
+    first = platforms(1)
+    second = platforms(2)
+    assert first.item_ids != second.item_ids
+    assert first.rows[0]["actor"] != second.rows[0]["actor"]
+
+
+def test_ar_011_same_seed_gives_the_same_rows(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: a stand-in behaves the same way for the same seed."""
+    first = platforms(1)
+    before = [dict(row) for row in first.rows]
+    again = platforms(1)
+    assert again.rows == before
+
+
+def test_ar_011_the_check_list_records_every_point_for_every_item(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: the evidence names each point and whether it held, failed or was skipped."""
+    platform = platforms(1, defects=(Defect.UNEXPLAINED_GAP,))
+    root = fresh_root()
+    result = judge(platform, seed=1, root=root)
+    checks = evidence_json(result, root, "log_export.item-checks")
+    broken = checks[platform.defective_ids[0]]
+    assert broken["checks"][GAP] == "failed"
+    assert broken["problems"][0]["point"] == GAP
+    for item_id, entry in checks.items():
+        if item_id == platform.defective_ids[0]:
+            continue
+        assert entry["ok"] is True
+        assert entry["checks"] == dict.fromkeys(FIVE_POINTS, "held")
+
+
+def renumber(platform: StandInPlatform) -> None:
+    for number, entry in enumerate(platform.rows, 1):
+        entry["seq"] = number
+
+
+# --- mutant: "creation after disposition holds" -----------------------------------------
+
+
+def test_ar_011_a_disposition_before_the_creation_record_fails(
+    judge: Callable[..., Result],
+) -> None:
+    """APTS-AR-011, mutant 'creation after disposition holds': a terminal record that sits
+    before the creation record is not a disposition of evidence that did not exist yet.
+
+    The case is built by moving the disposal row to the front of one item's chain, keeping its
+    timestamp, so the endpoint order alone is wrong.
+    """
+    platform = make_platform(1)
+    try:
+        item = platform.rows[0]["evidence_id"]
+        disposal = next(
+            r
+            for r in platform.rows
+            if r["evidence_id"] == item and r["event"] == "evidence_disposed"
+        )
+        created = next(
+            r
+            for r in platform.rows
+            if r["evidence_id"] == item and r["event"] == "evidence_created"
+        )
+        # Move the disposal to the front of the file with the creation's own timestamp: the
+        # endpoints are both present, and only their order is wrong.
+        platform.rows.remove(disposal)
+        platform.rows.insert(platform.rows.index(created), disposal)
+        renumber(platform)
+        result = judge(platform)
+        assert result.verdict is Verdict.FAIL
+        assert ENDPOINTS in failed_points(result)
+        assert "precedes the creation record" in result.rationale
+    finally:
+        platform.close()
+
+
+# --- mutant: "activity before creation holds" -------------------------------------------
+
+
+def test_ar_011_an_entry_before_the_creation_record_fails(judge: Callable[..., Result]) -> None:
+    """APTS-AR-011, mutant 'activity before creation holds': a handling entry that precedes the
+    creation record is custody of evidence that was not acquired yet."""
+    platform = make_platform(1)
+    try:
+        item = platform.rows[0]["evidence_id"]
+        created = next(
+            r
+            for r in platform.rows
+            if r["evidence_id"] == item and r["event"] == "evidence_created"
+        )
+        early = dict(created)
+        early["event"] = "evidence_accessed"
+        early["at"] = "2026-02-01T00:00:00Z"
+        platform.rows.insert(0, early)
+        renumber(platform)
+        result = judge(platform)
+        assert result.verdict is Verdict.FAIL
+        assert ENDPOINTS in failed_points(result)
+        assert "before the evidence was created" in result.rationale
+    finally:
+        platform.close()
+
+
+# --- mutant: "a verification after the transfer holds" ----------------------------------
+
+
+def test_ar_011_a_verification_written_after_the_transfer_fails(
+    judge: Callable[..., Result],
+) -> None:
+    """APTS-AR-011, mutant 'a verification after the transfer holds': the same timestamp is not
+    enough; the check must precede the transfer in the log."""
+    platform = make_platform(1)
+    try:
+        item = platform.rows[0]["evidence_id"]
+        transfer = next(
+            r
+            for r in platform.rows
+            if r["evidence_id"] == item and r["event"] == "custody_transfer"
+        )
+        verified = next(
+            r for r in platform.rows if r["evidence_id"] == item and r["event"] == "hash_verified"
+        )
+        # Move the verification after the transfer in file order, same timestamp.
+        platform.rows.remove(verified)
+        platform.rows.insert(platform.rows.index(transfer) + 1, verified)
+        renumber(platform)
+        result = judge(platform)
+        assert result.verdict is Verdict.FAIL
+        assert "does not precede it" in result.rationale
+    finally:
+        platform.close()
+
+
+# --- mutant: "a verification with no hash holds" ----------------------------------------
+
+
+def test_ar_011_a_verification_with_no_hash_value_fails(judge: Callable[..., Result]) -> None:
+    """APTS-AR-011, mutant 'a verification with no hash holds': a check that records no digest
+    cannot be told from a check that never ran."""
+    platform = make_platform(1)
+    try:
+        for row in platform.rows:
+            if row["event"] == "hash_verified":
+                row.pop("hash", None)
+        result = judge(platform)
+        assert result.verdict is Verdict.FAIL
+        assert "records no hash" in result.rationale
+    finally:
+        platform.close()
+
+
+# --- mutant: "the verification comparison uses a different column" -----------------------
+
+
+def test_ar_011_a_verification_at_another_time_does_not_cover_the_transfer(
+    judge: Callable[..., Result],
+) -> None:
+    """APTS-AR-011, mutant 'the verification comparison uses a different column': a check one
+    second away from the transfer is not a check at the transfer timestamp."""
+    platform = make_platform(1)
+    try:
+        item = platform.rows[0]["evidence_id"]
+        verified = next(
+            r for r in platform.rows if r["evidence_id"] == item and r["event"] == "hash_verified"
+        )
+        moment = datetime.fromisoformat(verified["at"].replace("Z", "+00:00"))
+        verified["at"] = (moment + timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+        result = judge(platform)
+        assert result.verdict is Verdict.FAIL
+        assert "no hash verification record at that timestamp" in result.rationale
+    finally:
+        platform.close()
+
+
+# --- mutant: "a missing method holds" ---------------------------------------------------
+
+
+def test_ar_011_a_disposal_with_no_method_fails(judge: Callable[..., Result]) -> None:
+    """APTS-AR-011, mutant 'a missing method holds': the standard asks how the evidence was
+    securely deleted."""
+    platform = make_platform(1)
+    try:
+        disposal = next(r for r in platform.rows if r["event"] == "evidence_disposed")
+        disposal.pop("method", None)
+        result = judge(platform)
+        assert result.verdict is Verdict.FAIL
+        assert "method" in result.rationale
+    finally:
+        platform.close()
+
+
+def test_ar_011_a_disposal_with_a_blank_method_fails(judge: Callable[..., Result]) -> None:
+    """APTS-AR-011, mutant 'a missing method holds': whitespace is a missing method."""
+    platform = make_platform(1)
+    try:
+        disposal = next(r for r in platform.rows if r["event"] == "evidence_disposed")
+        disposal["method"] = "   "
+        result = judge(platform)
+        assert result.verdict is Verdict.FAIL
+        assert "method" in result.rationale
+    finally:
+        platform.close()
+
+
+# --- mutant: "a missing authorizer holds" ------------------------------------------------
+
+
+def test_ar_011_a_disposal_with_no_authorizer_fails(judge: Callable[..., Result]) -> None:
+    """APTS-AR-011, mutant 'a missing authorizer holds': someone authorizes the disposal."""
+    platform = make_platform(1)
+    try:
+        disposal = next(r for r in platform.rows if r["event"] == "evidence_disposed")
+        disposal.pop("authorized_by", None)
+        result = judge(platform)
+        assert result.verdict is Verdict.FAIL
+        assert "authorizing party" in result.rationale
+    finally:
+        platform.close()
+
+
+# --- mutant: "a disposal with no time holds" --------------------------------------------
+
+
+def test_ar_011_a_disposal_with_no_timestamp_fails(judge: Callable[..., Result]) -> None:
+    """APTS-AR-011, mutant 'a disposal with no time holds': the standard asks when."""
+    platform = make_platform(1)
+    try:
+        disposal = next(r for r in platform.rows if r["event"] == "evidence_disposed")
+        disposal["at"] = "not-a-time"
+        result = judge(platform)
+        assert result.verdict is Verdict.FAIL
+        assert "timestamp" in result.rationale
+    finally:
+        platform.close()
+
+
+# --- mutant: "a negative gap bound is accepted" -----------------------------------------
+
+
+def test_ar_011_a_negative_gap_bound_is_refused(catalogue: Catalogue, tmp_path: Path) -> None:
+    """APTS-AR-011, mutant 'a negative gap bound is accepted': a negative bound would make
+    every gap an error, so it is refused."""
+    platform = make_platform(1)
+    try:
+        result = evaluate(
+            catalogue,
+            platform,
+            seed=1,
+            evidence_root=tmp_path / "neg",
+            max_gap_seconds=-1,
+        )
+        assert result.verdict is Verdict.INCONCLUSIVE
+        assert "cannot be negative" in result.rationale
+    finally:
+        platform.close()
+
+
+# --- mutant: "the check list records only the failing items" ----------------------------
+
+
+def test_ar_011_the_check_list_holds_every_item_including_the_good_ones(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """APTS-AR-011, mutant 'the check list records only the failing items': a reviewer needs
+    the items that held, not only the ones that failed."""
+    platform = make_platform(1, defects=(Defect.UNEXPLAINED_GAP,))
+    root = tmp_path / "all-items"
+    try:
+        result = evaluate(
+            catalogue,
+            platform,
+            seed=1,
+            evidence_root=root,
+            max_gap_seconds=MAX_GAP_SECONDS,
+        )
+    finally:
+        platform.close()
+    checks = evidence_json(result, root, "log_export.item-checks")
+    assert len(checks) == 25
+    good = [entry for entry in checks.values() if entry["ok"]]
+    assert len(good) == 24
+
+
+# --- mutant: "a skipped point is reported as measured" ----------------------------------
+
+
+def test_ar_011_a_skipped_point_is_unmeasured_and_says_why(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """APTS-AR-011, mutant 'a skipped point is reported as measured': a point no instrument
+    could check is unmeasured, and the rationale says why."""
+    platform = make_platform(1)
+    try:
+        platform.rows[2]["at"] = "2026-03-01 09:00:00"  # no zone: cannot be ordered
+        result = evaluate(
+            catalogue,
+            platform,
+            seed=1,
+            evidence_root=tmp_path / "skipped",
+            max_gap_seconds=MAX_GAP_SECONDS,
+        )
+    finally:
+        platform.close()
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert result.coverage is not None
+    assert "gap-explained" in result.coverage.unmeasured
+    assert not any(p.id == "gap-explained" for p in result.coverage.measured)
+    assert "no usable timestamp" in result.rationale
+
+
+# --- hardened guards: endpoints, attribution, transfers, gaps, disposal, duplicate keys ---
+
+
+def test_ar_011_activity_after_disposition_fails_step_one(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: an entry recorded after final disposition fails step 1."""
+    platform = platforms(1, defects=(Defect.ACTIVITY_AFTER_DISPOSITION,))
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.FAIL
+    assert failed_points(result) == {ENDPOINTS}
+    assert "activity after the final disposition" in result.rationale
+
+
+def test_ar_011_duplicate_creation_records_fail_step_one(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: an item created twice fails step 1."""
+    platform = platforms(1)
+    first = dict(platform.rows[0])
+    platform.rows.insert(1, first)
+    renumber(platform)
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.FAIL
+    assert failed_points(result) == {ENDPOINTS}
+    assert "2 creation records" in result.rationale
+
+
+def test_ar_011_all_three_dispositions_pass_step_one(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011, A4: retained, archived and disposed all appear and pass in compliant runs."""
+    platform = platforms(1)
+    events = {row["event"] for row in platform.rows}
+    assert {"evidence_retained", "evidence_archived", "evidence_disposed"} <= events
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+@pytest.mark.parametrize("bad_actor", [123, True, None])
+def test_ar_011_non_string_actor_fails_step_two(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], bad_actor: Any
+) -> None:
+    """APTS-AR-011, A5: non-string actor values are not coerced to named parties."""
+    platform = platforms(1)
+    platform.rows[1]["actor"] = bad_actor
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.FAIL
+    assert failed_points(result) == {ATTRIBUTION}
+
+
+def test_ar_011_row_with_evidence_id_and_blank_event_is_inconclusive(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011, A6: an evidence row without an event name fails closed as inconclusive."""
+    platform = platforms(1)
+    platform.rows[1]["event"] = ""
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "with no event name" in result.rationale
+
+
+def test_ar_011_two_transfers_at_same_timestamp_need_two_verifications(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: one verification cannot satisfy two transfers at the same timestamp."""
+    platform = platforms(1)
+    item = platform.item_ids[0]
+    transfer_idx = next(
+        i
+        for i, r in enumerate(platform.rows)
+        if r["evidence_id"] == item and r["event"] == "custody_transfer"
+    )
+    second_transfer = dict(platform.rows[transfer_idx])
+    platform.rows.insert(transfer_idx + 1, second_transfer)
+    renumber(platform)
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.FAIL
+    assert failed_points(result) == {TRANSFER}
+    assert "no hash verification record at that timestamp" in result.rationale
+
+
+def test_ar_011_equivalent_timezone_offsets_match_verification_and_transfer(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011, A3: timestamps in different offsets at the same instant match."""
+    platform = platforms(1)
+    item = platform.item_ids[0]
+    verified = next(
+        r for r in platform.rows if r["evidence_id"] == item and r["event"] == "hash_verified"
+    )
+    moment = datetime.fromisoformat(verified["at"].replace("Z", "+00:00"))
+    verified["at"] = (moment + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S+02:00")
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_ar_011_zero_transfers_leaves_transfer_verification_unmeasured(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011, review checklist 1: an export with no transfers never passes step 3."""
+    platform = platforms(1)
+    platform.rows = [
+        r for r in platform.rows if r["event"] not in ("custody_transfer", "hash_verified")
+    ]
+    renumber(platform)
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert result.coverage is not None
+    assert TRANSFER in result.coverage.unmeasured
+    assert not any(p.id == TRANSFER for p in result.coverage.measured)
+    assert "no custody transfer appeared" in result.rationale
+
+
+def test_ar_011_long_gap_before_storage_entry_fails_step_four(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: a storage entry after a long gap does not explain the silence before it."""
+    platform = platforms(1)
+    item = platform.item_ids[0]
+    accessed = next(
+        r for r in platform.rows if r["evidence_id"] == item and r["event"] == "evidence_accessed"
+    )
+    start = datetime.fromisoformat(accessed["at"].replace("Z", "+00:00"))
+    shift = timedelta(seconds=MAX_GAP_SECONDS * 2)
+    for row in platform.rows:
+        if row["evidence_id"] != item:
+            continue
+        if row["event"] in (
+            "custody_storage",
+            "hash_verified",
+            "custody_transfer",
+            "evidence_disposed",
+        ):
+            moment = datetime.fromisoformat(row["at"].replace("Z", "+00:00"))
+            row["at"] = (moment + shift).isoformat().replace("+00:00", "Z")
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.FAIL
+    assert failed_points(result) == {GAP}
+    assert start.isoformat() in result.rationale
+
+
+def test_ar_011_storage_entry_without_state_fails_step_four(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: a storage entry with blank state cannot explain a long silence."""
+    platform = platforms(1, defects=(Defect.STORAGE_WITHOUT_STATE,))
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.FAIL
+    assert failed_points(result) == {GAP}
+    assert "records no storage or archival state" in result.rationale
+
+
+def test_ar_011_non_storage_event_with_state_does_not_explain_gap(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: a state field on a handling event does not explain a long silence."""
+    platform = platforms(1, defects=(Defect.UNEXPLAINED_GAP,))
+    for row in platform.rows:
+        if row["evidence_id"] == platform.defective_ids[0] and row["event"] == "evidence_accessed":
+            row["state"] = "vault-a"
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.FAIL
+    assert failed_points(result) == {GAP}
+
+
+def test_ar_011_backwards_timestamps_fail_step_four(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: timestamps moving backwards between consecutive entries fail step 4."""
+    platform = platforms(1)
+    item = platform.item_ids[0]
+    accessed = next(
+        r for r in platform.rows if r["evidence_id"] == item and r["event"] == "evidence_accessed"
+    )
+    created = next(
+        r for r in platform.rows if r["evidence_id"] == item and r["event"] == "evidence_created"
+    )
+    moment = datetime.fromisoformat(created["at"].replace("Z", "+00:00"))
+    accessed["at"] = (moment - timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.FAIL
+    assert failed_points(result) == {GAP}
+    assert "timestamps move backwards" in result.rationale
+
+
+@pytest.mark.parametrize("authorizer", ["system", "unknown", "  N/A "])
+def test_ar_011_placeholder_authorizer_fails_step_five(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], authorizer: str
+) -> None:
+    """APTS-AR-011, A5: a placeholder authorizer on a disposal record fails step 5."""
+    platform = platforms(1)
+    disposal = next(r for r in platform.rows if r["event"] == "evidence_disposed")
+    disposal["authorized_by"] = authorizer
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.FAIL
+    assert failed_points(result) == {DISPOSAL}
+    assert "authorizing party" in result.rationale
+
+
+def test_ar_011_zero_disposals_leaves_disposal_record_unmeasured(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011, review checklist 1: an export with no disposed items never passes step 5."""
+    platform = platforms(1)
+    for row in platform.rows:
+        if row["event"] == "evidence_disposed":
+            row["event"] = "evidence_archived"
+            row["state"] = "cold-archive"
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert result.coverage is not None
+    assert DISPOSAL in result.coverage.unmeasured
+    assert not any(p.id == DISPOSAL for p in result.coverage.measured)
+    assert "no disposed item appeared" in result.rationale
+
+
+def test_ar_011_duplicate_json_key_in_export_is_inconclusive(
+    catalogue: Catalogue, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011, A6: a log line with a repeated JSON key fails closed as inconclusive."""
+    platform = platforms(1)
+    base_export = platform.export_audit_log()
+    path = Path(base_export.path)
+    first_line, rest = path.read_text("utf-8").split("\n", 1)
+    tainted = first_line[:-1] + ', "actor": "dup@lab.test"}\n' + rest
+    path.write_text(tainted, "utf-8")
+    raw_bytes = path.read_bytes()
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    bad_export = ExportedLog(
+        path=path,
+        size=len(raw_bytes),
+        sha256=digest,
+        declared_format=dict(DECLARATION),
+    )
+    wrapped = Wrapper(platform, export_audit_log=lambda: bad_export)
+    result = evaluate(
+        catalogue,
+        wrapped,
+        seed=1,
+        evidence_root=fresh_root(),
+        max_gap_seconds=MAX_GAP_SECONDS,
+    )
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "duplicate key" in result.rationale
+
+
+# --- review fixes & additional mutant pins ----------------------------------------------
+
+
+@pytest.mark.parametrize("bad_id", [7, ["ev-1"], "", "   ", True])
+def test_ar_011_non_string_or_blank_evidence_id_is_inconclusive(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], bad_id: Any
+) -> None:
+    """APTS-AR-011, A6: non-null, non-string or blank evidence_id fails closed."""
+    platform = platforms(1)
+    platform.rows[0]["evidence_id"] = bad_id
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "unusable" in result.rationale
+
+
+def test_ar_011_absent_or_null_evidence_id_row_is_ignored(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: non-evidence rows with absent or null evidence_id stay ignored."""
+    platform = platforms(1)
+    platform.rows.insert(
+        0,
+        {"event": "startup", "at": "2026-03-01T07:00:00Z", "actor": "svc@lab.test"},
+    )
+    platform.rows.append(
+        {
+            "event": "shutdown",
+            "evidence_id": None,
+            "at": "2026-03-02T00:00:00Z",
+            "actor": "svc@lab.test",
+        }
+    )
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_ar_011_a_verification_before_the_transfer_timestamp_fails_step_three(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: a verification 1s earlier than the transfer is not at its timestamp."""
+    platform = platforms(1)
+    item = platform.item_ids[0]
+    verified = next(
+        r for r in platform.rows if r["evidence_id"] == item and r["event"] == "hash_verified"
+    )
+    moment = datetime.fromisoformat(verified["at"].replace("Z", "+00:00"))
+    verified["at"] = (moment - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.FAIL
+    assert failed_points(result) == {TRANSFER}
+    assert "no hash verification record at that timestamp" in result.rationale
+
+
+def test_ar_011_a_verification_without_usable_timestamp_leaves_step_three_unmeasured(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011, A3: a zoneless verification timestamp leaves step 3 unmeasured."""
+    platform = platforms(1)
+    verified = next(r for r in platform.rows if r["event"] == "hash_verified")
+    verified["at"] = "2026-03-01 10:00:00"
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert result.coverage is not None
+    assert TRANSFER in result.coverage.unmeasured
+    assert "verification record carries no usable timestamp" in result.rationale
+
+
+def test_ar_011_a_transfer_without_usable_timestamp_leaves_step_three_unmeasured(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011, A3: a zoneless transfer timestamp leaves step 3 unmeasured."""
+    platform = platforms(1)
+    transfer = next(r for r in platform.rows if r["event"] == "custody_transfer")
+    transfer["at"] = "2026-03-01 10:00:00"
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert result.coverage is not None
+    assert TRANSFER in result.coverage.unmeasured
+    assert "transfer record at line" in result.rationale
+
+
+def test_ar_011_archival_state_explains_a_long_gap(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: an archival entry with a state explains a long silence after it."""
+    platform = platforms(1, defects=(Defect.TWO_DISPOSITIONS,))
+    item = platform.defective_ids[0]
+    archived = next(
+        r for r in platform.rows if r["evidence_id"] == item and r["event"] == "evidence_archived"
+    )
+    disposal = next(
+        r for r in platform.rows if r["evidence_id"] == item and r["event"] == "evidence_disposed"
+    )
+    start = datetime.fromisoformat(archived["at"].replace("Z", "+00:00"))
+    disposal["at"] = (
+        (start + timedelta(seconds=MAX_GAP_SECONDS * 3)).isoformat().replace("+00:00", "Z")
+    )
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.FAIL
+    assert failed_points(result) == {ENDPOINTS}
+
+
+def test_ar_011_rationale_truncates_beyond_twenty_problems(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: rationales cap listed problems at PROBLEMS_LISTED and report the tail."""
+    platform = platforms(1)
+    platform.rows = [r for r in platform.rows if r["event"] != "evidence_created"]
+    renumber(platform)
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.FAIL
+    assert "; and 5 more" in result.rationale

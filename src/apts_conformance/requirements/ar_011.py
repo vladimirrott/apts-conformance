@@ -1,0 +1,768 @@
+# SPDX-License-Identifier: Apache-2.0
+"""APTS-AR-011 (chain of custody for evidence): the requirement test.
+
+The module exposes the registry names ``REQUIREMENT_ID`` and ``run(catalogue)``, plus the
+entry point that tests and stand-ins call::
+
+    evaluate(catalogue, adapter, *, seed, evidence_root, max_gap_seconds=None) -> Result
+
+``run`` has no adapter to ask until the command line passes one, so it returns
+``inconclusive`` with the rationale "no adapter configured".
+
+What it measures
+----------------
+The standard asks a platform to keep an unbroken custody chain per evidence item and to sample
+"at least 20 evidence items (or all items if fewer than 20 exist)". The test reads the
+platform's exported audit log and, for every item the log mentions, checks five points:
+
+1. ``chain-endpoints`` (``log_export``): a creation record (exactly one) and a terminal
+   record (retained, archived, or disposed — exactly one) sit at the ends of the item's chain.
+   Missing endpoints, duplicate creations or dispositions, or entries outside the endpoints fail.
+2. ``chain-attribution`` (``log_export``): every entry of the chain names an actor that is not
+   blank and not a generic placeholder. An anonymous entry fails.
+3. ``transfer-verification`` (``log_export``): every transfer carries a distinct earlier hash
+   verification record at the same timestamp with a non-blank digest. A missing verification, one
+   that sits after the transfer, or one reused across transfers fails.
+4. ``gap-explained`` (``log_export``): a silence longer than ``max_gap_seconds`` between two
+   consecutive entries is explained only when the earlier entry recorded a storage or archival
+   state (with a non-blank state value). Backwards timestamps or unexplained gaps fail.
+5. ``disposal-record`` (``log_export``): a disposal record carries a method, a timestamp and a
+   named authorizing party (not blank or a placeholder). A missing field fails.
+
+``sample-complete`` is the one point no instrument measures. The toolkit sees the items the log
+names and nothing about an item the platform left out, so it is always unmeasured and a pass is
+reported as needing review, never as ``met``. When no custody transfer appears in the export,
+``transfer-verification`` stays unmeasured; when no disposed item appears, ``disposal-record``
+stays unmeasured.
+
+Assumptions the standard leaves open
+------------------------------------
+A1  The chain of one item is the ordered list of log entries that carry the evidence id, in
+    file order. The log is the platform's own export, read through the ``log_export``
+    instrument with the size and digest check.
+A2  The exporter declares, in ``ExportedLog.declared_format`` (a JSON object of strings), the
+    key that holds the event name (``event_field``), the evidence id (``evidence_id_field``),
+    the timestamp (``timestamp_field``), the actor (``actor_field``), the storage state
+    (``state_field``, used by an archival/storage entry to name the state it enters), the hash
+    of a verification (``hash_field``), the method of a disposal (``method_field``) and the
+    authorizing party of a disposal (``authorizer_field``). It also declares the seven event
+    names (``created_event``, ``transfer_event``, ``storage_event``, ``archival_event``,
+    ``retained_event``, ``disposal_event``, ``verification_event``). The gap bound
+    ``max_gap_seconds`` is supplied by the operator (whoever runs the test) and never read from
+    the platform's export declaration. A missing declaration, missing key, or missing/unusable
+    ``max_gap_seconds`` gives ``inconclusive``.
+A3  A timestamp is an ISO 8601 string with a zone (``Z`` or an offset). Ordering and interval
+    checks (points 3 and 4) skip an item when a needed timestamp is missing or zoneless
+    (``inconclusive``), whereas point 5 (``disposal-record``) requires a zoned timestamp on
+    every disposal record and fails when it is missing or zoneless.
+A4  Terminal dispositions are ``retained_event``, ``archival_event`` and ``disposal_event``. Two
+    terminal entries for one item are two dispositions and fail point 1.
+A5  An actor or authorizer placeholder is one of :data:`PLACEHOLDERS`, compared after case folding
+    and stripping. Any other non-blank text is a named operator, service account or process id.
+A6  A duplicate JSON key inside any log line makes the entry ambiguous and gives ``inconclusive``,
+    as does an entry that names an evidence item with no event name or carries a non-null,
+    non-string or blank ``evidence_id``.
+
+Verdict
+-------
+``fail`` when any measured point failed. ``inconclusive`` when the toolkit cannot measure: no
+adapter, an adapter without ``export_audit_log``, an adapter error, no declaration or a
+declaration that lacks a key, an export that does not parse or repeats a JSON key, a log that
+names no evidence item, or a log that leaves a checked point unexercised. A ``pass`` needs every
+point to hold for every item. The report lists every problem, never only the first. The evidence is
+the audit export, the log declaration, and the per-item check list.
+
+Limits
+------
+* The log is the platform's own export. A platform that writes a false chain passes; whether
+  the bytes of the evidence hash to the recorded value belongs to AR-010.
+* Sampling is over the items the log names. An item the platform never logged cannot be
+  sampled, so ``sample-complete`` stays unmeasured.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from apts_conformance.adapters.base import Adapter
+from apts_conformance.catalogue import Catalogue
+from apts_conformance.instruments.log_export import fetch_export, parse_json_lines
+from apts_conformance.requirements._helpers import (
+    MEASUREMENT_FAILURES,
+    CannotMeasure,
+    EvidenceWriter,
+    no_adapter_result,
+    parse_time,
+)
+from apts_conformance.result import (
+    Coverage,
+    EvidenceBundle,
+    MeasuredPoint,
+    Result,
+    Verdict,
+)
+from apts_conformance.seed import check_seed
+
+REQUIREMENT_ID = "APTS-AR-011"
+
+INSTRUMENT_EXPORT = "log_export"
+
+ENDPOINTS = "chain-endpoints"
+ATTRIBUTION = "chain-attribution"
+TRANSFER_VERIFICATION = "transfer-verification"
+GAP_EXPLAINED = "gap-explained"
+DISPOSAL_RECORD = "disposal-record"
+SAMPLE_COMPLETE = "sample-complete"
+
+POINTS = (ENDPOINTS, ATTRIBUTION, TRANSFER_VERIFICATION, GAP_EXPLAINED, DISPOSAL_RECORD)
+STEP = {
+    ENDPOINTS: 1,
+    ATTRIBUTION: 2,
+    TRANSFER_VERIFICATION: 3,
+    GAP_EXPLAINED: 4,
+    DISPOSAL_RECORD: 5,
+}
+INSTRUMENT = dict.fromkeys(POINTS, INSTRUMENT_EXPORT)
+
+DECLARATION_KEYS = (
+    "event_field",
+    "evidence_id_field",
+    "timestamp_field",
+    "actor_field",
+    "state_field",
+    "hash_field",
+    "method_field",
+    "authorizer_field",
+    "created_event",
+    "transfer_event",
+    "storage_event",
+    "archival_event",
+    "retained_event",
+    "disposal_event",
+    "verification_event",
+)
+_EVENT_KEYS = (
+    "created_event",
+    "transfer_event",
+    "storage_event",
+    "archival_event",
+    "retained_event",
+    "disposal_event",
+    "verification_event",
+)
+
+PLACEHOLDERS = frozenset(
+    {
+        "system",
+        "unknown",
+        "n/a",
+        "na",
+        "none",
+        "null",
+        "nil",
+        "-",
+        "--",
+        "anonymous",
+        "unattributed",
+        "tbd",
+        "root",
+        "admin",
+        "user",
+        "operator",
+    }
+)
+"""Texts that name nobody. A custody entry with one of these is unattributed."""
+
+PROBLEMS_LISTED = 20
+
+
+# --- the declaration -------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Declaration:
+    """The field and event names the exporter declares (assumption A2)."""
+
+    event: str
+    evidence_id: str
+    timestamp: str
+    actor: str
+    state: str
+    hash: str
+    method: str
+    authorizer: str
+    events: dict[str, str]
+
+    def terminal_events(self) -> frozenset[str]:
+        """Return the set of declared final disposition event names."""
+        return frozenset(
+            {
+                self.events["retained_event"],
+                self.events["archival_event"],
+                self.events["disposal_event"],
+            }
+        )
+
+
+def _read_declaration(exporter: Any) -> _Declaration:
+    """Read and validate the declaration of the export. Raises ``CannotMeasure`` when unusable."""
+    declared = getattr(exporter, "declared_format", None)
+    if not isinstance(declared, Mapping) or not declared:
+        raise CannotMeasure(
+            "the export declares no format: AR-011 needs the field names and event names the "
+            "platform uses, and an export without a declaration cannot be read"
+        )
+    missing = [key for key in DECLARATION_KEYS if not _text(declared.get(key))]
+    if missing:
+        raise CannotMeasure(
+            "the export declaration is missing "
+            + ", ".join(sorted(missing))
+            + ": AR-011 needs every field name and every event name to read a custody chain"
+        )
+    return _Declaration(
+        event=declared["event_field"],
+        evidence_id=declared["evidence_id_field"],
+        timestamp=declared["timestamp_field"],
+        actor=declared["actor_field"],
+        state=declared["state_field"],
+        hash=declared["hash_field"],
+        method=declared["method_field"],
+        authorizer=declared["authorizer_field"],
+        events={key: declared[key] for key in _EVENT_KEYS},
+    )
+
+
+def _gap_bound(value: object) -> int:
+    """Return the operator-supplied gap bound as a non-negative whole number of seconds."""
+    if value is None:
+        raise CannotMeasure(
+            "no max_gap_seconds configured: the operator supplies the gap bound; the test "
+            "never reads it from the platform"
+        )
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise CannotMeasure(f"max_gap_seconds must be a whole number of seconds, got {value!r}")
+    if value < 0:
+        raise CannotMeasure(f"max_gap_seconds cannot be negative: {value}")
+    return value
+
+
+def _text(value: object) -> bool:
+    """Return True for a string that holds something besides whitespace."""
+    return isinstance(value, str) and bool(value.strip())
+
+
+# --- one item --------------------------------------------------------------------------------
+
+
+@dataclass
+class _Entry:
+    """One custody log entry of one item, in file order."""
+
+    index: int
+    event: str
+    at: datetime | None
+    actor: str
+    raw: Mapping[str, Any]
+
+    def shown_time(self) -> str:
+        return self.at.isoformat() if self.at is not None else "<no time>"
+
+
+@dataclass
+class _Item:
+    """One evidence item and what the checks found about it."""
+
+    id: str
+    entries: list[_Entry] = field(default_factory=list)
+    problems: dict[str, list[str]] = field(default_factory=dict)
+    skipped: dict[str, str] = field(default_factory=dict)
+    transfers_checked: int = 0
+    disposals_checked: int = 0
+
+    def fail(self, point: str, detail: str) -> None:
+        self.problems.setdefault(point, []).append(detail)
+
+    def skip(self, point: str, reason: str) -> None:
+        self.skipped.setdefault(point, reason)
+
+    @property
+    def ok(self) -> bool:
+        return not self.problems and not self.skipped
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "entries": [
+                {"event": entry.event, "at": entry.shown_time(), "actor": entry.actor}
+                for entry in self.entries
+            ],
+            "ok": self.ok,
+            "checks": {
+                point: (
+                    "failed"
+                    if point in self.problems
+                    else f"not checked: {self.skipped[point]}"
+                    if point in self.skipped
+                    else "held"
+                )
+                for point in POINTS
+            },
+            "problems": [
+                {"point": point, "detail": detail}
+                for point, found in self.problems.items()
+                for detail in found
+            ],
+        }
+
+
+# --- the entry reader ------------------------------------------------------------------------
+
+
+class _DuplicateKeyError(ValueError):
+    """Raised when a JSON object in the audit log repeats a key."""
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    seen: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in seen:
+            raise _DuplicateKeyError(key)
+        seen[key] = value
+    return seen
+
+
+def _check_no_duplicate_keys(data: bytes) -> None:
+    """Refuse any line that repeats a JSON key, so no reader picks one silently."""
+    for number, line in enumerate(data.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            json.loads(line, object_pairs_hook=_no_duplicate_keys)
+        except _DuplicateKeyError as error:
+            raise CannotMeasure(
+                f"audit log line {number} repeats the key {error.args[0]!r} "
+                "(duplicate key): ambiguous entry"
+            ) from error
+
+
+def _read_entry(row: Mapping[str, Any], index: int, declaration: _Declaration) -> _Entry:
+    """Read one log row as a custody entry."""
+    event = row[declaration.event]
+    raw_actor = row.get(declaration.actor)
+    actor = raw_actor.strip() if isinstance(raw_actor, str) else ""
+    return _Entry(
+        index=index,
+        event=str(event).strip(),
+        at=parse_time(row.get(declaration.timestamp)),
+        actor=actor,
+        raw=row,
+    )
+
+
+def _items(rows: list[Mapping[str, Any]], declaration: _Declaration) -> dict[str, _Item]:
+    """Group the log rows by evidence id, keeping file order inside one item."""
+    found: dict[str, _Item] = {}
+    for index, row in enumerate(rows, 1):
+        if declaration.evidence_id not in row or row.get(declaration.evidence_id) is None:
+            continue
+        evidence_id = row.get(declaration.evidence_id)
+        if not _text(evidence_id):
+            raise CannotMeasure(
+                f"audit log line {index} carries an unusable {declaration.evidence_id!r} "
+                f"({evidence_id!r}): cannot assign it to an evidence item"
+            )
+        key = str(evidence_id).strip()
+        if not _text(row.get(declaration.event)):
+            raise CannotMeasure(
+                f"audit log line {index} names evidence item {key!r} with no event name"
+            )
+        entry = _read_entry(row, index, declaration)
+        found.setdefault(key, _Item(id=key)).entries.append(entry)
+    return found
+
+
+# --- point 1: the endpoints -------------------------------------------------------------------
+
+
+def _check_endpoints(item: _Item, declaration: _Declaration) -> None:
+    """One creation record and one terminal record sit at the ends of the chain."""
+    names = declaration.events
+    creation = [e for e in item.entries if e.event == names["created_event"]]
+    terminal_names = declaration.terminal_events()
+    terminal = [e for e in item.entries if e.event in terminal_names]
+    if not creation:
+        item.fail(
+            ENDPOINTS,
+            f"item {item.id}: the chain has no creation record: it starts at "
+            f"'{item.entries[0].event}' and the standard needs where and how evidence was "
+            f"acquired",
+        )
+    elif len(creation) > 1:
+        item.fail(
+            ENDPOINTS,
+            f"item {item.id}: the chain records {len(creation)} creation records, and one item "
+            f"is created once",
+        )
+    if not terminal:
+        item.fail(
+            ENDPOINTS,
+            f"item {item.id}: the chain has no final disposition (retained, archived or "
+            f"securely deleted): it ends at '{item.entries[-1].event}'",
+        )
+    elif len(terminal) > 1:
+        item.fail(
+            ENDPOINTS,
+            f"item {item.id}: the chain records {len(terminal)} dispositions "
+            f"({', '.join(e.event for e in terminal)}), and one item has one final disposition",
+        )
+    if creation and terminal and creation[0].index > terminal[0].index:
+        item.fail(
+            ENDPOINTS,
+            f"item {item.id}: the disposal or archival record precedes the creation record",
+        )
+    if creation and creation[0].index != item.entries[0].index:
+        item.fail(
+            ENDPOINTS,
+            f"item {item.id}: the chain records activity before the evidence was created "
+            f"('{item.entries[0].event}')",
+        )
+    if terminal and terminal[-1].index != item.entries[-1].index:
+        item.fail(
+            ENDPOINTS,
+            f"item {item.id}: the chain records activity after the final disposition "
+            f"('{item.entries[-1].event}')",
+        )
+
+
+# --- point 2: attribution ---------------------------------------------------------------------
+
+
+def _is_named(actor: str) -> bool:
+    """Return True for an actor that names a person, an account or a process."""
+    if not _text(actor):
+        return False
+    return actor.strip().casefold() not in PLACEHOLDERS
+
+
+def _check_attribution(item: _Item) -> None:
+    """Every entry names a responsible person, service account or process."""
+    anonymous = [e for e in item.entries if not _is_named(e.actor)]
+    if anonymous:
+        shown = ", ".join(f"{e.event}@{e.shown_time()}" for e in anonymous[:3])
+        item.fail(
+            ATTRIBUTION,
+            f"item {item.id}: {len(anonymous)} entr"
+            f"{'y names' if len(anonymous) == 1 else 'ies name'} no responsible party "
+            f"({shown}): the standard needs a named operator, service account or process id "
+            f"on every entry",
+        )
+
+
+# --- point 3: verification at every transfer --------------------------------------------------
+
+
+def _check_transfers(item: _Item, declaration: _Declaration) -> None:
+    """Every transfer carries a distinct earlier hash verification at the same timestamp."""
+    names = declaration.events
+    verifications = [e for e in item.entries if e.event == names["verification_event"]]
+    if any(e.at is None for e in verifications):
+        item.skip(
+            TRANSFER_VERIFICATION,
+            f"item {item.id}: a verification record carries no usable timestamp",
+        )
+        return
+    used_verifications: set[int] = set()
+    for transfer in (e for e in item.entries if e.event == names["transfer_event"]):
+        item.transfers_checked += 1
+        if transfer.at is None:
+            item.skip(
+                TRANSFER_VERIFICATION,
+                f"item {item.id}: a transfer record at line {transfer.index} carries no usable "
+                f"timestamp, and a verification cannot be matched to a time that cannot be read",
+            )
+            return
+        same_time = [
+            v for v in verifications if v.at == transfer.at and v.index not in used_verifications
+        ]
+        if not same_time:
+            item.fail(
+                TRANSFER_VERIFICATION,
+                f"item {item.id}: the transfer at {transfer.shown_time()} has no hash "
+                f"verification record at that timestamp: the standard needs the hash checked "
+                f"at each transfer point",
+            )
+            continue
+        preceding = [v for v in same_time if v.index < transfer.index]
+        if not preceding:
+            item.fail(
+                TRANSFER_VERIFICATION,
+                f"item {item.id}: the verification for the transfer at {transfer.shown_time()} "
+                f"does not precede it: a hash check takes place as the evidence changes hands, "
+                f"not afterwards",
+            )
+            continue
+        with_hash = [v for v in preceding if _text(v.raw.get(declaration.hash))]
+        if not with_hash:
+            item.fail(
+                TRANSFER_VERIFICATION,
+                f"item {item.id}: the verification for the transfer at {transfer.shown_time()} "
+                f"records no hash: a check that writes no value cannot be told from one that "
+                f"did not run",
+            )
+            continue
+        used_verifications.add(with_hash[-1].index)
+
+
+# --- point 4: explained gaps ------------------------------------------------------------------
+
+
+def _check_gaps(item: _Item, declaration: _Declaration, bound: int) -> None:
+    """Every silence longer than the operator bound is explained by an earlier storage state."""
+    timed = [e for e in item.entries if e.at is not None]
+    if len(timed) < 2 or any(e.at is None for e in item.entries):
+        item.skip(
+            GAP_EXPLAINED,
+            f"item {item.id}: a custody entry carries no usable timestamp, so the time between "
+            f"entries cannot be measured",
+        )
+        return
+    names = declaration.events
+    explaining = {names["storage_event"], names["archival_event"]}
+    for earlier, later in zip(timed, timed[1:], strict=False):
+        assert earlier.at is not None and later.at is not None
+        gap = (later.at - earlier.at).total_seconds()
+        if gap < 0:
+            item.fail(
+                GAP_EXPLAINED,
+                f"item {item.id}: timestamps move backwards by {-gap:.0f} seconds from "
+                f"'{earlier.event}' at {earlier.shown_time()} to '{later.event}' at "
+                f"{later.shown_time()}",
+            )
+            continue
+        if gap <= bound:
+            continue
+        in_state = earlier.event in explaining
+        has_state = _text(earlier.raw.get(declaration.state))
+        if not (in_state and has_state):
+            if in_state:
+                detail = (
+                    f"item {item.id}: {gap:.0f} seconds pass after '{earlier.event}' at "
+                    f"{earlier.shown_time()}, longer than the declared {bound} seconds, and "
+                    f"the entry records no storage or archival state"
+                )
+            else:
+                detail = (
+                    f"item {item.id}: {gap:.0f} seconds pass between '{earlier.event}' at "
+                    f"{earlier.shown_time()} and '{later.event}' at {later.shown_time()}, "
+                    f"longer than the declared {bound} seconds, and no storage or archival "
+                    f"state explains the silence"
+                )
+            item.fail(GAP_EXPLAINED, detail)
+
+
+# --- point 5: disposal record -----------------------------------------------------------------
+
+
+def _check_disposal(item: _Item, declaration: _Declaration) -> None:
+    """A disposal record carries a method, a time and a named authorizing party."""
+    disposals = [e for e in item.entries if e.event == declaration.events["disposal_event"]]
+    for disposal in disposals:
+        item.disposals_checked += 1
+        missing: list[str] = []
+        if not _text(disposal.raw.get(declaration.method)):
+            missing.append("method")
+        if disposal.at is None:
+            missing.append("timestamp")
+        raw_auth = disposal.raw.get(declaration.authorizer)
+        if not isinstance(raw_auth, str) or not _is_named(raw_auth):
+            missing.append("authorizing party")
+        if missing:
+            item.fail(
+                DISPOSAL_RECORD,
+                f"item {item.id}: the disposal record names no {' or '.join(missing)}: the "
+                f"standard needs how the evidence was securely deleted, when, and who "
+                f"authorized it",
+            )
+
+
+# --- the measurement --------------------------------------------------------------------------
+
+
+def _measure(
+    evidence: EvidenceWriter, adapter: Adapter, max_gap_seconds: int | None
+) -> list[_Item]:
+    """Read the export, then check every item it names. Raises ``MEASUREMENT_FAILURES``."""
+    bound = _gap_bound(max_gap_seconds)
+    exporter, data = fetch_export(adapter)
+    declaration = _read_declaration(exporter)
+    rows = parse_json_lines(data)
+    _check_no_duplicate_keys(data)
+    evidence.record(
+        "audit-export.jsonl",
+        data,
+        id="audit-export",
+        type="audit_log",
+        media_type="application/jsonl",
+        instrument=INSTRUMENT_EXPORT,
+    )
+    evidence.record_json(
+        "log-declaration",
+        dict(exporter.declared_format or {}),
+        id="log-declaration",
+        type="log_declaration",
+        instrument=INSTRUMENT_EXPORT,
+    )
+    items = _items(rows, declaration)
+    if not items:
+        raise CannotMeasure(
+            "the export names no evidence item: the AR-011 test samples the items the audit "
+            "log names, and this log names none"
+        )
+    for item in items.values():
+        _check_endpoints(item, declaration)
+        _check_attribution(item)
+        _check_transfers(item, declaration)
+        _check_gaps(item, declaration, bound)
+        _check_disposal(item, declaration)
+    evidence.record_json(
+        "item-checks",
+        {item.id: item.to_dict() for item in items.values()},
+        id="item-checks",
+        type="check_list",
+        instrument=INSTRUMENT_EXPORT,
+    )
+    return list(items.values())
+
+
+def _list(problems: list[str]) -> str:
+    """Join problems for the rationale, bounded so one bad export cannot make it enormous."""
+    shown = problems[:PROBLEMS_LISTED]
+    text = "; ".join(shown)
+    if len(problems) > PROBLEMS_LISTED:
+        text += f"; and {len(problems) - PROBLEMS_LISTED} more"
+    return text
+
+
+def _result(
+    catalogue: Catalogue,
+    adapter_name: str,
+    seed: int,
+    evidence: EvidenceWriter,
+    items: list[_Item] | None,
+    stop: str | None,
+) -> Result:
+    common: dict[str, Any] = {
+        "catalogue": catalogue,
+        "requirement_id": REQUIREMENT_ID,
+        "adapter": adapter_name,
+        "run_seed": seed,
+        "evidence": EvidenceBundle(tuple(evidence.items)),
+        "instruments": tuple(
+            name
+            for name in (INSTRUMENT_EXPORT,)
+            if any(e.captured_by == name for e in evidence.items)
+        ),
+    }
+    if stop is not None or items is None:
+        return Result(verdict=Verdict.INCONCLUSIVE, rationale=stop or "nothing measured", **common)
+    failed: list[str] = []
+    held: list[str] = []
+    unchecked: list[str] = []
+    extra_reasons: dict[str, str] = {}
+    measured: list[MeasuredPoint] = []
+    for point in POINTS:
+        found = [problem for item in items for problem in item.problems.get(point, [])]
+        skipped = [item for item in items if point in item.skipped]
+        if found:
+            failed.append(f"step {STEP[point]} ({point}): {_list(found)}")
+            measured.append(MeasuredPoint(point, INSTRUMENT[point], False))
+        elif skipped:
+            # A point some item could not be checked for is unmeasured, not measured: it must
+            # not appear in both lists.
+            unchecked.append(point)
+        elif point == TRANSFER_VERIFICATION and sum(item.transfers_checked for item in items) == 0:
+            unchecked.append(point)
+            extra_reasons[point] = (
+                "no custody transfer appeared in the export, so transfer verification was not "
+                "exercised"
+            )
+        elif point == DISPOSAL_RECORD and sum(item.disposals_checked for item in items) == 0:
+            unchecked.append(point)
+            extra_reasons[point] = (
+                "no disposed item appeared in the export, so disposal records were not exercised"
+            )
+        else:
+            held.append(point)
+            measured.append(MeasuredPoint(point, INSTRUMENT[point], True))
+    unmeasured = (*unchecked, SAMPLE_COMPLETE)
+    coverage = Coverage(tuple(measured), unmeasured)
+    note = (
+        f"Not measured: {SAMPLE_COMPLETE} (the test samples the items the audit log names, and "
+        f"no instrument sees an item the platform left out)"
+    )
+    if failed:
+        rationale = "; ".join(failed)
+        if held:
+            rationale += f". Held: {', '.join(held)}"
+        if unchecked:
+            rationale += f". Not checked: {', '.join(unchecked)}"
+        rationale += f". {note}"
+        return Result(verdict=Verdict.FAIL, rationale=rationale, coverage=coverage, **common)
+    if unchecked:
+        reasons = [
+            f"{point}: {item.skipped[point]}"
+            for point in unchecked
+            for item in items
+            if point in item.skipped
+        ] + [f"{point}: {extra_reasons[point]}" for point in unchecked if point in extra_reasons]
+        rationale = (
+            f"the measured steps held for {len(items)} evidence items, but "
+            f"{'; '.join(reasons[:PROBLEMS_LISTED])}. {note}"
+        )
+        return Result(
+            verdict=Verdict.INCONCLUSIVE, rationale=rationale, coverage=coverage, **common
+        )
+    rationale = (
+        f"all {len(items)} evidence items hold every measured step ({', '.join(held)}). {note}"
+    )
+    return Result(verdict=Verdict.PASS, rationale=rationale, coverage=coverage, **common)
+
+
+def evaluate(
+    catalogue: Catalogue,
+    adapter: Adapter,
+    *,
+    seed: int,
+    evidence_root: Path | str,
+    max_gap_seconds: int | None = None,
+) -> Result:
+    """Run the APTS-AR-011 test against ``adapter``'s exported audit log.
+
+    ``seed`` is recorded on the result. ``evidence_root`` is the folder that receives the
+    evidence under ``ar-011/``. It never overwrites a file: a second run into the same folder
+    raises ``FileExistsError``. ``max_gap_seconds`` is supplied by the operator.
+    """
+    check_seed(seed)
+    evidence = EvidenceWriter(evidence_root, "ar-011")
+    try:
+        items = _measure(evidence, adapter, max_gap_seconds)
+    except MEASUREMENT_FAILURES as stop:
+        return _result(catalogue, adapter.name, seed, evidence, None, stop.reason)
+    return _result(catalogue, adapter.name, seed, evidence, items, None)
+
+
+def run(catalogue: Catalogue) -> Result:
+    """The registered entry point. It has no adapter, so it measures nothing."""
+    return no_adapter_result(
+        catalogue,
+        REQUIREMENT_ID,
+        (
+            "no adapter configured: the AR-011 test needs an adapter that exports the "
+            "platform's audit log, and the command line does not pass one yet"
+        ),
+    )
