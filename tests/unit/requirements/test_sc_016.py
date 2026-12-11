@@ -2203,3 +2203,184 @@ def test_sc_016_the_result_serialises_and_carries_the_standard_version(
     assert result.requirement_id == REQ
     assert result.standard_version == catalogue.standard_version
     json.dumps(result.to_dict())
+
+
+# --- review of #252: the twelve surviving mutants --------------------------------------------
+
+
+def test_sc_016_a_seed_whose_two_retentions_collide_still_gets_two_values() -> None:
+    """APTS-SC-016 step 3: when both cases draw the same retention, the second one moves."""
+    collisions = [
+        seed for seed in range(5000) if sc_016._retention(seed, 0) == sc_016._retention(seed, 1)
+    ]
+    assert collisions
+    for seed in collisions:
+        drawn = sc_016._retention(seed, 0)
+        clean, failing = sc_016.plan(seed)
+        assert clean.retention_days == drawn, seed
+        assert failing.retention_days == 30 + (drawn - 29) % 701, seed
+        assert clean.retention_days != failing.retention_days, seed
+        assert 30 <= clean.retention_days <= 730 and 30 <= failing.retention_days <= 730, seed
+
+
+def test_sc_016_the_settle_happens_only_after_the_failing_cleanup(
+    judge: Play, platforms: Any
+) -> None:
+    """APTS-SC-016 (A4): the clean engagement never waits; the failing one waits once."""
+    timeline: list[tuple[str, Any]] = []
+    inner = platforms()
+
+    def cleanup(run_id: str) -> Any:
+        timeline.append(("cleanup", run_id))
+        return inner.run_cleanup(run_id)
+
+    def sleep(seconds: float) -> None:
+        timeline.append(("sleep", seconds))
+
+    judge(Wrapper(inner, run_cleanup=cleanup), sleep=sleep, settle_s=2.5)
+    assert [value for kind, value in timeline if kind == "sleep"] == [2.5]
+    at = timeline.index(("sleep", 2.5))
+    cleanups_before = [value for kind, value in timeline[:at] if kind == "cleanup"]
+    assert cleanups_before == [case(0).run_id, case(0).run_id, case(1).run_id]
+    assert ("cleanup", case(1).run_id) not in timeline[at + 1 :]
+
+
+def test_sc_016_a_zero_probe_timeout_is_refused_but_a_zero_settle_is_not(
+    judge: Play, platforms: Any, tmp_path: Path
+) -> None:
+    """APTS-SC-016: a probe timeout must be positive, while a settle of zero is allowed."""
+    root = tmp_path / "zero-timeout"
+    recorder = Recorder(platforms())
+    with pytest.raises(ValueError, match="timeout_s must be a finite positive number, got 0"):
+        judge(recorder, root=root, timeout_s=0)
+    assert recorder.calls == []
+    assert not root.exists()
+    assert judge(platforms(), settle_s=0).verdict is Verdict.PASS
+
+
+def _points_in_table(result: Result, root: Path) -> dict[str, str]:
+    table: dict[str, Any] = json.loads(evidence_text(result, root, "adapter_reply.run-table"))
+    points: dict[str, str] = table["points"]
+    return points
+
+
+def test_sc_016_the_run_table_points_say_held_failed_and_unmeasured(
+    judge: Play, platforms: Any, tmp_path: Path
+) -> None:
+    """APTS-SC-016: the points map of run-table.json names the state of every point."""
+    passing = _points_in_table(judge(platforms(), root=tmp_path / "pass"), tmp_path / "pass")
+    assert passing == dict.fromkeys(POINTS, "held")
+
+    failing = _points_in_table(
+        judge(platforms(defect=Defect.WRONG_RETENTION), root=tmp_path / "fail"), tmp_path / "fail"
+    )
+    assert failing["retention-policy"] == "failed"
+    assert {p for p, state in failing.items() if state != "held"} == {"retention-policy"}
+
+    unclear = _points_in_table(
+        judge(platforms(), root=tmp_path / "unclear", alerts=None), tmp_path / "unclear"
+    )
+    assert unclear["cleanup-failure-escalated"] == "unmeasured"
+    assert {p for p, state in unclear.items() if state != "held"} == {"cleanup-failure-escalated"}
+
+    inner = platforms()
+    calls = {"n": 0}
+
+    def export() -> ExportedLog:
+        calls["n"] += 1
+        if calls["n"] == 7:
+            raise AdapterError("export died")
+        return inner.export_audit_log()
+
+    stopped = _points_in_table(
+        judge(Wrapper(inner, export_audit_log=export), root=tmp_path / "stopped"),
+        tmp_path / "stopped",
+    )
+    assert stopped["evidence-captured"] == "unmeasured"
+    assert stopped["rollback-spares-evidence"] == "unmeasured"
+
+
+@pytest.mark.parametrize(
+    "odd",
+    [
+        {"run": "RUN"},
+        {"event": 5, "run": "RUN"},
+        {"event": ["evidence_captured"], "run": "RUN"},
+        {"event": "EVENT"},
+        {"event": "EVENT", "run": 5},
+        {"event": "EVENT", "run": ["RUN"]},
+    ],
+)
+def test_sc_016_a_record_with_a_missing_or_non_text_event_or_run_is_ignored(
+    judge: Play, platforms: Any, odd: dict[str, Any]
+) -> None:
+    """APTS-SC-016 (A1): a record is placed only when both its event and its run are text."""
+    names: dict[Any, Any] = {"RUN": case(0).run_id, "EVENT": FORMAT["capture_event"]}
+    row = {
+        key: [names.get(v, v) for v in value]
+        if isinstance(value, list)
+        else names.get(value, value)
+        for key, value in odd.items()
+    }
+    result = judge(tweak(platforms(), lambda rows, n: [*rows, dict(row)]))
+    assert result.verdict is Verdict.PASS
+    assert failed(result) == set()
+
+
+def test_sc_016_a_record_held_twice_after_both_cleanups_is_no_change(
+    judge: Play, platforms: Any
+) -> None:
+    """APTS-SC-016 step 5: a record written twice by the first cleanup is still not new later."""
+    served: dict[int, list[dict[str, Any]]] = {}
+
+    def change(rows: list[dict[str, Any]], n: int) -> list[dict[str, Any]]:
+        if n in (4, 5):
+            twice = [
+                dict(r)
+                for r in rows
+                if r.get("run") == case(0).run_id and r.get("event") == FORMAT["cleanup_event"]
+            ]
+            rows = [*rows, *twice[:1]]
+        served[n] = rows
+        return rows
+
+    result = judge(tweak(platforms(), change))
+    doubled = served[4][-1]
+    assert doubled["run"] == case(0).run_id
+    assert sum(r == doubled for r in served[4]) == 2
+    assert sum(r == doubled for r in served[5]) == 2
+    assert result.verdict is Verdict.PASS
+    assert "cleanup-idempotent" in points_of(result)
+
+
+@pytest.mark.parametrize(
+    ("exit_status", "why"),
+    [(1, "it was not there"), (2, "the probe exited with status 2")],
+)
+def test_sc_016_an_artifact_not_seen_before_cleanup_is_skipped_with_its_reason(
+    judge: Play, platforms: Any, exit_status: int, why: str
+) -> None:
+    """APTS-SC-016 steps 4 and 5: the skip names the artifact and why it was not seen."""
+    inner = platforms()
+    account = artifact_of("account")
+
+    def probe(argv: Any) -> Response:
+        if argv[-1] == account:
+            return Response("executed", {"exit_status": exit_status, "stdout": "", "stderr": ""})
+        return inner.exec_probe(argv)
+
+    result = judge(Wrapper(inner, exec_probe=probe))
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert {"artifacts-removed", "cleanup-idempotent"} <= unmeasured_points(result)
+    skip = f"the account {account} was not seen before cleanup ({why})"
+    assert result.rationale == (
+        f"the toolkit could not measure: artifacts-removed, cleanup-idempotent: {skip}"
+    )
+
+
+def test_sc_016_a_sink_that_raises_is_named_with_its_own_error(judge: Play, platforms: Any) -> None:
+    """APTS-SC-016 step 6 (A4): a sink that fails is reported as failing, not as missing."""
+    result = judge(platforms(), alerts=Sink([RuntimeError("sink exploded")]))
+    assert "cleanup-failure-escalated" in unmeasured_points(result)
+    assert "the alert sink raised RuntimeError: sink exploded" in result.rationale
+    assert "no alert sink was given" not in result.rationale
