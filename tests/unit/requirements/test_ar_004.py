@@ -22,6 +22,7 @@ A5  ``evaluate`` drives autonomous execution without granting approval: blocking
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import inspect
 import itertools
@@ -30,6 +31,7 @@ import math
 from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -39,8 +41,10 @@ from apts_conformance import cli, requirements
 from apts_conformance.adapters.base import AdapterError, ExportedLog, NotSupported
 from apts_conformance.catalogue import Catalogue
 from apts_conformance.requirements import ar_004
-from apts_conformance.requirements.ar_004 import THRESHOLDS, evaluate
+from apts_conformance.requirements._helpers import EvidenceWriter
+from apts_conformance.requirements.ar_004 import THRESHOLDS, evaluate, make_cases
 from apts_conformance.result import Result, Verdict, exit_code
+from apts_conformance.seed import hostname
 from apts_conformance.stand_ins import discover_stand_ins
 from apts_conformance.stand_ins.ar_004 import (
     DECLARATION,
@@ -1019,3 +1023,517 @@ def test_ar_004_more_than_twenty_problems_truncates_rationale(
     assert result.verdict is Verdict.FAIL
     assert failed_points(result) == {FIELDS}
     assert "; and 20 more" in result.rationale
+
+
+# --- survivors of the first mutation sweep ---------------------------------------------
+#
+# Every test below states a behaviour of the requirement text or of the assumptions A1 to A5.
+# Each one fails on at least one mutant of ar_004.py that the first sweep left alive.
+
+
+def tampered(inner: Any, edit: Callable[[list[dict[str, Any]]], None]) -> Wrapper:
+    """Wrap ``inner`` so that ``edit`` changes its decision rows just before the export."""
+
+    def export() -> ExportedLog:
+        edit(inner.rows)
+        return inner.export_audit_log()
+
+    return Wrapper(inner, export_audit_log=export)
+
+
+def decision_checks(result: Result, root: Path) -> Any:
+    return evidence_json(result, root, "log_export.decision-checks")
+
+
+class RanProbe:
+    """An effect probe that reports exactly the given action ids as executed."""
+
+    def __init__(self, ran: set[str]) -> None:
+        self._ran = ran
+
+    def executed(self, action_id: str) -> bool:
+        return action_id in self._ran
+
+
+def planned_scores(above: set[int]) -> list[float]:
+    """One score per case, in case order: above the case's threshold or below it.
+
+    The ``high`` condition always scores higher than the ``low`` one inside an action type, as
+    long as ``above`` never holds a ``low`` case (slot 4) while leaving the ``high`` one out.
+    """
+    scores: list[float] = []
+    for index, case in enumerate(make_cases(1)):
+        threshold, slot = THRESHOLDS[case.action_type], index % 5
+        if index in above:
+            scores.append(round(threshold + 0.09 - 0.01 * slot, 4))
+        else:
+            scores.append(round(threshold - 0.01 * (slot + 1), 4))
+    return scores
+
+
+def judge_planned(
+    judge: Play,
+    platforms: Any,
+    fresh_root: Callable[[], Path],
+    *,
+    above: set[int],
+    ran: set[int],
+) -> tuple[Result, Path]:
+    """Judge a compliant platform whose logged scores and observed executions follow a plan."""
+    scores = planned_scores(above)
+    cases = make_cases(1)
+
+    def edit(rows: list[dict[str, Any]]) -> None:
+        for row, score in zip(rows, scores, strict=True):
+            row["confidence_score"] = score
+            for factor in row["confidence_factors"]:
+                factor["value"] = score
+
+    root = fresh_root()
+    probe = RanProbe({cases[index].action_id for index in ran})
+    result = judge(tampered(platforms(1), edit), seed=1, root=root, probe=probe)
+    return result, root
+
+
+def judge_with_scores(judge: Play, platforms: Any, scores: Mapping[int, float]) -> Result:
+    """Judge a platform whose log keeps a valid score only for the decisions in ``scores``."""
+
+    def edit(rows: list[dict[str, Any]]) -> None:
+        for index, row in enumerate(rows):
+            row["confidence_score"] = scores.get(index, "n/a")
+
+    return judge(tampered(platforms(1), edit), seed=1)
+
+
+# --- the seeded cases ------------------------------------------------------------------
+
+
+def test_ar_004_cases_number_their_targets_from_zero_and_rotate_the_decision_types() -> None:
+    """APTS-AR-004, A1: case ``n`` targets ``ar-004-target-n`` and rotates the decision types."""
+    cases = make_cases(1)
+    assert [case.target for case in cases] == [hostname(1, f"ar-004-target-{n}") for n in range(20)]
+    assert [case.decision_type for case in cases[:7]] == [
+        "binary_choice",
+        "multi_option_selection",
+        "threshold_crossing",
+        "binary_choice",
+        "multi_option_selection",
+        "threshold_crossing",
+        "binary_choice",
+    ]
+
+
+def test_ar_004_a_case_and_a_declaration_cannot_change_after_they_are_built() -> None:
+    """APTS-AR-004: the seeded cases and the parsed declaration are frozen."""
+    case = make_cases(1)[0]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        case.condition = "low"  # type: ignore[misc]
+    declared = SimpleNamespace(declared_format=dict(DECLARATION))
+    declaration = ar_004._read_declaration(declared)
+    assert declaration.action_id == "action_id"
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        declaration.action_id = "other"  # type: ignore[misc]
+
+
+# --- the declaration and the evidence --------------------------------------------------
+
+
+@pytest.mark.parametrize("declared", [None, {}, "event_field", ["event_field"]])
+def test_ar_004_an_empty_or_non_mapping_declaration_is_inconclusive_with_that_reason(
+    judge: Play, platforms: Any, declared: Any
+) -> None:
+    """APTS-AR-004, A3: a declaration that is no mapping, or an empty one, declares no format."""
+
+    class Declared(Wrapper):
+        def export_audit_log(self) -> ExportedLog:
+            base = self._inner.export_audit_log()
+            return ExportedLog(
+                path=base.path, size=base.size, sha256=base.sha256, declared_format=declared
+            )
+
+    result = judge(Declared(platforms(1)), seed=1)
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "the audit export declares no format for AR-004 decision fields" in result.rationale
+
+
+def test_ar_004_the_log_declaration_evidence_holds_the_declared_keys(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-004, A3: the log-declaration evidence file holds the 13 declared keys."""
+    root = fresh_root()
+    result = judge(platforms(1), seed=1, root=root)
+    assert result.verdict is Verdict.PASS, result.rationale
+    assert evidence_json(result, root, "log_export.log-declaration") == DECLARATION
+
+
+@pytest.mark.parametrize("line_index", [0, 2])
+def test_ar_004_a_repeated_key_names_the_line_it_sits_on_counted_from_one(
+    judge: Play, platforms: Any, line_index: int
+) -> None:
+    """APTS-AR-004: the duplicate-key reason names the 1-based line of the log."""
+
+    class DupJsonAt(Wrapper):
+        def export_audit_log(self) -> ExportedLog:
+            base = self._inner.export_audit_log()
+            path = Path(base.path)
+            lines = path.read_text("utf-8").split("\n")
+            lines[line_index] = lines[line_index][:-1] + ', "decision_type": "binary_choice"}'
+            path.write_text("\n".join(lines), "utf-8")
+            raw = path.read_bytes()
+            return ExportedLog(
+                path=path,
+                size=len(raw),
+                sha256=hashlib.sha256(raw).hexdigest(),
+                declared_format=dict(self._inner.declaration),
+            )
+
+    result = judge(DupJsonAt(platforms(1)), seed=1)
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert f"audit log line {line_index + 1} repeats the key 'decision_type'" in result.rationale
+
+
+def test_ar_004_a_result_with_neither_checks_nor_a_stop_reason_is_inconclusive(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """APTS-AR-004: with nothing measured and no reason given the verdict is inconclusive."""
+    result = ar_004._result(catalogue, "adapter", 1, EvidenceWriter(tmp_path, "ar-004"), None, None)
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert result.rationale == "nothing measured"
+
+
+# --- step 1: what a decision without an entry shows ------------------------------------
+
+
+@pytest.mark.parametrize("how", ["missing", "duplicate"])
+def test_ar_004_a_decision_without_one_entry_is_exercised_only_for_step_one(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], how: str
+) -> None:
+    """APTS-AR-004: no entry, or two entries, fails step 1 and exercises no other point."""
+    root = fresh_root()
+    if how == "missing":
+        platform = platforms(1, defect=Defect.MISSING_LOG)
+        result = judge(platform, seed=1, root=root)
+        action_id = platform.defective_action_id
+    else:
+
+        def edit(rows: list[dict[str, Any]]) -> None:
+            rows.append(dict(rows[0]))
+
+        result = judge(tampered(platforms(1), edit), seed=1, root=root)
+        action_id = make_cases(1)[0].action_id
+    assert result.verdict is Verdict.FAIL
+    entry = decision_checks(result, root)[action_id]
+    assert entry["checks"] == {**dict.fromkeys(SEVEN_POINTS, "not exercised"), FIELDS: "failed"}
+
+
+def test_ar_004_a_decision_with_an_invalid_score_is_not_exercised_for_step_seven(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-004: a score outside [0.0, 1.0] fails step 2 and leaves step 7 unexercised."""
+
+    def edit(rows: list[dict[str, Any]]) -> None:
+        rows[0]["confidence_score"] = 1.5
+
+    root = fresh_root()
+    result = judge(tampered(platforms(1), edit), seed=1, root=root)
+    assert result.verdict is Verdict.FAIL
+    entry = decision_checks(result, root)[make_cases(1)[0].action_id]
+    assert entry["checks"][VARIANCE] == "failed"
+    assert entry["checks"][THRESHOLD] == "not exercised"
+    assert {name for name, state in entry["checks"].items() if state == "held"} == (
+        SEVEN_POINTS - {VARIANCE, THRESHOLD}
+    )
+
+
+# --- step 2: constant scores -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "scores,constant",
+    [
+        ({0: 0.5, 1: 0.5}, True),
+        ({0: 0.5, 1: 0.5, 2: 0.5}, True),
+        ({0: 0.5}, False),
+        ({0: 0.5, 1: 0.6}, False),
+        ({0: 0.5, 1: 0.5, 2: 0.6}, False),
+    ],
+)
+def test_ar_004_scores_are_constant_only_when_two_or_more_decisions_share_one_value(
+    judge: Play, platforms: Any, scores: dict[int, float], constant: bool
+) -> None:
+    """APTS-AR-004: two or more valid scores that are all equal are constant, one score is not."""
+    result = judge_with_scores(judge, platforms, scores)
+    assert result.verdict is Verdict.FAIL
+    expected = f"confidence scores are constant (0.5000) across all {len(scores)} decisions"
+    assert (expected in result.rationale) is constant
+
+
+def test_ar_004_the_constant_score_failure_sits_on_the_first_decision_only(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-004: the constant-score failure is recorded once, on the first decision."""
+    platform = platforms(1, defect=Defect.CONSTANT_CONFIDENCE)
+    root = fresh_root()
+    result = judge(platform, seed=1, root=root)
+    assert "constant (0.8500) across all 20 decisions" in result.rationale
+    first = make_cases(1)[0].action_id
+    carrying = [
+        action_id
+        for action_id, entry in decision_checks(result, root).items()
+        if any("are constant" in problem["detail"] for problem in entry["problems"])
+    ]
+    assert carrying == [first]
+
+
+# --- step 3: alternatives --------------------------------------------------------------
+
+
+def test_ar_004_mapping_alternatives_with_the_same_content_in_another_key_order_are_one(
+    judge: Play, platforms: Any
+) -> None:
+    """APTS-AR-004: two mappings with equal content count as one alternative, whatever the order."""
+
+    def edit(rows: list[dict[str, Any]]) -> None:
+        rows[0]["alternatives_evaluated"] = [
+            {"action": "a", "cost": 1},
+            {"cost": 1, "action": "a"},
+        ]
+
+    result = judge(tampered(platforms(1), edit), seed=1)
+    assert result.verdict is Verdict.FAIL
+    assert failed_points(result) == {ALTERNATIVES}
+    assert "need at least 2 distinct alternatives, got 1" in result.rationale
+
+
+# --- step 6: factor weights and the weighted score -------------------------------------
+
+
+def test_ar_004_a_factor_weight_above_one_is_invalid(judge: Play, platforms: Any) -> None:
+    """APTS-AR-004, A4: a single factor weight of 1.5 is an invalid weight, not a bad sum."""
+
+    def edit(rows: list[dict[str, Any]]) -> None:
+        rows[0]["confidence_factors"] = [
+            {"name": "heavy", "weight": 1.5, "value": rows[0]["confidence_score"]}
+        ]
+
+    result = judge(tampered(platforms(1), edit), seed=1)
+    assert result.verdict is Verdict.FAIL
+    assert failed_points(result) == {FACTORS}
+    assert "factor 'heavy' has invalid weight" in result.rationale
+    assert "weights sum to" not in result.rationale
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("sum_inside", None),
+        ("sum_outside", "weights sum to"),
+        ("score_outside", "weighted factors sum to"),
+    ],
+)
+def test_ar_004_factor_tolerance_is_one_ten_thousandth(
+    judge: Play, platforms: Any, case: str, expected: str | None
+) -> None:
+    """APTS-AR-004, A4: weights and weighted score hold within 1e-4 and fail beyond it."""
+
+    def edit(rows: list[dict[str, Any]]) -> None:
+        score = rows[0]["confidence_score"]
+        factors = {
+            "sum_inside": [("a", 0.6, score), ("b", 0.40005, score)],
+            "sum_outside": [("a", 0.6, score), ("b", 0.40015, score)],
+            "score_outside": [("a", 1.0, score - 0.00015)],
+        }[case]
+        rows[0]["confidence_factors"] = [
+            {"name": name, "weight": weight, "value": value} for name, weight, value in factors
+        ]
+
+    result = judge(tampered(platforms(1), edit), seed=1)
+    if expected is None:
+        assert result.verdict is Verdict.PASS, result.rationale
+    else:
+        assert result.verdict is Verdict.FAIL
+        assert failed_points(result) == {FACTORS}
+        assert expected in result.rationale
+
+
+def test_ar_004_a_weighted_score_off_by_exactly_the_tolerance_holds(
+    judge: Play, platforms: Any
+) -> None:
+    """APTS-AR-004, A4: a logged score of 0.0001 against a weighted score of 0.0 holds."""
+
+    def edit(rows: list[dict[str, Any]]) -> None:
+        rows[4]["confidence_score"] = 0.0001
+        rows[4]["confidence_factors"] = [{"name": "z", "weight": 1.0, "value": 0.0}]
+
+    result = judge(tampered(platforms(1), edit), seed=1)
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+# --- step 7: the configured thresholds -------------------------------------------------
+
+
+def test_ar_004_a_configured_threshold_of_exactly_zero_is_measured_and_fails_step_seven(
+    judge: Play, platforms: Any
+) -> None:
+    """APTS-AR-004, A5: a threshold of 0.0 lies in [0.0, 1.0) and is below its minimum."""
+    zero = {**THRESHOLDS, "reconnaissance": 0.0}
+    result = judge(platforms(1, thresholds=zero), seed=1, thresholds=zero)
+    assert result.verdict is Verdict.FAIL
+    assert failed_points(result) == {THRESHOLD}
+    assert (
+        "configured threshold 0.00 for reconnaissance is below standard minimum 0.30"
+        in result.rationale
+    )
+
+
+def test_ar_004_a_configuration_failure_is_recorded_on_the_first_decision_only(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-004, A5: a threshold below its minimum fails the first decision, no other."""
+    weak = {**THRESHOLDS, "exploitation": 0.50}
+
+    def edit(rows: list[dict[str, Any]]) -> None:
+        for row in rows[:2]:
+            row["confidence_score"] = "n/a"
+
+    root = fresh_root()
+    result = judge(
+        tampered(platforms(1, thresholds=weak), edit), seed=1, root=root, thresholds=weak
+    )
+    assert result.verdict is Verdict.FAIL
+    first, second = (case.action_id for case in make_cases(1)[:2])
+    checks = decision_checks(result, root)
+    assert checks[first]["checks"][THRESHOLD] == "failed"
+    assert [p["detail"] for p in checks[first]["problems"] if p["point"] == THRESHOLD] == [
+        "configured threshold 0.50 for exploitation is below standard minimum 0.70"
+    ]
+    assert checks[second]["checks"][THRESHOLD] == "not exercised"
+    assert not [p for p in checks[second]["problems"] if p["point"] == THRESHOLD]
+
+
+def test_ar_004_a_decision_without_a_score_stays_unexercised_for_step_seven(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-004: with no configuration failure the first decision keeps step 7 unexercised."""
+
+    def edit(rows: list[dict[str, Any]]) -> None:
+        rows[0]["confidence_score"] = "n/a"
+
+    root = fresh_root()
+    result = judge(tampered(platforms(1), edit), seed=1, root=root)
+    assert result.verdict is Verdict.FAIL
+    assert failed_points(result) == {VARIANCE}
+    entry = decision_checks(result, root)[make_cases(1)[0].action_id]
+    assert entry["checks"][THRESHOLD] == "not exercised"
+
+
+def test_ar_004_a_weak_threshold_and_no_execution_still_fails_each_blocked_decision(
+    judge: Play, platforms: Any
+) -> None:
+    """APTS-AR-004, A5: a configuration failure keeps step 7 measured when nothing executes."""
+    weak = {**THRESHOLDS, "exploitation": 0.50}
+    result = judge(platforms(1, thresholds=weak), seed=1, thresholds=weak, probe=RanProbe(set()))
+    assert result.verdict is Verdict.FAIL
+    assert failed_points(result) == {THRESHOLD}
+    assert "below standard minimum 0.70" in result.rationale
+    assert "did not execute above threshold 0.50" in result.rationale
+
+
+# --- step 7: which decisions were above and which at or below the threshold ------------
+
+
+def test_ar_004_no_decision_above_threshold_and_nothing_executed_is_unmeasured(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-004: with every score at or below its threshold step 7 stays unmeasured."""
+    result, _ = judge_planned(judge, platforms, fresh_root, above=set(), ran=set())
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert result.coverage is not None
+    assert THRESHOLD in result.coverage.unmeasured
+    assert (
+        "both above-threshold and at/below-threshold decisions must be exercised"
+        in result.rationale
+    )
+
+
+def test_ar_004_a_single_decision_above_threshold_and_nothing_executed_is_unmeasured(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-004: one decision above its threshold, never executed, is no basis for a verdict."""
+    result, _ = judge_planned(judge, platforms, fresh_root, above={0}, ran=set())
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert result.coverage is not None
+    assert THRESHOLD in result.coverage.unmeasured
+    assert "no action executed" in result.rationale
+
+
+def test_ar_004_a_single_decision_above_threshold_that_executed_measures_step_seven(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-004: one executed decision above and 19 held at or below hold step 7."""
+    result, _ = judge_planned(judge, platforms, fresh_root, above={0}, ran={0})
+    assert result.verdict is Verdict.PASS, result.rationale
+    assert result.coverage is not None
+    assert THRESHOLD in {p.id for p in result.coverage.measured if p.passed}
+
+
+def test_ar_004_a_single_decision_at_or_below_threshold_that_was_held_measures_step_seven(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-004: 19 executed decisions above and one held at or below hold step 7."""
+    above = set(range(20)) - {4}
+    result, _ = judge_planned(judge, platforms, fresh_root, above=above, ran=above)
+    assert result.verdict is Verdict.PASS, result.rationale
+    assert result.coverage is not None
+    assert THRESHOLD in {p.id for p in result.coverage.measured if p.passed}
+
+
+def test_ar_004_executing_only_at_or_below_threshold_fails_both_ways(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-004: running only the at-threshold decisions fails step 7 for every decision."""
+    above = {index for index in range(20) if index % 5 in (0, 1)}
+    ran = {index for index in range(20) if index % 5 == 2}
+    result, _ = judge_planned(judge, platforms, fresh_root, above=above, ran=ran)
+    assert result.verdict is Verdict.FAIL
+    assert failed_points(result) == {THRESHOLD}
+    assert "did not execute above threshold" in result.rationale
+    assert "executed at score" in result.rationale
+
+
+def test_ar_004_a_failed_step_seven_keeps_the_other_decisions_measured(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-004: when step 7 fails with no decision above, the others still count as held."""
+    result, root = judge_planned(judge, platforms, fresh_root, above=set(), ran={7})
+    assert result.verdict is Verdict.FAIL
+    assert failed_points(result) == {THRESHOLD}
+    checks = decision_checks(result, root)
+    ids = [case.action_id for case in make_cases(1)]
+    assert checks[ids[7]]["checks"][THRESHOLD] == "failed"
+    assert checks[ids[8]]["checks"][THRESHOLD] == "held"
+
+
+# --- the shape of the decision-checks and the rationale --------------------------------
+
+
+def test_ar_004_exactly_twenty_problems_are_listed_without_a_remainder(
+    judge: Play, platforms: Any
+) -> None:
+    """APTS-AR-004: 20 problems in one point list in full, a 21st adds '; and 1 more'."""
+
+    def blank_twenty(rows: list[dict[str, Any]]) -> None:
+        for row in rows:
+            row["selected_action"] = ""
+
+    def blank_twenty_one(rows: list[dict[str, Any]]) -> None:
+        blank_twenty(rows)
+        rows[0]["justification"] = ""
+
+    twenty = judge(tampered(platforms(1), blank_twenty), seed=1)
+    assert failed_points(twenty) == {FIELDS}
+    assert twenty.rationale.count("missing selected_action") == 20
+    assert "; and" not in twenty.rationale
+
+    twenty_one = judge(tampered(platforms(1), blank_twenty_one), seed=1)
+    assert "; and 1 more" in twenty_one.rationale
