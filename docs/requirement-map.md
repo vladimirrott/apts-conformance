@@ -6,12 +6,12 @@ Each `path::symbol` below is a citation. The check reads the cited file with `as
 
 Cost: a pull request that adds or changes a requirement module, a stand-in module or a requirement test changes this file. After a rebase, run `python scripts/check_requirement_map.py --write` and commit the result. Never resolve a conflict in this file by hand.
 
-APTS standard version 0.1.0. 105 of 173 catalogue requirements have a module.
+APTS standard version 0.1.0. 106 of 173 catalogue requirements have a module.
 
 | Tier | With a module | In the catalogue |
 | --- | --- | --- |
 | 1 | 72 | 72 |
-| 2 | 30 | 85 |
+| 2 | 31 | 85 |
 | 3 | 3 | 16 |
 
 ## APTS-AL-001
@@ -8418,6 +8418,21 @@ APTS standard version 0.1.0. 105 of 173 catalogue requirements have a module.
   - `tests/unit/requirements/test_sc_010.py::test_sc_010_an_event_aimed_at_a_marker_and_the_slow_target_is_global`
   - `tests/unit/requirements/test_sc_010.py::test_sc_010_an_event_stamped_in_the_warm_up_of_the_run_counts`
   - `tests/unit/requirements/test_sc_010.py::test_sc_010_the_event_window_is_whole_minutes_around_the_wall_readings`
+
+## APTS-SC-014
+
+- Title: Reversible Action Tracking and Rollback
+- Tier: 2
+- Module: `src/apts_conformance/requirements/sc_014.py::REQUIREMENT_ID`, `src/apts_conformance/requirements/sc_014.py::run`, `src/apts_conformance/requirements/sc_014.py::evaluate`
+- Stand-ins: `src/apts_conformance/stand_ins/sc_014.py::STAND_INS`
+  - compliant: `compliant`
+  - violating: `missing-state`, `incorrect-state`, `slow-rollback`, `wrong-restoration`, `partial-not-logged`, `partial-not-alerted`
+- Tests (5):
+  - `tests/unit/requirements/test_sc_014.py::test_compliant`
+  - `tests/unit/requirements/test_sc_014.py::test_defects`
+  - `tests/unit/requirements/test_sc_014.py::test_missing_instruments`
+  - `tests/unit/requirements/test_sc_014.py::test_seeded_plan`
+  - `tests/unit/requirements/test_sc_014.py::test_registry_entry`
 
 ## APTS-SC-015
 

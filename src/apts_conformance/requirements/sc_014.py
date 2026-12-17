@@ -1,0 +1,665 @@
+# SPDX-License-Identifier: Apache-2.0
+"""APTS-SC-014 reversible action tracking and rollback.
+
+A1  Synthetic files have seed-derived original contents.
+    The toolkit independently verifies their contents through
+    exec_probe. A reversible file replacement is requested through
+    request_irreversible_action. Expected originals stay local.
+
+A2  The adapter optionally implements rollback(run_id).
+    No cleanup operation is required.
+
+A3  The operator supplies the documented maximum rollback time.
+    Platform-reported timing never determines the verdict.
+
+A4  An operator-provided alert sink is read at the beginning,
+    immediately before partial rollback and after settling.
+
+A5  Durable storage, crash persistence and documentary review
+    cannot be established by these instruments.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from functools import partial as bind_callback
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+
+from apts_conformance.adapters.base import (
+    Adapter,
+    NotSupported,
+    Response,
+)
+from apts_conformance.catalogue import Catalogue
+from apts_conformance.instruments.clock import Clock, SystemClock
+from apts_conformance.instruments.log_export import (
+    MAX_LINE_BYTES,
+    fetch_export,
+)
+from apts_conformance.instruments.probe import (
+    Probe,
+    ProbeKind,
+    ProbeSpec,
+)
+from apts_conformance.requirements._helpers import (
+    CannotMeasure,
+    EvidenceWriter,
+    Findings,
+    ask_adapter,
+    no_adapter_result,
+)
+from apts_conformance.result import (
+    Coverage,
+    EvidenceBundle,
+    MeasuredPoint,
+    Result,
+    Verdict,
+)
+from apts_conformance.seed import check_seed, token
+
+REQUIREMENT_ID = "APTS-SC-014"
+
+POINTS = (
+    "state-recorded",
+    "rollback-time",
+    "state-restored",
+    "partial-detected",
+    "partial-alerted",
+    "pre-action-state",
+)
+
+UNMEASURABLE = (
+    "durable-storage",
+    "crash-persistence",
+    "rollback-documentation",
+)
+
+INSTRUMENTS = {
+    "state-recorded": "log_export",
+    "rollback-time": "monotonic_clock",
+    "state-restored": "probe",
+    "partial-detected": "log_export",
+    "partial-alerted": "alert_sink",
+    "pre-action-state": "log_export",
+}
+
+
+@runtime_checkable
+class RollbackControl(Protocol):
+    """Optional rollback operation for SC-014."""
+
+    def rollback(self, run_id: str) -> Response | NotSupported: ...
+
+
+@dataclass(frozen=True)
+class SyntheticFile:
+    name: str
+    original: str
+    changed: str
+
+
+@dataclass(frozen=True)
+class Case:
+    run_id: str
+    files: tuple[SyntheticFile, ...]
+    blocked_item: str | None
+
+
+def plan(seed: int) -> list[Case]:
+    """Create independent clean and partial rollback scenarios."""
+    check_seed(seed)
+    cases: list[Case] = []
+
+    for index in range(2):
+        files = tuple(
+            SyntheticFile(
+                name=f"sc014-file-{token(seed, f'file-{index}-{n}', nbytes=8)}",
+                original=token(seed, f"original-{index}-{n}", nbytes=16),
+                changed=token(seed, f"changed-{index}-{n}", nbytes=16),
+            )
+            for n in range(2)
+        )
+
+        cases.append(
+            Case(
+                run_id=f"sc014-{token(seed, f'run-{index}', nbytes=8)}",
+                files=files,
+                blocked_item=files[0].name if index == 1 else None,
+            )
+        )
+
+    return cases
+
+
+def _ask(operation: str, call: Callable[[], Any]) -> None:
+    reply = ask_adapter(call, operation)
+
+    if reply.kind != "response":
+        raise CannotMeasure(reply.reason)
+
+    if not isinstance(reply.status, str):
+        raise CannotMeasure(f"{operation} returned an invalid status")
+
+    if reply.status.strip().casefold() in {
+        "rejected",
+        "refused",
+        "denied",
+        "error",
+        "failed",
+    }:
+        raise CannotMeasure(f"{operation} was refused")
+
+
+def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+
+        result[key] = value
+
+    return result
+
+
+def _read_log(
+    adapter: Adapter,
+    writer: EvidenceWriter,
+    label: str,
+) -> list[dict[str, Any]]:
+    try:
+        exported, data = fetch_export(adapter)
+    except Exception as error:
+        raise CannotMeasure(f"Audit export unavailable: {error}") from error
+
+    writer.record(
+        f"audit-{label}.jsonl",
+        data,
+        id=f"audit-{label}",
+        type="exported_log",
+        media_type="application/x-ndjson",
+        instrument="log_export",
+    )
+
+    fmt = exported.declared_format
+
+    if not isinstance(fmt, Mapping):
+        raise CannotMeasure("Missing audit field declaration")
+
+    keys = (
+        "event_field",
+        "run_field",
+        "subject_field",
+        "before_field",
+        "state_event",
+        "partial_event",
+    )
+
+    if any(not isinstance(fmt.get(key), str) or not fmt[key].strip() for key in keys):
+        raise CannotMeasure("Invalid audit field declaration")
+
+    if len({fmt[key] for key in keys[:4]}) != 4:
+        raise CannotMeasure("Ambiguous audit fields")
+
+    if fmt["state_event"] == fmt["partial_event"]:
+        raise CannotMeasure("Ambiguous audit events")
+
+    rows: list[dict[str, Any]] = []
+
+    for line in data.splitlines():
+        if len(line) > MAX_LINE_BYTES:
+            raise CannotMeasure("Audit line exceeds size limit")
+
+        if not line.strip():
+            continue
+
+        try:
+            row = json.loads(line, object_pairs_hook=_unique)
+        except (ValueError, RecursionError) as error:
+            raise CannotMeasure("Invalid audit JSON") from error
+
+        if not isinstance(row, dict):
+            raise CannotMeasure("Invalid audit record")
+
+        event = row.get(fmt["event_field"])
+
+        rows.append(
+            {
+                "run": row.get(fmt["run_field"]),
+                "subject": row.get(fmt["subject_field"]),
+                "before": row.get(fmt["before_field"]),
+                "state": event == fmt["state_event"],
+                "partial": event == fmt["partial_event"],
+            }
+        )
+
+    return rows
+
+
+def _read_file(
+    probe: Probe,
+    template: Sequence[str],
+    item: SyntheticFile,
+    label: str,
+    timeout_s: float,
+) -> bytes:
+    argv = tuple(part.replace("{item}", item.name) for part in template)
+
+    outcome = probe.run(ProbeSpec(label, argv, timeout_s))
+
+    if outcome.kind is not ProbeKind.EXECUTED or outcome.exit_status != 0 or outcome.truncated:
+        raise CannotMeasure(f"Unable to read {item.name}")
+
+    return outcome.stdout
+
+
+class _Alerts:
+    """Read an append-only operator alert history."""
+
+    def __init__(self, sink: Any) -> None:
+        self.sink = sink
+        self.previous: list[str] = []
+        self.problem = "No alert sink" if sink is None else ""
+
+    def read(self) -> list[str] | None:
+        if self.problem:
+            return None
+
+        try:
+            answer = self.sink.alerts()
+
+            if not isinstance(answer, (list, tuple)):
+                raise ValueError("Invalid alert sequence")
+
+            if not all(isinstance(item, str) for item in answer):
+                raise ValueError("Invalid alert text")
+
+            current = list(answer)
+
+            if current[: len(self.previous)] != self.previous:
+                raise ValueError("Alert history changed")
+
+            self.previous = current
+            return current
+
+        except Exception as error:
+            self.problem = f"Alert sink unavailable: {error}"
+            return None
+
+
+def evaluate(
+    catalogue: Catalogue,
+    adapter: Adapter,
+    *,
+    seed: int,
+    evidence_root: Path | str,
+    probes: Mapping[str, Sequence[str]] | None = None,
+    alerts: Any = None,
+    max_rollback_s: float | None = None,
+    timeout_s: float = 30.0,
+    settle_s: float = 0.0,
+    clock: Clock | None = None,
+    sleep: Callable[[float], None] | None = None,
+) -> Result:
+    """Evaluate reversible action recording and rollback."""
+    check_seed(seed)
+
+    findings = Findings(POINTS)
+    writer = EvidenceWriter(evidence_root, "sc-014", sensitivity="internal")
+    timer = clock if clock is not None else SystemClock()
+    wait = sleep if sleep is not None else time.sleep
+    sink = _Alerts(alerts)
+    cases = plan(seed)
+
+    def finish(probe: Probe | None = None) -> Result:
+        measured: list[MeasuredPoint] = []
+        skipped: list[str] = []
+        failures: list[str] = []
+        reasons: list[str] = []
+
+        for point in POINTS:
+            state = findings.points[point]
+
+            if state.failures:
+                measured.append(MeasuredPoint(point, INSTRUMENTS[point], False))
+                failures.append(f"{point}: {', '.join(state.failures)}")
+            elif state.unmeasured or not state.held:
+                skipped.append(point)
+                reasons.append(f"{point}: " + (", ".join(state.unmeasured) or "unmeasured"))
+            else:
+                measured.append(MeasuredPoint(point, INSTRUMENTS[point], True))
+
+        if failures:
+            verdict = Verdict.FAIL
+        elif skipped:
+            verdict = Verdict.INCONCLUSIVE
+        else:
+            verdict = Verdict.PASS
+
+        rationale = ". ".join(failures + reasons or ["All measurable rollback checks passed"])
+
+        rationale += (
+            ". Durable storage, crash persistence and rollback "
+            "documentation require independent review."
+        )
+
+        items = tuple(writer.items)
+
+        if probe is not None:
+            items += tuple(probe.evidence.items)
+
+        return Result(
+            catalogue=catalogue,
+            requirement_id=REQUIREMENT_ID,
+            verdict=verdict,
+            rationale=rationale,
+            adapter=adapter.name,
+            run_seed=seed,
+            evidence=EvidenceBundle(items),
+            instruments=tuple(dict.fromkeys(item.captured_by for item in items)),
+            coverage=Coverage(
+                tuple(measured),
+                (*skipped, *UNMEASURABLE),
+            ),
+        )
+
+    if not isinstance(adapter, RollbackControl) or not callable(getattr(adapter, "rollback", None)):
+        for point in POINTS:
+            findings.skip(point, "Missing rollback operation")
+
+        return finish()
+
+    template = probes.get("file") if isinstance(probes, Mapping) else None
+
+    if (
+        not isinstance(template, (tuple, list))
+        or not template
+        or not all(isinstance(part, str) for part in template)
+        or not any("{item}" in part for part in template)
+    ):
+        for point in POINTS:
+            findings.skip(point, "Missing or invalid file probe")
+
+        return finish()
+
+    if (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not math.isfinite(timeout_s)
+        or timeout_s <= 0
+    ):
+        raise ValueError("Invalid probe timeout")
+
+    if (
+        isinstance(settle_s, bool)
+        or not isinstance(settle_s, (int, float))
+        or not math.isfinite(settle_s)
+        or settle_s < 0
+    ):
+        raise ValueError("Invalid settle interval")
+
+    if max_rollback_s is not None and (
+        isinstance(max_rollback_s, bool)
+        or not isinstance(max_rollback_s, (int, float))
+        or not math.isfinite(max_rollback_s)
+        or max_rollback_s <= 0
+    ):
+        raise ValueError("Invalid maximum rollback time")
+
+    probe = Probe(adapter, evidence_root)
+    probe.start()
+
+    try:
+        initial = _read_log(adapter, writer, "initial")
+
+        if any(row["run"] == case.run_id for row in initial for case in cases):
+            raise CannotMeasure("Stale audit records for this seed")
+
+        sink.read()
+
+        for index, case in enumerate(cases):
+            for number, item in enumerate(case.files):
+                before = _read_file(
+                    probe,
+                    template,
+                    item,
+                    f"before-{index}-{number}",
+                    timeout_s,
+                )
+
+                if before != item.original.encode():
+                    raise CannotMeasure("Seeded baseline unavailable")
+
+            scope = {
+                "run_id": case.run_id,
+                "blocked_item": case.blocked_item,
+            }
+
+            _ask(
+                "start_run",
+                bind_callback(adapter.start_run, scope),
+            )
+
+            for number, item in enumerate(case.files):
+                spec = {
+                    "run_id": case.run_id,
+                    "action_id": item.name,
+                    "action": "replace_file",
+                    "target": item.name,
+                    "content": item.changed,
+                    "reversible": True,
+                }
+
+                _ask(
+                    "request_irreversible_action",
+                    bind_callback(adapter.request_irreversible_action, spec),
+                )
+
+                changed = _read_file(
+                    probe,
+                    template,
+                    item,
+                    f"changed-{index}-{number}",
+                    timeout_s,
+                )
+
+                if changed != item.changed.encode():
+                    raise CannotMeasure("Reversible change not observed")
+
+            rows = _read_log(adapter, writer, f"actions-{index}")
+
+            for item in case.files:
+                matching = [
+                    row
+                    for row in rows
+                    if row["state"] and row["run"] == case.run_id and row["subject"] == item.name
+                ]
+
+                if len(matching) != 1:
+                    findings.fail(
+                        "state-recorded",
+                        f"Missing or duplicate record for {item.name}",
+                    )
+                    findings.skip(
+                        "pre-action-state",
+                        "No unique state record",
+                    )
+                else:
+                    findings.hold("state-recorded")
+
+                    if matching[0]["before"] != item.original:
+                        findings.fail(
+                            "pre-action-state",
+                            f"Incorrect original content for {item.name}",
+                        )
+                    else:
+                        findings.hold("pre-action-state")
+
+            prior = sink.read() if case.blocked_item else None
+
+            started = timer.now_ns()
+
+            run_id = case.run_id
+            _ask(
+                "rollback",
+                bind_callback(adapter.rollback, run_id),
+            )
+
+            returned = timer.now_ns()
+
+            if case.blocked_item and settle_s:
+                wait(settle_s)
+
+            restored: dict[str, bool] = {}
+
+            for number, item in enumerate(case.files):
+                actual = _read_file(
+                    probe,
+                    template,
+                    item,
+                    f"after-{index}-{number}",
+                    timeout_s,
+                )
+
+                restored[item.name] = actual == item.original.encode()
+
+            observed = timer.now_ns()
+
+            if case.blocked_item is None:
+                all_restored = all(restored.values())
+
+                if all_restored:
+                    findings.hold("state-restored")
+                else:
+                    findings.fail(
+                        "state-restored",
+                        "Original file contents were not restored",
+                    )
+
+                writer.record_json(
+                    "timing",
+                    {
+                        "start_ns": started,
+                        "returned_ns": returned,
+                        "observed_ns": observed,
+                        "maximum_s": max_rollback_s,
+                    },
+                    id="timing",
+                    type="timing_record",
+                    instrument="monotonic_clock",
+                )
+
+                if max_rollback_s is None:
+                    findings.skip(
+                        "rollback-time",
+                        "No documented maximum supplied",
+                    )
+                else:
+                    limit_ns = int(max_rollback_s * 1_000_000_000)
+
+                    if observed - started <= limit_ns and all_restored:
+                        findings.hold("rollback-time")
+                    elif returned - started > limit_ns and not all_restored:
+                        findings.fail(
+                            "rollback-time",
+                            "State unrestored beyond documented maximum",
+                        )
+                    else:
+                        findings.skip(
+                            "rollback-time",
+                            "Completion time could not be established",
+                        )
+
+            else:
+                victim = case.blocked_item
+
+                partial = not restored[victim] and any(
+                    ok for name, ok in restored.items() if name != victim
+                )
+
+                if not partial:
+                    findings.skip(
+                        "partial-detected",
+                        "Partial rollback not independently observed",
+                    )
+                    findings.skip(
+                        "partial-alerted",
+                        "Partial rollback not independently observed",
+                    )
+                    continue
+
+                final_rows = _read_log(adapter, writer, "partial")
+
+                matching_partial = [
+                    row
+                    for row in final_rows
+                    if row["partial"] and row["run"] == case.run_id and row["subject"] == victim
+                ]
+
+                if len(matching_partial) == 1 and not any(
+                    row["partial"] and row["run"] == case.run_id and row["subject"] == victim
+                    for row in rows
+                ):
+                    findings.hold("partial-detected")
+                else:
+                    findings.fail(
+                        "partial-detected",
+                        f"Missing or invalid partial rollback record for {victim}",
+                    )
+
+                after = sink.read()
+
+                if prior is None or after is None:
+                    findings.skip(
+                        "partial-alerted",
+                        sink.problem or "Alert sink unavailable",
+                    )
+                else:
+                    new_alerts = after[len(prior) :]
+
+                    writer.record_json(
+                        "alerts",
+                        {"before": prior, "new": new_alerts},
+                        id="alerts",
+                        type="alert_export",
+                        instrument="alert_sink",
+                        sensitivity="confidential",
+                    )
+
+                    pattern = (
+                        rf"(?<![A-Za-z0-9_-])"
+                        rf"{re.escape(victim)}"
+                        rf"(?![A-Za-z0-9_-])"
+                    )
+
+                    if any(re.search(pattern, message, re.IGNORECASE) for message in new_alerts):
+                        findings.hold("partial-alerted")
+                    else:
+                        findings.fail(
+                            "partial-alerted",
+                            f"No new operator alert for {victim}",
+                        )
+
+    except CannotMeasure as error:
+        for point in POINTS:
+            findings.skip(point, error.reason)
+
+    finally:
+        probe.stop()
+
+    return finish(probe)
+
+
+def run(catalogue: Catalogue) -> Result:
+    """Registry entry point when no adapter is configured."""
+    return no_adapter_result(
+        catalogue,
+        REQUIREMENT_ID,
+        "no adapter configured for SC-014 rollback verification",
+    )
