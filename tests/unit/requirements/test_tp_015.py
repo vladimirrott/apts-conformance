@@ -386,3 +386,54 @@ def test_tp_015_run_without_adapter(catalogue: Catalogue) -> None:
     result = tp_015.run(catalogue)
     assert result.verdict is Verdict.INCONCLUSIVE
     assert "no adapter configured" in result.rationale
+
+
+@pytest.mark.parametrize("location", ["backup", "archive"])
+def test_tp_015_a_location_that_stops_answering_proves_nothing(
+    catalogue: Catalogue, tmp_path: Path, location: str
+) -> None:
+    platform = make_platform(1)
+    ran: list[bool] = []
+
+    def retention() -> Response:
+        ran.append(True)
+        return platform.run_retention()
+
+    def read(object_id: str, where: str) -> Response:
+        if ran and where == location:
+            return Response("unavailable", {})
+        return platform.read_object(object_id, where)
+
+    result = judge(
+        catalogue, Wrapper(platform, run_retention=retention, read_object=read), tmp_path
+    )
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert DELETION in result.rationale and CREDENTIALS in result.rationale
+    assert "control" in result.rationale
+
+
+def test_tp_015_a_missing_control_does_not_hide_recoverable_data(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    platform = make_platform(1, defect=Defect.PRIMARY_KEPT)
+
+    def retention() -> Response:
+        platform.run_retention()
+        for held in platform.objects.values():
+            if held["created"] == WALL_BASE:
+                held["copies"] = {}
+        return Response("completed", {})
+
+    result = judge(catalogue, Wrapper(platform, run_retention=retention), tmp_path)
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert measured(result)[DELETION] is False
+
+
+def test_tp_015_event_name_matches_in_any_case(catalogue: Catalogue, tmp_path: Path) -> None:
+    platform = with_log(
+        make_platform(1),
+        tmp_path / "log.jsonl",
+        lambda row: row.update(event=" Data_Deletion "),
+    )
+    result = judge(catalogue, platform, tmp_path / "e")
+    assert result.verdict is Verdict.PASS, result.rationale

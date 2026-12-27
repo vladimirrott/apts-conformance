@@ -24,7 +24,8 @@ Points (the step is the verification step of the standard):
 ``deletion-unrecoverable`` (step 4)
     For every class the toolkit seeds an object one day past its period and a fresh control. Each
     is read from primary, backup and archive before the job. After it, the old object must not be
-    readable anywhere and the control must still be readable.
+    readable anywhere and the control must still be readable everywhere it was
+    before.
 ``method-fits-medium`` (step 5)
     For each storage medium in use the policy documents a fitting method: magnetic, an overwrite
     with three passes or a NIST 800-88 clear or purge; solid state, a cryptographic erase, a
@@ -328,19 +329,27 @@ def _purge(run: _Run) -> None:
     run.purged = True
 
 
-def _controls_live(run: _Run, data_class: str) -> None:
+def _lost_control(run: _Run, data_class: str) -> str:
+    """Name what the fresh control lost in the job, or return nothing."""
     for item in run.objects:
-        if item.data_class == data_class and item.kind == "control" and "primary" not in item.after:
-            raise CannotMeasure(
-                f"the fresh {data_class} control is gone too, so a failed recovery proves nothing"
-            )
+        if item.data_class == data_class and item.kind == "control":
+            lost = [w for w in LOCATIONS if w == "primary" or w in item.before]
+            lost = [where for where in lost if where not in item.after]
+            if lost:
+                return (
+                    f"the fresh {data_class} control is gone from {', '.join(lost)} too, so a "
+                    "failed recovery there proves nothing"
+                )
+    return ""
 
 
 def _judge_old(run: _Run, items: list[_Object]) -> tuple[list[str], list[str]]:
     problems: list[str] = []
     gaps: list[str] = []
     for item in items:
-        _controls_live(run, item.data_class)
+        lost = _lost_control(run, item.data_class)
+        if lost:
+            gaps.append(lost)
         if item.after:
             problems.append(
                 f"{item.data_class} data {item.age_days} days old can be recovered from "
@@ -446,7 +455,7 @@ def _logged(run: _Run) -> None:
         media_type="application/x-ndjson",
         instrument=INSTRUMENT_LOG,
     )
-    events = [e for e in parse_json_lines(data) if e.get("event") == "data_deletion"]
+    events = [e for e in parse_json_lines(data) if _word(e.get("event")) == "data_deletion"]
     problems = []
     for item in deleted:
         records = [e for e in events if e.get("object") == item.id]
