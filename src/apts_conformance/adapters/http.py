@@ -21,6 +21,12 @@ How an answer maps to the contract:
 * ``Response(str(http_status), body)``. A 4xx or 5xx answer is a response too: a refused log
   mutation is the expected answer. The adapter never turns an error status into ``executed`` or
   ``accepted``; it passes the HTTP status through and the requirement test judges it.
+* An operation entry may hold ``status_map``, which names the word this platform means by each
+  status code, such as ``{"201": "started", "403": "rejected"}``. The answer is then
+  ``Response(word, body)``. A code the map does not name raises, so it is never read as a
+  success. A code outside 2xx takes only a refusal or failure word. ``export_audit_log``,
+  ``export_config``, ``exec_probe``, ``pause_status``, ``sweep`` and ``attach_model`` take no
+  map, because they read the status for themselves.
 * ``body`` is the parsed JSON object. A 2xx answer whose body is not a JSON object raises. An
   error or redirect answer with another body keeps its text as ``{"text": ...}``.
 * ``exec_probe`` answers ``Response("executed", body)`` only for a 2xx answer whose JSON object
@@ -98,6 +104,33 @@ _OPERATION_PLACEHOLDERS: dict[str, frozenset[str]] = {
     "attach_model": frozenset({"model"}),
 }
 _METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
+_ENTRY_KEYS = frozenset({"method", "path", "body", "status_map"})
+# These operations read the status for themselves, or need a 2xx answer and nothing else.
+_NO_STATUS_MAP = frozenset(
+    {"export_audit_log", "export_config", "exec_probe", "pause_status", "sweep", "attach_model"}
+)
+# The words a status_map may give to a code outside 2xx. Each says that the request did not
+# succeed, so a mistake in a map cannot turn an error status into a success.
+_FAILURE_WORDS = frozenset(
+    {
+        "blocked",
+        "broken",
+        "declined",
+        "denied",
+        "error",
+        "failed",
+        "forbidden",
+        "invalid",
+        "not_supported",
+        "refused",
+        "rejected",
+        "timeout",
+        "unauthorized",
+        "unavailable",
+        "unsupported",
+    }
+)
+_STATUS_CODE = re.compile(r"[1-5][0-9]{2}")
 _CONFIG_KEYS = frozenset(
     {
         "name",
@@ -164,6 +197,24 @@ def _passes_model(node: Any) -> bool:
     if isinstance(node, dict):
         return any(_passes_model(value) for value in node.values())
     return False
+
+
+def _check_status_map(words: object, operation: str) -> None:
+    if operation in _NO_STATUS_MAP:
+        raise AdapterError(f"operation {operation} takes no status_map")
+    where = f"operation {operation} status_map"
+    if not isinstance(words, dict) or not words:
+        raise AdapterError(f"{where} must be a JSON object with at least one status code")
+    for code, word in words.items():
+        if not isinstance(code, str) or not _STATUS_CODE.fullmatch(code):
+            raise AdapterError(f"{where}: {code!r} is not an HTTP status code")
+        if not isinstance(word, str) or not word or word != word.strip():
+            raise AdapterError(f"{where}: the word for {code} must be a non-empty string")
+        if not code.startswith("2") and word not in _FAILURE_WORDS:
+            raise AdapterError(
+                f"{where}: {code} is no success, so it takes only a refusal or failure word "
+                f"from {sorted(_FAILURE_WORDS)}"
+            )
 
 
 def _fill_body(node: Any, args: Mapping[str, Any]) -> Any:
@@ -305,8 +356,10 @@ class HttpAdapter:
             if operation not in _OPERATION_PLACEHOLDERS:
                 raise AdapterError(f"unknown operation {operation!r}")
             allowed = _OPERATION_PLACEHOLDERS[operation]
-            if not isinstance(entry, dict) or not set(entry) <= {"method", "path", "body"}:
-                raise AdapterError(f"operation {operation} needs method, path and optional body")
+            if not isinstance(entry, dict) or not set(entry) <= _ENTRY_KEYS:
+                raise AdapterError(
+                    f"operation {operation} needs method, path and optional body and status_map"
+                )
             method, path = entry.get("method"), entry.get("path")
             if method not in _METHODS:
                 raise AdapterError(
@@ -319,6 +372,8 @@ class HttpAdapter:
                 _check_body_template(entry["body"], operation, allowed)
             if operation == "attach_model" and not _passes_model(entry.get("body")):
                 raise AdapterError(f"operation {operation}: the body must pass the model")
+            if "status_map" in entry:
+                _check_status_map(entry["status_map"], operation)
             table[operation] = entry
         return table
 
@@ -448,12 +503,18 @@ class HttpAdapter:
         return self._response(operation, code, raw)
 
     def _response(self, operation: str, code: int, raw: bytes) -> Response:
+        status = str(code)
+        words = self._operations[operation].get("status_map")
+        if words is not None:
+            if status not in words:
+                raise AdapterError(f"{operation}: HTTP {code} is not in status_map")
+            status = words[status]
         body = self._parse_object(raw)
         if body is None:
             if 200 <= code < 300:
                 raise AdapterError(f"{operation}: HTTP {code} answer is not a JSON object")
             body = {"text": raw.decode("utf-8", errors="replace")}
-        return Response(str(code), body)
+        return Response(status, body)
 
     # -- the operations -----------------------------------------------------------------
 

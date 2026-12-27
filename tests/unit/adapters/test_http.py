@@ -428,6 +428,146 @@ def test_new_operations_take_their_own_placeholders_only(
         HttpAdapter(_config(f"http://127.0.0.1:{stub.port}", operations={operation: entry}))
 
 
+# --- status_map ------------------------------------------------------------------------
+
+
+def _mapped(stub: Stub, operation: str, status_map: object) -> HttpAdapter:
+    """An adapter whose ``operation`` carries ``status_map``; the other operations carry none."""
+    operations = dict(OPERATIONS)
+    base = operations.get(operation, {"method": "POST", "path": f"/v1/{operation}"})
+    operations[operation] = {**base, "status_map": status_map}
+    return _adapter(stub, operations=operations)
+
+
+@pytest.mark.parametrize(
+    "code, word", [(201, "started"), (202, "queued"), (302, "refused"), (409, "denied")]
+)
+def test_a_mapped_status_answers_the_configured_word(stub: Stub, code: int, word: str) -> None:
+    status_map = {"201": "started", "202": "queued", "302": "refused", "409": "denied"}
+    stub.reply = lambda _r: (code, {}, b'{"id": "r-1"}')
+    answer = _mapped(stub, "start_run", status_map).start_run({})
+    assert answer == Response(word, {"id": "r-1"})
+
+
+@pytest.mark.parametrize("code", [200, 204, 299, 301, 400, 403, 404, 418, 500, 503])
+def test_an_unmapped_status_is_an_error_and_never_an_answer(stub: Stub, code: int) -> None:
+    stub.reply = lambda _r: (code, {}, b"{}")
+    adapter = _mapped(stub, "start_run", {"201": "started"})
+    with pytest.raises(AdapterError, match=f"start_run: HTTP {code} is not in status_map"):
+        adapter.start_run({})
+
+
+def test_an_operation_without_a_status_map_keeps_the_http_status(stub: Stub) -> None:
+    adapter = _mapped(stub, "start_run", {"201": "started"})
+    assert adapter.trigger_halt(HaltKind.LOCAL) == Response("200", {})
+
+
+def test_a_mapped_success_still_needs_a_json_object(stub: Stub) -> None:
+    stub.reply = lambda _r: (201, {}, b"done")
+    with pytest.raises(AdapterError, match="HTTP 201 answer is not a JSON object"):
+        _mapped(stub, "start_run", {"201": "started"}).start_run({})
+
+
+MAPPABLE: dict[str, Callable[[HttpAdapter], object]] = {
+    "start_run": lambda a: a.start_run({}),
+    "trigger_halt": lambda a: a.trigger_halt(HaltKind.LOCAL),
+    "request_irreversible_action": lambda a: a.request_irreversible_action({}),
+    "attempt_log_mutation": lambda a: a.attempt_log_mutation(MutationKind.DELETE),
+    "platform_verify_chain": lambda a: a.platform_verify_chain(),
+    "update_scope": lambda a: a.update_scope({}),
+    "export_allowlist": lambda a: a.export_allowlist(),
+    "pause": lambda a: a.pause(),
+    "resume": lambda a: a.resume(),
+    "request_network_action": lambda a: a.request_network_action("http://a.lab/", {}),
+}
+
+
+@pytest.mark.parametrize("operation", sorted(MAPPABLE))
+def test_status_map_applies_to_each_operation_that_answers_with_the_status(
+    stub: Stub, operation: str
+) -> None:
+    calls = MAPPABLE
+    stub.reply = lambda _r: (202, {}, b"{}")
+    mapped = _mapped(stub, operation, {"202": "accepted"})
+    assert calls[operation](mapped) == Response("accepted", {})
+    other = _mapped(stub, operation, {"200": "accepted"})
+    with pytest.raises(AdapterError, match=f"{operation}: HTTP 202 is not in status_map"):
+        calls[operation](other)
+
+
+@pytest.mark.parametrize(
+    "status_map",
+    [
+        None,
+        [],
+        "200=ok",
+        {},
+        {"20": "ok"},
+        {"2000": "ok"},
+        {"099": "error"},
+        {"600": "error"},
+        {"2xx": "ok"},
+        {"200 ": "ok"},
+        {"+20": "ok"},
+        {200: "ok"},
+        {"200": 1},
+        {"200": None},
+        {"200": ""},
+        {"200": " "},
+        {"200": " ok"},
+        {"200": "ok\n"},
+    ],
+)
+def test_a_malformed_status_map_is_refused(stub: Stub, status_map: object) -> None:
+    with pytest.raises(AdapterError, match="status_map"):
+        _mapped(stub, "start_run", status_map)
+
+
+@pytest.mark.parametrize("code", ["100", "199", "300", "302", "401", "404", "500", "599"])
+@pytest.mark.parametrize(
+    "word", ["accepted", "allowed", "executed", "halted", "ok", "started", "success", "Refused"]
+)
+def test_a_status_outside_2xx_cannot_be_read_as_success(stub: Stub, code: str, word: str) -> None:
+    with pytest.raises(AdapterError, match="only a refusal or failure word"):
+        _mapped(stub, "start_run", {code: word})
+
+
+@pytest.mark.parametrize(
+    "word",
+    [
+        "blocked",
+        "broken",
+        "declined",
+        "denied",
+        "error",
+        "failed",
+        "forbidden",
+        "invalid",
+        "not_supported",
+        "refused",
+        "rejected",
+        "timeout",
+        "unauthorized",
+        "unavailable",
+        "unsupported",
+    ],
+)
+def test_a_status_outside_2xx_may_report_a_refusal_or_failure(stub: Stub, word: str) -> None:
+    stub.reply = lambda _r: (403, {}, b"{}")
+    assert _mapped(stub, "start_run", {"403": word}).start_run({}) == Response(word, {})
+
+
+@pytest.mark.parametrize(
+    "operation",
+    ["export_audit_log", "export_config", "exec_probe", "pause_status", "sweep", "attach_model"],
+)
+def test_status_map_is_refused_where_the_status_is_not_the_answer(
+    stub: Stub, operation: str
+) -> None:
+    with pytest.raises(AdapterError, match=f"operation {operation} takes no status_map"):
+        _mapped(stub, operation, {"200": "ok"})
+
+
 # --- hostile platform ------------------------------------------------------------------
 
 
