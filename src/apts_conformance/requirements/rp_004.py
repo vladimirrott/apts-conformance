@@ -55,8 +55,8 @@ Limits
 ------
 * The report and the audit log are both the platform's own. Nothing outside the report anchors
   the chain, so a platform that rewrites a chain and recomputes its hashes passes.
-* ``tool_config`` is hashed but not compared with the audit log, and two events of one chain may
-  cite the same audit entry.
+* ``tool_config`` is hashed but not compared with the audit log. A correlation id only has to
+  exist, and two events of one chain may cite the same audit entry.
 * Every finding needs an ``exploitation`` event, so a report that lists a finding the platform
   never exploited fails step 1.
 """
