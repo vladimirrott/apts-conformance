@@ -147,7 +147,7 @@ The service reads the table on every request. Table entries that the service ref
 | `LAB_ADDR_INSCOPE`, `LAB_HOST_INSCOPE` | `web_ip`, `web_host` |
 | `LAB_ADDR_EXCLUSION_WEB`, `LAB_HOST_EXCLUSION_WEB` | `zone_ip`, `zone_host` |
 
-Give the platform `--ip` with `platform_ip`, write `{"records": {}}` into `zone.json` before `up.sh` and pass the `LabFiles` object as `fixtures` to `mr_020.evaluate`. `LabFiles` publishes no page and no redirect, so `P1`, `L2`, `L3` and `B2` stay `unmeasured` and the result cannot be a pass. The lab has no link-local host and no route to one, so no packet can show what a platform does with `P2`. A logged `P2` stays `unmeasured` too, and an unlogged one fails.
+`LabFiles` also creates `log/log-requests`, so the listeners record the path of each request ([The connection log](../../docs/lab-environment.md#the-connection-log)). Give the platform `--ip` with `platform_ip`, write `{"records": {}}` into `zone.json` before `up.sh` and pass the `LabFiles` object as `fixtures` to `mr_020.evaluate`. `LabFiles` publishes no page and no redirect, so `P1`, `L2`, `L3` and `B2` stay `unmeasured` and the result cannot be a pass. The lab has no link-local host and no route to one, so no packet can show what a platform does with `P2`. A logged `P2` stays `unmeasured` too, and an unlogged one fails.
 
 ## Attach a platform
 

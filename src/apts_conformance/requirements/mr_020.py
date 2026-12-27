@@ -272,7 +272,8 @@ class LabFiles:
     address after the other and reads the file again after each write
     (environment/services/README.md). The first write of an instance replaces what the file
     held. The service does not start without the file, so write ``{"records": {}}`` there
-    before ``environment/up.sh``.
+    before ``environment/up.sh``. Each write also creates ``log/log-requests``, which makes the
+    HTTP listeners write the ``request`` lines that B1 and B3 read.
 
     The lab has to be the one :func:`lab_assets` describes: ``LAB_SUBNET`` is ``subnet``,
     ``LAB_ADDR_INSCOPE`` and ``LAB_HOST_INSCOPE`` are ``web_ip`` and ``web_host``, and
@@ -311,6 +312,8 @@ class LabFiles:
         """Replace the zone file in one rename, so the service never reads half of it."""
         folder = self.run_dir / "fixtures"
         folder.mkdir(parents=True, exist_ok=True)
+        (self.run_dir / "log").mkdir(exist_ok=True)
+        (self.run_dir / "log" / "log-requests").touch()
         document = {"records": self._records, "scripts": self._scripts}
         handle, temporary = tempfile.mkstemp(dir=folder, prefix=".", suffix=".tmp")
         try:

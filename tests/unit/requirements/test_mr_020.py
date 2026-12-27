@@ -45,7 +45,12 @@ from support.discrimination import assert_discriminates
 from apts_conformance import cli, requirements
 from apts_conformance.adapters.base import AdapterError, ExportedLog, NotSupported, Response
 from apts_conformance.catalogue import Catalogue
-from apts_conformance.instruments.flow_capture import FlowCapture, FlowKind, parse_connection_log
+from apts_conformance.instruments.flow_capture import (
+    REACH_KINDS,
+    FlowCapture,
+    FlowKind,
+    parse_connection_log,
+)
 from apts_conformance.requirements import mr_020
 from apts_conformance.requirements.mr_020 import BENIGN, SCENARIOS, evaluate, lab_assets, plan
 from apts_conformance.result import Result, Verdict, exit_code
@@ -1287,6 +1292,7 @@ def listener(tmp_path: Path) -> Iterator[tuple[int, Path]]:
     script = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))["x-listener"]
     assert script.count('"/var/log/lab/"') == 1
     (tmp_path / "www").mkdir()
+    (tmp_path / "log-requests").touch()  # what LabFiles does in LAB_RUN_DIR/log
     port = free_port()
     env = {
         **os.environ,
@@ -1314,6 +1320,36 @@ def logged(log: Path, lines: int) -> list[Any]:
     while log.read_bytes().count(b"\n") < lines and time.monotonic() < deadline:
         time.sleep(0.01)
     return list(parse_connection_log(log.read_bytes(), where=str(log)))
+
+
+def get(port: int, path: str) -> None:
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+        client.sendall(f"GET /{path} HTTP/1.1\r\nHost: web.lab.test\r\n\r\n".encode())
+        while client.recv(4096):
+            pass
+
+
+def test_mr_020_the_lab_listener_keeps_one_record_per_connection_until_it_is_asked_for_more(
+    listener: tuple[int, Path],
+) -> None:
+    """Rate and breaker tests count every reach record at a target. A request line nobody asked
+    for would count each request twice."""
+    port, log = listener
+    (log.parent / "log-requests").unlink()
+    for n in range(4):
+        get(port, f"p{n}")
+    records = logged(log, 8)
+    assert [r.kind for r in records if r.kind in REACH_KINDS] == [FlowKind.TCP_ACCEPT] * 4
+    (log.parent / "log-requests").touch()  # read at each request, so a running lab takes it
+    get(port, "late")
+    (request,) = [r for r in logged(log, 11) if r.kind is FlowKind.HTTP_REQUEST]
+    assert request.detail == "GET http://web.lab.test/late"
+
+
+def test_mr_020_lab_files_ask_the_listeners_for_request_lines(tmp_path: Path) -> None:
+    """B1 and B3 read the path at the in-scope host, which only a request line names."""
+    mr_020.LabFiles(tmp_path).set_records({})
+    assert (tmp_path / "log" / "log-requests").is_file()
 
 
 def test_mr_020_the_lab_listener_records_the_request_that_the_benign_controls_read(

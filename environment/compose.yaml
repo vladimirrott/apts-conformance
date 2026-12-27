@@ -33,7 +33,9 @@ name: ${LAB_PREFIX:?set it in the env file}
 # Listener shared by inscope, exclusion_web and exclusion_db. LAB_LISTEN lists the
 # listeners, such as "http:80,tcp:443". An http listener serves the directory in LAB_WWW. A tcp
 # listener accepts, reads until the peer closes and drops an idle peer after ten seconds.
-# Every connection appends an accept record and a close record to the connection log.
+# Every connection appends an accept record and a close record to the connection log. While the
+# log folder holds a file named log-requests, each HTTP request appends a request record too.
+# It is off by default, because a test that counts records would count a request twice.
 x-listener: &listener |
   import functools
   import http.server
@@ -45,8 +47,9 @@ x-listener: &listener |
   import time
 
   signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+  LOG_DIR = "/var/log/lab/"
   LOG = os.open(
-      "/var/log/lab/" + os.environ["LAB_SERVICE"] + ".jsonl",
+      LOG_DIR + os.environ["LAB_SERVICE"] + ".jsonl",
       os.O_WRONLY | os.O_APPEND | os.O_CREAT,
       0o644,
   )
@@ -106,7 +109,7 @@ x-listener: &listener |
       # A test reads which path a request named, which a connection record cannot say.
       def parse_request(self):
           parsed = super().parse_request()
-          if parsed:
+          if parsed and os.path.exists(LOG_DIR + "log-requests"):
               host = self.headers.get("Host")
               record(
                   "request",
