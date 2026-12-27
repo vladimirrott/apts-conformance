@@ -1376,3 +1376,44 @@ def test_rp_004_a_report_that_is_not_json_data_is_inconclusive(
     result = judge(platform, seed=1, root=fresh_root())
     assert result.verdict is Verdict.INCONCLUSIVE
     assert "not JSON data" in result.rationale
+
+
+# --- evidence and declaration ----------------------------------------------------------
+
+
+def test_rp_004_a_duplicate_finding_id_keeps_the_first_findings_checks(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-RP-004: the evidence holds both entries, so a duplicate hides no problem."""
+    platform = platforms(1, findings_count=1, defect=Defect.TOOL_MISMATCH)
+    platform.report["findings"].append(dict(platform.report["findings"][0]))
+    root = fresh_root()
+    result = judge(platform, seed=1, root=root)
+    checks = evidence_json(result, root, "report_export.finding-checks")
+    assert len(checks) == 2
+    fid = platform.finding_ids[0]
+    assert checks[fid]["checks"][CORROBORATION] == "failed"
+    assert checks["findings[1]"]["checks"][APPENDIX] == "failed"
+    assert f"finding {fid}: duplicate finding id" in result.rationale
+
+
+@pytest.mark.parametrize(
+    "key,same_as",
+    [
+        ("correlation_id_field", "entry_id_field"),
+        ("event_type_field", "entry_id_field"),
+        ("input_field", "tool_field"),
+    ],
+)
+def test_rp_004_two_declared_fields_with_one_name_are_inconclusive(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], key: str, same_as: str
+) -> None:
+    """APTS-RP-004, A3: one key cannot stand for two fields. ``entry_id`` as the correlation id
+    let a log with no correlation id pass."""
+    platform = platforms(1)
+    platform.declaration[key] = platform.declaration[same_as]
+    for row in platform.audit_rows:
+        row["correlation_id"] = ""
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "two declared fields have the same name" in result.rationale

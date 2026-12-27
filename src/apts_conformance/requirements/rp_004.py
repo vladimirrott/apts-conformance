@@ -41,7 +41,7 @@ A2  The report uses ``format = "apts-rp-004/1"`` with ``findings`` and
     ``events``.
 A3  ``ExportedLog.declared_format`` names the six audit log fields: ``entry_id_field``,
     ``timestamp_field``, ``tool_field``, ``input_field``, ``event_type_field`` and
-    ``correlation_id_field``.
+    ``correlation_id_field``. Two fields with one name give ``inconclusive``.
 A4  Canonical event hashes serialize ``index``, ``stage``, ``timestamp``, ``tool``,
     ``tool_config``, ``input``, ``audit_entry_id`` and ``previous_hash`` with sorted keys,
     compact JSON separators (``(",", ":")``), and ``ensure_ascii=True`` using an approved
@@ -50,6 +50,15 @@ A5  A duplicate JSON key in the audit export or duplicate ``entry_id`` gives ``i
 A6  A ``tool``, ``tool_config``, ``input``, ``correlation_id`` or ``event_type`` that holds one of
     :data:`PLACEHOLDERS` (``unknown``, ``n/a``, ...) names nothing, compared after case folding
     and stripping. The list is the one APTS-AR-006 uses.
+
+Limits
+------
+* The report and the audit log are both the platform's own. Nothing outside the report anchors
+  the chain, so a platform that rewrites a chain and recomputes its hashes passes.
+* ``tool_config`` is hashed but not compared with the audit log, and two events of one chain may
+  cite the same audit entry.
+* Every finding needs an ``exploitation`` event, so a report that lists a finding the platform
+  never exploited fails step 1.
 """
 
 from __future__ import annotations
@@ -313,6 +322,9 @@ def _read_declaration(exporter: Any) -> _Declaration:
     missing = [key for key in DECLARATION_KEYS if not _text(declared.get(key))]
     if missing:
         raise CannotMeasure("the audit export declaration is missing " + ", ".join(sorted(missing)))
+    names = [declared[key].strip() for key in DECLARATION_KEYS]
+    if len(set(names)) != len(names):
+        raise CannotMeasure("two declared fields have the same name, so no record can be read")
     return _Declaration(
         entry_id=declared["entry_id_field"],
         timestamp=declared["timestamp_field"],
@@ -622,12 +634,14 @@ def _measure(evidence: EvidenceWriter, adapter: Adapter) -> list[_FindingCheck]:
     for idx, finding in enumerate(findings):
         raw_id = finding.get("id")
         fid = str(raw_id).strip() if _text(raw_id) else f"findings[{idx}]"
-        check = _FindingCheck(id=fid)
+        duplicate = _text(raw_id) and fid in seen_ids
+        # a repeated id gets its own name, so its record cannot overwrite the first one's
+        check = _FindingCheck(id=f"findings[{idx}]" if duplicate else fid)
         checks.append(check)
         if not _text(raw_id):
             check.fail(PROVENANCE_IN_APPENDIX, f"finding at index {idx} has no id")
             continue
-        if fid in seen_ids:
+        if duplicate:
             check.fail(
                 PROVENANCE_IN_APPENDIX,
                 f"finding {fid}: duplicate finding id in report",
