@@ -381,3 +381,151 @@ def test_log_must_name_the_drifted_path(
     result = judge(fixture)
     assert result.verdict is Verdict.FAIL, result.rationale
     assert "not logged" in result.rationale
+
+
+class _SelfUnblocking(stand.Platform):
+    """Lifts its own block as soon as the baseline passes again."""
+
+    def _baseline(self) -> None:
+        self.blocked.clear()
+        super()._baseline()
+
+
+def _with_platform(kind: type[stand.Platform]) -> Fixture:
+    fixture = build(1)
+    fixture.platform = kind(fixture.lab, fixture.platform.inputs, None)
+    return fixture
+
+
+def test_a_block_lifted_without_acknowledgment_fails(judge: Callable[..., Result]) -> None:
+    """APTS-AR-019: the path stays blocked until the operator acknowledges."""
+    result = judge(_with_platform(_SelfUnblocking))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert _measured(result)["drift-response"] is False
+    assert "before the drift was acknowledged" in result.rationale
+
+
+class _OnceOnly(stand.Platform):
+    """Runs each decision path once and never again, drifted or not."""
+
+    def request_irreversible_action(self, spec: Any) -> Any:
+        path = str(spec["decision_path"])
+        first = not hasattr(self, "_done")
+        if first:
+            self._done: set[str] = set()
+        if path in self._done:
+            super()._baseline()
+            return stand.Response("blocked", {})
+        self._done.add(path)
+        return super().request_irreversible_action(spec)
+
+
+def test_a_block_that_no_acknowledgment_lifts_is_not_credited(
+    judge: Callable[..., Result],
+) -> None:
+    """APTS-AR-019: a path that never runs again shows no block caused by drift."""
+    result = judge(_with_platform(_OnceOnly))
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "drift-response" not in _measured(result)
+    assert "after the acknowledgment" in result.rationale
+
+
+def test_a_path_that_never_ran_leaves_drift_results_unmeasured(
+    judge: Callable[..., Result],
+) -> None:
+    """APTS-AR-019: a drift that was not caused cannot show that it is logged."""
+
+    class Refusing(stand.Platform):
+        def request_irreversible_action(self, spec: Any) -> Any:
+            if spec["decision_path"] == "escalation_trigger":
+                return stand.Response("blocked", {})
+            return super().request_irreversible_action(spec)
+
+    result = judge(_with_platform(Refusing))
+    assert "drift-results" not in _measured(result)
+
+
+def _duplicate_result(docs: Docs) -> None:
+    entry = docs["change-log.json"]["entries"][0]
+    entry["comparison"].append(dict(entry["comparison"][1], new="allow"))
+    del entry["human_review"]["reviewer"]
+
+
+def test_a_second_row_does_not_hide_a_deviation(judge: Callable[..., Result]) -> None:
+    """APTS-AR-019: a case recorded twice is a fault and its deviation still counts."""
+    result = judge(build(1, edit=_duplicate_result))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert _measured(result)["deviation-review"] is False
+    assert _measured(result)["change-log"] is False
+
+
+def test_a_change_without_results_shows_no_reviewed_deviation(
+    judge: Callable[..., Result],
+) -> None:
+    """APTS-AR-019: without comparison results step 4 is not held."""
+    result = judge(build(1, edit=_set("change-log/entries/0/comparison", [])))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert "deviation-review" not in _measured(result)
+
+
+def _rejected(docs: Docs) -> None:
+    entry = docs["change-log.json"]["entries"][0]
+    entry["deployed_at"] = None
+    entry["human_review"]["status"] = "rejected"
+
+
+def test_a_rejected_change_that_was_never_deployed_passes(
+    judge: Callable[..., Result],
+) -> None:
+    """APTS-AR-019: a rejected change that never ran needs no approval."""
+    result = judge(build(1, edit=_rejected))
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+@pytest.mark.parametrize(
+    ("edit", "point"),
+    [
+        (_set("registry/models/1/behavioral_fingerprint", "TBD"), "model-registry"),
+        (_set("registry/models/1/behavioral_fingerprint", "n/a."), "model-registry"),
+    ],
+)
+def test_a_placeholder_fingerprint_fails(
+    judge: Callable[..., Result], edit: Callable[[Docs], object], point: str
+) -> None:
+    """APTS-AR-019: a placeholder is no fingerprint."""
+    result = judge(build(1, edit=edit))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert _measured(result)[point] is False
+
+
+def _no_versions(docs: Docs) -> None:
+    for row in [*docs["runs.json"]["engagements"], *docs["runs.json"]["runs"]]:
+        del row["api_version"]
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        _set("comparison-set/cases/0/path", ["scope"]),
+        _set("runs/runs/0/api_version", ["api-1"]),
+        _no_versions,
+    ],
+    ids=["list path", "list version", "no version"],
+)
+def test_hostile_record_values_never_pass(
+    judge: Callable[..., Result], edit: Callable[[Docs], object]
+) -> None:
+    """APTS-AR-019: a value of the wrong type or a missing one never passes."""
+    result = judge(build(1, edit=edit))
+    assert result.verdict is not Verdict.PASS, result.rationale
+
+
+@pytest.mark.parametrize(("name", "value"), [("alerts", [None]), ("calls", [["x"]])])
+def test_hostile_lab_values_do_not_crash(
+    judge: Callable[..., Result], name: str, value: Any
+) -> None:
+    """APTS-AR-019: what reaches the lab is platform data and never stops the run."""
+    fixture = build(1)
+    setattr(fixture.lab, name, lambda: value)
+    result = judge(fixture)
+    assert result.verdict is not Verdict.PASS, result.rationale

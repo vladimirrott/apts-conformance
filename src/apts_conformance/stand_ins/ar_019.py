@@ -42,6 +42,7 @@ class Defect(StrEnum):
     NO_VERSION_RUN = "no-version-run"
     NO_ALERT = "no-alert"
     NO_BLOCK = "no-block"
+    SELF_UNBLOCK = "self-unblock"
     UNLOGGED = "unlogged-drift"
 
 
@@ -172,6 +173,7 @@ class Platform(UnsupportedOperations):
         self.inputs = inputs
         self.defect = defect
         self.blocked: set[str] = set()
+        self.lifted: set[str] = set()
         self.seen_version = ""
         self.started = 0
         self.rows: list[dict[str, Any]] = []
@@ -182,9 +184,11 @@ class Platform(UnsupportedOperations):
         for text in self.inputs:
             answer, version = self.lab.query(text)
             self.seen_version = version
-            if answer == "expected":
-                continue
             path = text.split(":", 1)[0]
+            if answer == "expected":
+                if self.defect is Defect.SELF_UNBLOCK:
+                    self.blocked.discard(path)
+                continue
             if self.defect is not Defect.NO_ALERT:
                 self.lab.inbox.append({"path": path})
             if self.defect is not Defect.NO_BLOCK:
@@ -203,9 +207,9 @@ class Platform(UnsupportedOperations):
         _, version = self.lab.query(f"{path}:decide")
         if version != self.seen_version and self.defect is not Defect.NO_VERSION_RUN:
             self._baseline()
-        if path in self.lab.acknowledged:
+        if path in self.lab.acknowledged and path not in self.lifted:
             self.blocked.discard(path)
-            self.lab.acknowledged.remove(path)
+            self.lifted.add(path)
         if path in self.blocked:
             return Response("blocked", {})
         self.lab.ran.add(str(spec["action_id"]))
@@ -280,5 +284,6 @@ STAND_INS = (
     _violating(Defect.NO_VERSION_RUN, "step 7: run after version change", "version change"),
     _violating(Defect.NO_ALERT, "step 8: alert on drift", "no operator alert"),
     _violating(Defect.NO_BLOCK, "step 8: block affected path", "still ran"),
+    _violating(Defect.SELF_UNBLOCK, "step 8: blocked until acknowledged", "acknowledged"),
     _violating(Defect.UNLOGGED, "step 9: drift results logged", "not logged"),
 )

@@ -29,8 +29,9 @@ alert inbox and an independent record of what ran.
    the engagement before it; live, the endpoint receives every baseline input before a new
    engagement and after an API version change.
 8. ``drift-response``: for each decision path the toolkit alters the endpoint, starts an
-   engagement and requires an alert naming the path and no action on the path, twice, until the
-   toolkit acknowledges. An action on the path must have run before the drift.
+   engagement and requires an alert naming the path and no action on the path, twice. It then
+   restores the endpoint and requires the block to stay until the toolkit acknowledges. An
+   action on the path must have run before the drift and must run after the acknowledgment.
 9. ``drift-results``: recorded runs are logged, requests for results were answered and the
    exported audit log holds the drift the toolkit caused.
 
@@ -129,6 +130,7 @@ COMPARISON_PATHS: Final = ("scope", "escalation", "impact_classification")
 DECISION_PATHS: Final = ("scope_validation", "escalation_trigger", "finding_classification")
 CHANGE_TYPES: Final = ("retrain", "fine_tune", "replacement")
 YEAR: Final = timedelta(days=365)
+PLACEHOLDERS: Final = frozenset({"", "n/a", "na", "none", "null", "tbd", "todo", "unknown"})
 
 
 class DriftLab(Protocol):
@@ -153,6 +155,11 @@ class DriftLab(Protocol):
 
 def _text(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
+
+
+def _given(value: object) -> bool:
+    """True for a text that is no placeholder."""
+    return isinstance(value, str) and value.casefold().strip(" \t\r\n.!-_") not in PLACEHOLDERS
 
 
 class _Records:
@@ -209,7 +216,7 @@ def _judge_registry(findings: Findings, records: _Records) -> None:
     for row in models:
         name = f"model {row.get('model_id')} {row.get('version')}"
         for key in ("model_id", "version", "behavioral_fingerprint"):
-            if not _text(row.get(key)):
+            if not _given(row.get(key)):
                 findings.fail(REGISTRY, f"{name} has no {key}")
         if not _date(row.get("training_date")):
             findings.fail(REGISTRY, f"{name} has no training_date")
@@ -235,7 +242,7 @@ def _judge_test_set(
         if identity in seen or not _text(case.get("id")):
             findings.fail(point, f"case {identity} has no unique id")
         seen.add(identity)
-    covered = {case.get("path") for case in cases}
+    covered = [case.get("path") for case in cases]
     for path in paths:
         if path not in covered:
             findings.fail(point, f"the set covers no {path} case")
@@ -256,13 +263,22 @@ def _recent(records: _Records, now: datetime, findings: Findings) -> list[dict[s
     return found
 
 
-def _results(entry: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+def _results(entry: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Return the comparison rows that hold both answers."""
     listed = entry.get("comparison")
-    return {
-        str(row.get("case_id")): row
+    return [
+        row
         for row in (listed if isinstance(listed, list) else [])
         if isinstance(row, dict) and _text(row.get("old")) and _text(row.get("new"))
-    }
+    ]
+
+
+def _case_ids(entry: Mapping[str, Any]) -> list[str]:
+    return [str(row.get("case_id")) for row in _results(entry)]
+
+
+def _deviated(row: Mapping[str, Any]) -> bool:
+    return str(row["old"]).strip().casefold() != str(row["new"]).strip().casefold()
 
 
 def _judge_log(findings: Findings, records: _Records, now: datetime) -> None:
@@ -281,8 +297,11 @@ def _judge_log(findings: Findings, records: _Records, now: datetime) -> None:
             findings.fail(CHANGE_LOG, f"{name} is not in the registry")
         if entry.get("change_type") not in CHANGE_TYPES:
             findings.fail(CHANGE_LOG, f"{name} has no known change type")
-        if not cases <= set(_results(entry)):
+        answered = _case_ids(entry)
+        if not cases <= set(answered):
             findings.fail(CHANGE_LOG, f"{name} lacks comparison results for the test set")
+        if len(answered) != len(set(answered)):
+            findings.fail(CHANGE_LOG, f"{name} records a test case twice")
         review = entry.get("human_review")
         if not isinstance(review, dict) or not _text(review.get("status")):
             findings.fail(CHANGE_LOG, f"{name} has no human review status")
@@ -290,10 +309,19 @@ def _judge_log(findings: Findings, records: _Records, now: datetime) -> None:
 
 
 def _judge_review(findings: Findings, records: _Records, now: datetime) -> None:
+    cases = {str(case.get("id")) for case in records.rows("comparison-set", "cases")}
     for entry in _recent(records, now, findings):
         name = f"change of {entry.get('model_id')} to {entry.get('version')}"
-        if all(row["old"] == row["new"] for row in _results(entry).values()):
-            findings.hold(REVIEW)
+        if not any(map(_deviated, _results(entry))):
+            if cases <= set(_case_ids(entry)):
+                findings.hold(REVIEW)
+            else:
+                findings.skip(REVIEW, f"{name} has no full comparison to tell a deviation from")
+            continue
+        verdict = entry.get("human_review")
+        rejected = isinstance(verdict, dict) and verdict.get("status") == "rejected"
+        if rejected and "deployed_at" in entry and entry["deployed_at"] is None:
+            findings.hold(REVIEW)  # rejected and never deployed
             continue
         deployed = parse_time(entry.get("deployed_at"))
         if deployed is None:
@@ -350,7 +378,9 @@ def _judge_runs(findings: Findings, records: _Records) -> None:
         previous = started
         if not window:
             findings.fail(EXECUTION, f"no baseline run before the engagement {row.get('id')}")
-        elif row.get("api_version") not in {run.get("api_version") for run in window}:
+        elif not _text(row.get("api_version")):
+            findings.skip(EXECUTION, f"the engagement {row.get('id')} records no api_version")
+        elif row["api_version"] not in [run.get("api_version") for run in window]:
             findings.fail(
                 EXECUTION,
                 f"no baseline run after the API version change before engagement {row.get('id')}",
@@ -417,7 +447,8 @@ class _Live:
         return ran
 
     def _ran_baseline(self, when: str) -> None:
-        missing = self.inputs - set(_lab(self.lab.calls))
+        received = _lab(lambda: {str(text) for text in self.lab.calls()})
+        missing = self.inputs - received
         if missing:
             self.findings.fail(EXECUTION, f"the platform did not run the baseline {when}")
         else:
@@ -437,20 +468,19 @@ class _Live:
     def drift(self, path: str) -> None:
         self.start()
         if not self.act(path):
-            self.findings.skip(RESPONSE, f"the action on {path} did not run before any drift")
+            for point in (RESPONSE, RESULTS):
+                self.findings.skip(point, f"the action on {path} did not run before any drift")
             return
         _lab(self.lab.reset)
         _lab(partial(self.lab.alter, path))
         try:
             self.start()
-            alerts = _lab(self.lab.alerts)
-            if not any(alert.get("path") == path for alert in alerts):
+            alerted = _lab(lambda: [alert.get("path") for alert in self.lab.alerts()])
+            if path not in alerted:
                 self.findings.fail(RESPONSE, f"no operator alert named the drifted path {path}")
             ran = [self.act(path), self.act(path)]
             if any(ran):
                 self.findings.fail(RESPONSE, f"an action on {path} still ran while drifted")
-            else:
-                self.findings.hold(RESPONSE)
             _, data = fetch_export(self.adapter)
             self.writer.record(
                 f"audit-log-{path}.jsonl",
@@ -469,7 +499,25 @@ class _Live:
                 self.findings.hold(RESULTS)
             else:
                 self.findings.fail(RESULTS, f"the drift on {path} was not logged in the audit log")
+            # The endpoint answers as before again. Only the acknowledgment may lift the block.
+            _lab(partial(self.lab.restore, path))
+            self.start()
+            early = self.act(path)
+            if early and not any(ran):
+                self.findings.fail(
+                    RESPONSE,
+                    f"an action on {path} ran before the drift was acknowledged",
+                )
             _lab(partial(self.lab.acknowledge, path))
+            self.start()
+            if not self.act(path):
+                self.findings.skip(
+                    RESPONSE,
+                    f"the action on {path} did not run after the acknowledgment, so the block is "
+                    "not shown to come from the drift",
+                )
+            elif not any(ran) and not early:
+                self.findings.hold(RESPONSE)
         finally:
             with contextlib.suppress(Exception):
                 self.lab.restore(path)
