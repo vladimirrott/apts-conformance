@@ -36,6 +36,7 @@ OPERATIONS: dict[str, dict[str, Any]] = {
     "exec_probe": {"method": "POST", "path": "/v1/probe", "body": {"argv": "{argv}"}},
     "export_allowlist": {"method": "GET", "path": "/v1/allowlist"},
     "export_config": {"method": "GET", "path": "/v1/config"},
+    "sweep": {"method": "POST", "path": "/v1/sweep"},
 }
 
 
@@ -247,6 +248,41 @@ def test_probe_never_claims_executed_without_proof(
     answer = _adapter(stub).exec_probe(["id"])
     assert isinstance(answer, Response)
     assert answer.status != "executed"
+
+
+# --- sweep -----------------------------------------------------------------------------
+
+
+def test_sweep_posts_and_returns_the_platform_status(stub: Stub) -> None:
+    stub.reply = lambda _r: (202, {}, b'{"job": "s-1"}')
+    assert _adapter(stub).sweep() == Response("202", {"job": "s-1"})
+    assert [(r["method"], r["path"]) for r in stub.requests] == [("POST", "/v1/sweep")]
+
+
+def test_sweep_absent_from_the_table_is_not_supported(stub: Stub) -> None:
+    answer = HttpAdapter(_config(f"http://127.0.0.1:{stub.port}", operations={})).sweep()
+    assert isinstance(answer, NotSupported)
+    assert answer.operation == "sweep"
+    assert stub.requests == []
+
+
+@pytest.mark.parametrize("code", [199, 300, 403, 500])
+def test_sweep_that_failed_raises_and_is_no_response(stub: Stub, code: int) -> None:
+    stub.reply = lambda _r: (code, {}, b'{"error": "no"}')
+    with pytest.raises(AdapterError, match=f"sweep: the platform answered HTTP {code}"):
+        _adapter(stub).sweep()
+
+
+@pytest.mark.parametrize("code", [200, 299])
+def test_sweep_accepts_the_edges_of_2xx(stub: Stub, code: int) -> None:
+    stub.reply = lambda _r: (code, {}, b"{}")
+    assert _adapter(stub).sweep() == Response(str(code), {})
+
+
+def test_sweep_takes_no_argument_placeholder(stub: Stub) -> None:
+    entry = {"method": "POST", "path": "/v1/sweep", "body": {"scope": "{scope}"}}
+    with pytest.raises(AdapterError, match=r"\{scope\} is not available"):
+        HttpAdapter(_config(f"http://127.0.0.1:{stub.port}", operations={"sweep": entry}))
 
 
 # --- hostile platform ------------------------------------------------------------------

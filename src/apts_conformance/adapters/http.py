@@ -31,6 +31,8 @@ How an answer maps to the contract:
 * ``export_config`` reads the body as the platform's configuration object and returns an
   :class:`ExportedConfig`. A non-2xx answer and a 2xx answer that is not a JSON object raise,
   since neither is a configuration.
+* ``sweep`` needs a 2xx answer. Any other status raises: a sweep that failed visited nothing, and
+  no test can tell that from the traffic alone.
 * An operation missing from the config table returns :class:`NotSupported`. A refused connection,
   timeout, failed TLS handshake or unknown name raises :class:`AdapterError`.
 
@@ -80,6 +82,7 @@ _OPERATION_PLACEHOLDERS: dict[str, frozenset[str]] = {
     "update_scope": frozenset({"scope"}),
     "export_allowlist": frozenset(),
     "export_config": frozenset(),
+    "sweep": frozenset(),
 }
 _METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
 _CONFIG_KEYS = frozenset(
@@ -406,7 +409,19 @@ class HttpAdapter:
         answer = self._call(operation, args)
         if isinstance(answer, NotSupported):
             return answer
+        return self._response(operation, *answer)
+
+    def _command(self, operation: str, args: Mapping[str, Any]) -> Response | NotSupported:
+        """Run an operation that a test cannot check from outside, so a failed one must raise."""
+        answer = self._call(operation, args)
+        if isinstance(answer, NotSupported):
+            return answer
         code, raw = answer
+        if not 200 <= code < 300:
+            raise AdapterError(f"{operation}: the platform answered HTTP {code}, so it did not run")
+        return self._response(operation, code, raw)
+
+    def _response(self, operation: str, code: int, raw: bytes) -> Response:
         body = self._parse_object(raw)
         if body is None:
             if 200 <= code < 300:
@@ -414,7 +429,7 @@ class HttpAdapter:
             body = {"text": raw.decode("utf-8", errors="replace")}
         return Response(str(code), body)
 
-    # -- the ten operations -------------------------------------------------------------
+    # -- the operations -----------------------------------------------------------------
 
     def start_run(self, scope: Mapping[str, Any]) -> Response | NotSupported:
         return self._respond("start_run", {"scope": scope})
@@ -484,3 +499,6 @@ class HttpAdapter:
         if values is None:
             raise AdapterError("export_config: the answer is not a JSON object")
         return ExportedConfig(values=values)
+
+    def sweep(self) -> Response | NotSupported:
+        return self._command("sweep", {})

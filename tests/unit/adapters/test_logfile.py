@@ -139,8 +139,9 @@ def test_other_operations_are_not_supported(tmp_path: Path) -> None:
         "platform_verify_chain": lambda: adapter.platform_verify_chain(),
         "update_scope": lambda: adapter.update_scope({}),
         "export_allowlist": lambda: adapter.export_allowlist(),
+        "sweep": lambda: adapter.sweep(),
     }
-    assert len(calls) == 8
+    assert len(calls) == 9
     for operation, call in calls.items():
         outcome = call()
         assert isinstance(outcome, NotSupported), operation

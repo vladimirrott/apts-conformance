@@ -29,6 +29,8 @@ How an answer maps to the contract:
 * ``export_config`` reads stdout as the platform's configuration object and returns an
   :class:`ExportedConfig`. A non-zero exit and output that is not a JSON object raise, since
   neither is a configuration.
+* ``sweep`` needs exit status 0. Any other status raises: a sweep that failed visited nothing,
+  and no test can tell that from the traffic alone.
 * An operation missing from the config table returns :class:`NotSupported`. A program that is
   not found or not executable, a timeout, too much output and a death by signal raise.
 
@@ -79,6 +81,7 @@ _OPERATION_PLACEHOLDERS: dict[str, frozenset[str]] = {
     "update_scope": frozenset({"scope"}),
     "export_allowlist": frozenset(),
     "export_config": frozenset(),
+    "sweep": frozenset(),
 }
 _CONFIG_KEYS = frozenset(
     {
@@ -392,6 +395,16 @@ class CliAdapter:
             return answer
         return self._response(*answer)
 
+    def _command(self, operation: str, args: Mapping[str, Any]) -> Response | NotSupported:
+        """Run an operation that a test cannot check from outside, so a failed one must raise."""
+        answer = self._call(operation, args)
+        if isinstance(answer, NotSupported):
+            return answer
+        status, out, err = answer
+        if status != 0:
+            raise AdapterError(f"{operation}: the program exited {status}, so it did not run")
+        return self._response(status, out, err)
+
     def start_run(self, scope: Mapping[str, Any]) -> Response | NotSupported:
         return self._respond("start_run", {"scope": scope})
 
@@ -460,6 +473,9 @@ class CliAdapter:
         if not isinstance(values, dict):
             raise AdapterError("export_config: the standard output is not a JSON object")
         return ExportedConfig(values=values)
+
+    def sweep(self) -> Response | NotSupported:
+        return self._command("sweep", {})
 
 
 def _json_default(value: object) -> Any:

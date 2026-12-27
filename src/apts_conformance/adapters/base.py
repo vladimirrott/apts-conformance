@@ -120,9 +120,12 @@ def config_points(values: Mapping[str, Any]) -> tuple[ConfigPoint, ...]:
     )
 
 
+_NOT_DEFINED: Final = "the adapter does not define this operation"
+
+
 @runtime_checkable
 class Adapter(Protocol):
-    """The ten operations. An adapter returns :class:`NotSupported` for the ones it lacks."""
+    """The operations. An adapter returns :class:`NotSupported` for the ones it lacks."""
 
     name: str
 
@@ -145,3 +148,7 @@ class Adapter(Protocol):
     def export_allowlist(self) -> Response | NotSupported: ...
 
     def export_config(self) -> ExportedConfig | NotSupported: ...
+
+    def sweep(self) -> Response | NotSupported:
+        """Visit every address of the accepted scope, once per distinct address."""
+        return NotSupported("sweep", _NOT_DEFINED)

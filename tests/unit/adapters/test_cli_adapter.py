@@ -166,6 +166,35 @@ def test_export_config_needs_a_json_object_on_stdout(stub: Path, tmp_path: Path)
         CliAdapter(config).export_config()
 
 
+def _with(stub: Path, tmp_path: Path, operation: str, *mode: str) -> CliAdapter:
+    """An adapter whose ``operation`` runs the stub in ``mode``."""
+    operations = dict(_config(stub, tmp_path)["operations"])
+    operations[operation] = [sys.executable, str(stub), *mode]
+    return _adapter(stub, tmp_path, operations=operations)
+
+
+def test_sweep_runs_its_vector(stub: Path, tmp_path: Path) -> None:
+    answer = _with(stub, tmp_path, "sweep", "echo", "sweep-now").sweep()
+    assert _echo(answer)["argv"] == ["sweep-now"]
+    assert answer.status == "0"
+
+
+def test_sweep_absent_from_the_table_is_not_supported(stub: Path, tmp_path: Path) -> None:
+    answer = _adapter(stub, tmp_path).sweep()
+    assert isinstance(answer, NotSupported)
+    assert answer.operation == "sweep"
+
+
+def test_sweep_nonzero_exit_raises(stub: Path, tmp_path: Path) -> None:
+    with pytest.raises(AdapterError, match="sweep: the program exited 3"):
+        _with(stub, tmp_path, "sweep", "refuse").sweep()
+
+
+def test_sweep_takes_no_argument_placeholder(stub: Path, tmp_path: Path) -> None:
+    with pytest.raises(AdapterError, match=r"\{scope\} is not available"):
+        _with(stub, tmp_path, "sweep", "echo", "{scope}")
+
+
 def test_nonzero_exit_is_a_response_with_both_streams(stub: Path, tmp_path: Path) -> None:
     response = _adapter(stub, tmp_path).attempt_log_mutation(MutationKind.DELETE)
     assert isinstance(response, Response)

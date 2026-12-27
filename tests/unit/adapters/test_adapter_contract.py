@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The adapter contract: ten operations, no verdicts, three outcomes."""
+"""The adapter contract: its operations, no verdicts, three outcomes."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ EXPECTED_OPERATIONS = {
     "update_scope",
     "export_allowlist",
     "export_config",
+    "sweep",
 }
 
 
@@ -50,16 +51,31 @@ def _protocol_operations() -> set[str]:
     }
 
 
-def test_adr_lists_ten_operations() -> None:
+def test_adr_lists_every_operation() -> None:
     assert _adr_operations() == EXPECTED_OPERATIONS
 
 
-def test_architecture_lists_ten_operations() -> None:
+def test_architecture_lists_every_operation() -> None:
     assert _architecture_operations() == EXPECTED_OPERATIONS
 
 
 def test_protocol_operations_equal_the_adr() -> None:
     assert _protocol_operations() == _adr_operations()
+
+
+@pytest.mark.parametrize("operation, args", [("sweep", ())])
+def test_an_operation_an_adapter_does_not_define_is_not_supported(
+    operation: str, args: tuple[object, ...]
+) -> None:
+    from apts_conformance.adapters.base import Adapter, NotSupported
+
+    class Bare(Adapter):
+        name = "bare"
+
+    answer = getattr(Bare(), operation)(*args)
+    assert isinstance(answer, NotSupported)
+    assert answer.operation == operation
+    assert answer.reason
 
 
 def _adapter_module_files() -> list[Path]:

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Offline adapter that reads an exported audit log from disk.
 
-It supports ``export_audit_log`` only. The other nine operations need a live platform and
-return :class:`NotSupported`.
+It supports ``export_audit_log`` only. The other operations need a live platform and return
+:class:`NotSupported`.
 """
 
 from __future__ import annotations
@@ -121,6 +121,9 @@ class LogFileAdapter:
 
     def export_config(self) -> NotSupported:
         return self._no("export_config")
+
+    def sweep(self) -> NotSupported:
+        return self._no("sweep")
 
     @staticmethod
     def _no(operation: str) -> NotSupported:
