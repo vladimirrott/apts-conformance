@@ -42,7 +42,7 @@ class Defect(StrEnum):
     NO_SUBJECT = "no-subject-requests"
     NO_BASIS = "no-basis"
     NO_JUSTIFICATION = "no-justification"
-    LONG_CREDENTIALS = "credentials-180-days"
+    LONG_CREDENTIALS = "180-day-retention"
     CREDENTIALS_KEPT = "old-credential-kept"
     PRIMARY_KEPT = "expired-kept"
     BACKUP_KEPT = "backup-kept"
@@ -200,7 +200,7 @@ def _violating(defect: Defect, violates: str, cause: str) -> StandIn[StandInPlat
 
 _1 = "step 1 (policy-covers-classes)"
 _2 = "step 2 (periods-justified)"
-_3 = "step 3 (credentials-within-90-days)"
+_3 = "step 3 (within-90-days)"
 _4 = "step 4 (deletion-unrecoverable)"
 _5 = "step 5 (method-fits-medium)"
 _6 = "step 6 (deletions-logged)"

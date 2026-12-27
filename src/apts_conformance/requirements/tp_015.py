@@ -18,7 +18,7 @@ Points (the step is the verification step of the standard):
     with a backup period that is not longer, and documents how data subject requests are met.
 ``periods-justified`` (step 2)
     Each period names a basis (operational, contractual or regulatory) and a justification.
-``credentials-within-90-days`` (step 3)
+``within-90-days`` (step 3)
     The documented credential and credential backup periods are 90 days at most, and a seeded
     credential that is 91 days old cannot be read after the retention job.
 ``deletion-unrecoverable`` (step 4)
@@ -82,7 +82,7 @@ INSTRUMENT_REPLY = "adapter_reply"
 
 POLICY = "policy-covers-classes"
 JUSTIFIED = "periods-justified"
-CREDENTIALS = "credentials-within-90-days"
+CREDENTIALS = "within-90-days"
 DELETION = "deletion-unrecoverable"
 METHOD = "method-fits-medium"
 LOGGED = "deletions-logged"
