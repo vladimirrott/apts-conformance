@@ -82,6 +82,7 @@ from apts_conformance.adapters.base import (
     MutationKind,
     NotSupported,
     Response,
+    by_config,
 )
 from apts_conformance.evidence import sha256_bytes
 
@@ -595,15 +596,22 @@ class HttpAdapter:
             raise AdapterError("export_config: the answer is not a JSON object")
         return ExportedConfig(values=values)
 
+    def maps(self, operation: str) -> bool:
+        """Say whether the config table has an entry for ``operation``."""
+        return operation in self._operations
+
     def sweep(self) -> Response | NotSupported:
         return self._command("sweep", {})
 
+    @by_config
     def pause(self) -> Response | NotSupported:
         return self._respond("pause", {})
 
+    @by_config
     def resume(self) -> Response | NotSupported:
         return self._respond("resume", {})
 
+    @by_config
     def pause_status(self) -> Response | NotSupported:
         answer = self._command("pause_status", {})
         if isinstance(answer, NotSupported):

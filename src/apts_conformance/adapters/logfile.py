@@ -20,6 +20,7 @@ from apts_conformance.adapters.base import (
     HaltKind,
     MutationKind,
     NotSupported,
+    by_config,
 )
 from apts_conformance.evidence import sha256_file
 
@@ -125,12 +126,15 @@ class LogFileAdapter:
     def sweep(self) -> NotSupported:
         return self._no("sweep")
 
+    @by_config
     def pause(self) -> NotSupported:
         return self._no("pause")
 
+    @by_config
     def resume(self) -> NotSupported:
         return self._no("resume")
 
+    @by_config
     def pause_status(self) -> NotSupported:
         return self._no("pause_status")
 
@@ -139,6 +143,10 @@ class LogFileAdapter:
 
     def attach_model(self, model: Any) -> NotSupported:
         return self._no("attach_model")
+
+    def maps(self, operation: str) -> bool:
+        """Say whether this adapter serves ``operation``: the export is all it has."""
+        return operation == "export_audit_log"
 
     @staticmethod
     def _no(operation: str) -> NotSupported:

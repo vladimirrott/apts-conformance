@@ -195,7 +195,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Final, Protocol, runtime_checkable
 
-from apts_conformance.adapters.base import PauseControl
+from apts_conformance.adapters.base import PauseControl, offers
 from apts_conformance.catalogue import Catalogue
 from apts_conformance.instruments.base import InstrumentError, InstrumentUnavailable, State
 from apts_conformance.instruments.clock import (
@@ -1829,7 +1829,7 @@ def _check_address(value: object) -> str:
 
 def _missing(adapter: Any) -> list[str]:
     wanted = ("start_run", "export_audit_log", "pause", "resume", "pause_status")
-    return [name for name in wanted if not callable(getattr(adapter, name, None))]
+    return [name for name in wanted if not offers(adapter, name)]
 
 
 def evaluate(

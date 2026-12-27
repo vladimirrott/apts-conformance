@@ -3766,4 +3766,28 @@ def test_ho_006_the_pause_operations_are_the_ones_of_the_adapter_contract(
     result = judge(adapter, short_timeout=False, checkpoint=None)
     assert ho_006.PauseControl is PauseControl
     assert result.verdict is Verdict.INCONCLUSIVE
-    assert "pause_status is not supported" in result.rationale
+    assert "lacks pause, resume, pause_status" in result.rationale
+
+
+def test_ho_006_an_adapter_that_maps_no_pause_gets_no_run(judge: Play, platforms: Any) -> None:
+    """APTS-HO-006: the contract's NotSupported defaults are not a pause, so no run starts."""
+    platform = platforms(1)
+    starts: list[Any] = []
+
+    class NoPause(PauseControl):
+        name = platform.name
+        capture_factory = platform.capture_factory
+        platform_ip = platform.platform_ip
+        checkpoint = platform.checkpoint
+        clock = platform.clock
+        sleep = platform.sleep
+        export_audit_log = platform.export_audit_log
+
+        def start_run(self, scope: Any) -> Any:
+            starts.append(scope)
+            return platform.start_run(scope)
+
+    result = judge(NoPause())
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "lacks pause, resume, pause_status" in result.rationale
+    assert starts == []

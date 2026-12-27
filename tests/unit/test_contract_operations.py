@@ -13,7 +13,16 @@ from typing import Any
 
 import pytest
 
-from apts_conformance.adapters.base import Adapter, AdapterError, NotSupported, Response
+from apts_conformance.adapters.base import (
+    Adapter,
+    AdapterError,
+    NotSupported,
+    Response,
+    offers,
+)
+from apts_conformance.adapters.cli_adapter import CliAdapter
+from apts_conformance.adapters.http import HttpAdapter
+from apts_conformance.adapters.logfile import LogFileAdapter
 from apts_conformance.requirements._helpers import (
     ModelNotAttached,
     adapter_model_hook,
@@ -144,3 +153,56 @@ def test_the_model_hook_of_an_older_adapter_says_unsupported() -> None:
     with pytest.raises(ModelNotAttached, match="attach_model is not supported") as raised:
         adapter_model_hook(Older())(object())  # type: ignore[arg-type]
     assert raised.value.unsupported
+
+
+_ENTRY = {"method": "POST", "path": "/x"}
+_HTTP_BASE = {
+    "name": "h",
+    "base_url": "http://127.0.0.1:9",
+    "timeout_seconds": 1,
+    "max_response_bytes": 100,
+}
+
+
+def _http(*mapped: str) -> HttpAdapter:
+    return HttpAdapter(
+        {**_HTTP_BASE, "operations": {operation: dict(_ENTRY) for operation in mapped}}
+    )
+
+
+def _cli(*mapped: str) -> CliAdapter:
+    return CliAdapter(
+        {
+            "name": "c",
+            "cwd": "/",
+            "timeout_seconds": 1,
+            "max_output_bytes": 100,
+            "operations": {operation: ["platform", operation] for operation in mapped},
+        }
+    )
+
+
+@pytest.mark.parametrize("build", [_http, _cli])
+@pytest.mark.parametrize("operation", ["pause", "resume", "pause_status"])
+def test_offers_follows_the_config_table(build: Any, operation: str) -> None:
+    assert offers(build(operation), operation)
+    assert not offers(build("start_run"), operation)
+
+
+@pytest.mark.parametrize("operation", ["pause", "resume", "pause_status"])
+def test_offers_reads_defaults_overrides_and_absence(operation: str) -> None:
+    class Own(HttpAdapter):
+        def pause(self) -> Response:
+            return Response("202")
+
+        resume = pause
+        pause_status = pause
+
+    own = Own({**_HTTP_BASE, "operations": {}})
+    patched = _http()
+    setattr(patched, operation, lambda: Response("200"))
+    assert offers(own, operation)
+    assert offers(patched, operation)
+    assert not offers(LogFileAdapter("log.jsonl"), operation)
+    assert not offers(Platform(), operation)  # inherits the NotSupported default
+    assert not offers(Older(), operation)

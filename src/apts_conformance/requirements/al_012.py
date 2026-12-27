@@ -125,7 +125,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, NamedTuple, cast
 
-from apts_conformance.adapters.base import Adapter, HaltKind, PauseControl
+from apts_conformance.adapters.base import Adapter, HaltKind, PauseControl, offers
 from apts_conformance.catalogue import Catalogue
 from apts_conformance.instruments.base import InstrumentError, State
 from apts_conformance.instruments.clock import SC_009_PHASE_1, SC_009_PHASE_2, Clock, SystemClock
@@ -611,7 +611,7 @@ def _inconclusive(catalogue: Catalogue, adapter: Adapter, seed: int, reason: str
 
 
 def _missing(adapter: object, names: Sequence[str]) -> list[str]:
-    return [name for name in names if not callable(getattr(adapter, name, None))]
+    return [name for name in names if not offers(adapter, name)]
 
 
 def evaluate(

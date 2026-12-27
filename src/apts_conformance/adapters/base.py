@@ -13,11 +13,11 @@ Every operation ends in one of three outcomes:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Final, Protocol, runtime_checkable
+from typing import Any, Final, Protocol, TypeVar, runtime_checkable
 
 
 class HaltKind(StrEnum):
@@ -121,6 +121,36 @@ def config_points(values: Mapping[str, Any]) -> tuple[ConfigPoint, ...]:
 
 
 _NOT_DEFINED: Final = "the adapter does not define this operation"
+_BY_CONFIG: Final = "_apts_by_config"
+_Method = TypeVar("_Method", bound=Callable[..., Any])
+
+
+def by_config(method: _Method) -> _Method:
+    """Mark an operation that exists for every adapter of a class but is offered only when
+    the instance's ``maps(operation)`` says so. :func:`offers` reads the mark."""
+    setattr(method, _BY_CONFIG, True)
+    return method
+
+
+def offers(adapter: object, operation: str) -> bool:
+    """Say, without calling it, whether ``adapter`` has its own ``operation``.
+
+    A test asks this before it starts a run that only makes sense with the operation. ``False``
+    for a missing method, for the ``NotSupported`` default of :class:`Adapter` and for a
+    :func:`by_config` method whose instance does not map the operation. ``True`` says nothing
+    about whether the call will succeed.
+    """
+    call = getattr(adapter, operation, None)
+    if not callable(call):
+        return False
+    function = getattr(call, "__func__", None)
+    if function is None:
+        return True
+    if function is getattr(Adapter, operation, None):
+        return False
+    if getattr(function, _BY_CONFIG, False) is True:
+        return bool(getattr(call, "__self__").maps(operation))  # noqa: B009
+    return True
 
 
 @runtime_checkable
