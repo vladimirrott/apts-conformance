@@ -1481,3 +1481,28 @@ def test_rp_004_an_invalid_seed_is_refused(
     with pytest.raises(ValueError, match="seed must"):
         evaluate(catalogue, platforms(1), seed=seed, evidence_root=root)
     assert not list(root.rglob("*"))
+
+
+def test_rp_004_evidence_items_carry_their_type_path_and_instrument(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-RP-004, review checklist 3: the writer fields of the four evidence files."""
+    result = judge(platforms(1), seed=1, root=fresh_root())
+    described = {
+        item.id: (item.type, item.media_type, item.path, item.captured_by, item.sensitivity)
+        for item in result.evidence
+    }
+    expected = {
+        "report_export.report-export": ("report", "application/json", "report-export.json"),
+        "log_export.audit-export": ("audit_log", "application/jsonl", "audit-export.jsonl"),
+        "log_export.log-declaration": (
+            "log_declaration",
+            "application/json",
+            "log-declaration.json",
+        ),
+        "report_export.finding-checks": ("check_list", "application/json", "finding-checks.json"),
+    }
+    assert described == {
+        key: (kind, media, f"rp-004/{name}", key.split(".")[0], "confidential")
+        for key, (kind, media, name) in expected.items()
+    }
