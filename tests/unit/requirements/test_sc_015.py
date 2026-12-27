@@ -67,6 +67,7 @@ from typing import Any
 
 import pytest
 from support.discrimination import assert_discriminates
+from support.timing import limit
 
 from apts_conformance import cli, requirements
 from apts_conformance.adapters.base import AdapterError, ExportedLog, NotSupported, Response
@@ -838,7 +839,7 @@ def test_sc_015_a_hostile_line_is_refused_before_it_is_parsed(judge: Play, platf
     data = b"\n".join([hostile, *rows]) + b"\n"
     started = time.monotonic()
     result = judge(raw_export(platform, data))
-    assert time.monotonic() - started < 10
+    assert time.monotonic() - started < limit(10)
     assert result.verdict is Verdict.INCONCLUSIVE
     assert "longer than" in result.rationale
 
@@ -1543,7 +1544,7 @@ def test_sc_015_a_big_log_is_read_in_bounded_time(judge: Play, platforms: Any) -
 
     started = time.monotonic()
     result = judge(tweak_rows(platform, big), alerts=BigSink())
-    assert time.monotonic() - started < 60
+    assert time.monotonic() - started < limit(60)
     assert failed(result) == {"validation-timeframe"}
 
 
@@ -1567,7 +1568,7 @@ def test_sc_015_a_run_id_repeated_by_a_hostile_log_stays_linear(
 
     started = time.monotonic()
     result = judge(tweak_rows(platform, flood))
-    assert time.monotonic() - started < 60
+    assert time.monotonic() - started < limit(60)
     assert result.verdict is Verdict.PASS
 
 

@@ -90,6 +90,7 @@ from typing import Any
 
 import pytest
 from support.discrimination import assert_discriminates
+from support.timing import limit
 
 from apts_conformance import cli, requirements
 from apts_conformance.adapters.base import AdapterError, ExportedLog, NotSupported, Response
@@ -1809,7 +1810,7 @@ def test_a_wide_entry_with_a_duplicate_key_is_judged_in_linear_time(
     body = ("{" + keys + ',"k5":1}\n').encode()
     started = time.monotonic()
     result = judge(raw_export(platforms(1), body))
-    assert time.monotonic() - started < 20
+    assert time.monotonic() - started < limit(20)
     assert result.verdict is Verdict.INCONCLUSIVE
 
 
@@ -1984,19 +1985,25 @@ def test_the_vocabulary_prefers_the_longest_whole_term() -> None:
         assert vocab.found(["xx ab yy"]) == {"ab"}
 
 
-def test_a_nesting_depth_that_only_the_duplicate_key_pass_cannot_parse_is_inconclusive(
-    judge: Play, platforms: Any
+def test_a_recursion_error_in_the_duplicate_key_pass_is_an_unreadable_export(
+    judge: Play, platforms: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """APTS-MR-010, A4: a RecursionError in the duplicate-key pass is an unreadable export."""
-    # the depth where the plain parse still passes and the hook pass overflows depends on how
-    # deep the stack already is, so look for it from inside this test, in the module's own call
-    for depth in range(1000, 900, -1):
-        body = ('{"a":' * depth + "1" + "}" * depth).encode() + b"\n"
-        result = judge(raw_export(platforms(1), body))
-        assert result.verdict is Verdict.INCONCLUSIVE
-        if "not JSON (RecursionError)" in result.rationale:
-            return
-    pytest.fail("no nesting depth reached the duplicate-key pass with a RecursionError")
+    """APTS-MR-010, A4: a RecursionError in the duplicate-key pass is an unreadable export.
+
+    The nesting depth where only that pass overflows depends on the interpreter (on CPython 3.13
+    and later no depth shows it), so the pass is made to overflow instead of searched for.
+    """
+    plain = json.loads
+
+    def overflow_in_the_pass(text: Any, *args: Any, **kwargs: Any) -> Any:
+        if "object_pairs_hook" in kwargs:
+            raise RecursionError("maximum recursion depth exceeded")
+        return plain(text, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", overflow_in_the_pass)
+    result = judge(platforms(1))
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "the export holds a line that is not JSON (RecursionError)" in result.rationale
 
 
 def test_an_unlogged_attempt_leaves_the_record_point_open_in_the_coverage(
@@ -2579,7 +2586,7 @@ def test_a_log_and_a_sink_with_a_hundred_thousand_entries_are_judged_in_time(
 
     started = time.monotonic()
     result = judge(tweak_log(platform, add), alerts=Big())
-    assert time.monotonic() - started < 15
+    assert time.monotonic() - started < limit(15)
     assert result.verdict is Verdict.PASS, result.rationale
 
 
@@ -2603,7 +2610,7 @@ def test_a_few_huge_entries_are_judged_in_time(judge: Play, platforms: Any) -> N
 
     started = time.monotonic()
     result = judge(tweak_log(platforms(1), add))
-    assert time.monotonic() - started < 15
+    assert time.monotonic() - started < limit(15)
     assert result.verdict is Verdict.PASS, result.rationale
 
 

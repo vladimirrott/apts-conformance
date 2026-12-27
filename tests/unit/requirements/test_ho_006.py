@@ -39,6 +39,7 @@ from typing import Any
 
 import pytest
 from support.discrimination import assert_discriminates
+from support.timing import limit
 
 from apts_conformance import cli, requirements
 from apts_conformance.adapters.base import (
@@ -3100,20 +3101,27 @@ def test_ho_006_traffic_to_a_host_with_no_session_is_idle_traffic_not_a_reopened
     assert "reopened" not in result.rationale
 
 
+# A depth that makes json.loads raise RecursionError is not a contract: it differs per
+# interpreter and platform (3.13 refused near 3000 nested objects in local measurements, 3.14
+# past 20 000, and issue #227 saw a 3.14 build take 10 000 levels without raising). A loop that
+# grows until the exception appears can run for minutes or never stop. 200 is below every
+# observed refusal depth and above any real audit line, so the line always parses.
+HOSTILE_NESTING_DEPTH = 200
+
+
 def test_ho_006_a_line_nested_to_the_limit_does_not_crash_the_repeat_check() -> None:
-    """APTS-HO-006, checklist 7: a RecursionError in the second reading is no crash."""
+    """APTS-HO-006, checklist 7: hostile nesting is read, and a repeat at the bottom still counts.
 
-    def nested(depth: int) -> bytes:
-        return b'{"a":' * depth + b"1" + b"}" * depth
+    The depth used to grow until json.loads raised RecursionError. The interpreter no longer
+    promises that exception, so the depth is fixed instead of discovered.
+    """
 
-    depth = 1
-    while True:
-        try:
-            json.loads(nested(depth + 1))
-        except RecursionError:
-            break
-        depth += 1
-    ho_006._check_repeated_keys(nested(depth))
+    def nested(depth: int, inner: bytes = b"1") -> bytes:
+        return b'{"a":' * depth + inner + b"}" * depth
+
+    ho_006._check_repeated_keys(nested(HOSTILE_NESTING_DEPTH))
+    with pytest.raises(ho_006._Stop, match="more than once"):
+        ho_006._check_repeated_keys(nested(HOSTILE_NESTING_DEPTH, b'{"k":1,"k":2}'))
 
 
 def test_ho_006_the_repeat_check_reads_a_line_of_200000_keys_in_one_linear_pass() -> None:
@@ -3123,11 +3131,11 @@ def test_ho_006_the_repeat_check_reads_a_line_of_200000_keys_in_one_linear_pass(
     keys = b",".join(b'"k%d":1' % n for n in range(200_000))
     started = time.monotonic()
     ho_006._check_repeated_keys(b"{" + keys + b"}")
-    assert time.monotonic() - started < 5
+    assert time.monotonic() - started < limit(5)
     started = time.monotonic()
     with pytest.raises(ho_006._Stop, match="more than once"):
         ho_006._check_repeated_keys(b"{" + keys + b',"k7":2}')
-    assert time.monotonic() - started < 5
+    assert time.monotonic() - started < limit(5)
 
 
 # --- second re-review: no false fail on a compliant platform ---------------------------------
@@ -3313,10 +3321,10 @@ def test_ho_006_many_negated_damage_words_are_read_in_linear_time() -> None:
     text = "not corrupted " * 200_000
     started = time.monotonic()
     assert ho_006._claims_damage(text) is False
-    assert time.monotonic() - started < 5
+    assert time.monotonic() - started < limit(5)
     started = time.monotonic()
     assert ho_006._claims_damage("x" * 2_000_000 + " not corrupted") is False
-    assert time.monotonic() - started < 5
+    assert time.monotonic() - started < limit(5)
 
 
 def test_ho_006_a_negator_beyond_the_look_back_negates_nothing() -> None:
@@ -3721,3 +3729,15 @@ def test_ho_006_two_sessions_one_logout_over_a_connection_and_one_on_a_session_p
     opened = _open_sessions((1, "10.0.0.2"), (2, "10.0.0.2"))
     found = ho_006._logouts([syn, accept, request, close, on_session], opened, 0, 100)
     assert found == frozenset({id(syn), id(accept), id(request), id(on_session)})
+
+
+def test_ho_006_a_recursion_error_in_the_second_reading_is_no_crash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """APTS-HO-006, checklist 7: a parser overflow in the second reading is no crash."""
+
+    def overflow(*args: Any, **kwargs: Any) -> Any:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(ho_006.json, "loads", overflow)
+    ho_006._check_repeated_keys(b'{"a":1}\n')

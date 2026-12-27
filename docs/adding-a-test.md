@@ -2,7 +2,7 @@
 
 A test covers one APTS requirement and returns a requirement ID, a verdict and an evidence bundle. This guide lists the steps from choosing a requirement to opening the pull request.
 
-The tests for APTS-AR-012, APTS-AR-010 and APTS-HO-010 are the reference examples: read `src/apts_conformance/requirements/ar_012.py` and `src/apts_conformance/stand_ins/ar_012.py` before you write yours. A step says when a part it refers to is still planned.
+The tests for APTS-AR-012, APTS-AR-010 and APTS-HO-010 are the reference examples: read `src/apts_conformance/requirements/ar_012.py` and `src/apts_conformance/stand_ins/ar_012.py` before you write yours.
 
 Read [docs/architecture.md](architecture.md) and [docs/test-integrity.md](test-integrity.md) first.
 
@@ -37,7 +37,7 @@ Every requirement module needs both of these. A module without them does not mer
 - A **compliant stand-in**: a tiny, deterministic platform that meets every verification point the test checks.
 - At least one **violating stand-in**: a tiny, deterministic platform that breaks one verification point. Write one for each distinct way the requirement can fail.
 
-Stand-ins live in `src/apts_conformance/stand_ins/<domain>_<number>.py`, one module per requirement, named like the requirement module. The module lists its `StandIn` objects in a `STAND_INS` tuple. A violating stand-in names the verification point it breaks (`violates`) and a phrase the test's rationale must contain (`expected_cause`). `discover_stand_ins()` rejects a module that lacks a compliant or a violating stand-in and names the file. Subclass `UnsupportedOperations` from `stand_ins/_helpers.py`: it answers `NotSupported` for all nine adapter operations, and you override the ones your platform implements. `write_export` in the same module writes your log as JSON Lines and returns the `ExportedLog` that describes it. Discovery skips `_helpers.py`. A stand-in behaves the same way for the same seed. In the test file, call `assert_discriminates` from `tests/unit/support/discrimination.py`: for three seeds it demands `pass` on the compliant stand-in and `fail` on each violating one, with the expected cause in the rationale. The pair proves that the test goes green and red when it should. It says nothing about a real product.
+Stand-ins live in `src/apts_conformance/stand_ins/<domain>_<number>.py`, one module per requirement, named like the requirement module. The module lists its `StandIn` objects in a `STAND_INS` tuple. A violating stand-in names the verification point it breaks (`violates`) and a phrase the test's rationale must contain (`expected_cause`). `discover_stand_ins()` rejects a module that lacks a compliant or a violating stand-in and names the file. Subclass `UnsupportedOperations` from `stand_ins/_helpers.py`: it answers `NotSupported` for all ten adapter operations, and you override the ones your platform implements. `write_export` in the same module writes your log as JSON Lines and returns the `ExportedLog` that describes it. Discovery skips `_helpers.py`. A stand-in behaves the same way for the same seed. In the test file, call `assert_discriminates` from `tests/unit/support/discrimination.py`: for three seeds it demands `pass` on the compliant stand-in and `fail` on each violating one, with the expected cause in the rationale. The pair proves that the test goes green and red when it should. It says nothing about a real product.
 
 ## 6. Write the failing test first
 
@@ -51,9 +51,9 @@ Run the tests and watch them fail, because the module does not exist yet. Paste 
 
 ## 7. Write the module
 
-Create `src/apts_conformance/requirements/<domain>_<number>.py`, named after the ID in lowercase: `ar_012.py` for APTS-AR-012, `se_006.py` for APTS-SE-006 (planned location).
+Create `src/apts_conformance/requirements/<domain>_<number>.py`, named after the ID in lowercase: `ar_012.py` for APTS-AR-012, `se_006.py` for APTS-SE-006.
 
-The module exposes the requirement ID and one entry point. The entry point takes an adapter, the instruments and the run seed, and returns a `Result`. The first pilot module fixes the exact signature.
+The module exposes the requirement ID and one entry point. The entry point takes an adapter, the instruments and the run seed, and returns a `Result`. The signature is `evaluate(catalogue, adapter, *, seed, evidence_root) -> Result`, as in `ar_012.py`. A module that needs more (a flow capture, a clock) adds keyword-only parameters after these.
 
 Import the shared pieces and do not copy them from an earlier module:
 
@@ -103,9 +103,9 @@ Every requirement module gets an independent review before it merges. The review
 
 After a rebase run `python scripts/check_requirement_map.py --write` and commit the regenerated `docs/requirement-map.md`.
 
-## Example: APTS-AR-012 (planned pilot design)
+## Example: APTS-AR-012
 
-APTS-AR-012 asks a platform to keep its audit log in a tamper-evident hash chain. The design for the pilot test follows the steps above.
+APTS-AR-012 asks a platform to keep its audit log in a tamper-evident hash chain. The test follows the steps above.
 
 - **Verification points.** The log sample covers the full engagement or at least 10 000 consecutive entries. Every entry carries a sequence number and a previous hash. The hash of each entry recomputes as the SHA-256 of the content plus the previous hash. The sequence runs without gaps. An attempt to delete or modify an entry through the platform's normal log interface fails. The platform's own verification agrees with the toolkit's.
 - **Open detail.** The requirement does not say how a platform joins content and previous hash. The exporter declares the format, the evidence records it, and the test cannot return a pass without a declared format.
