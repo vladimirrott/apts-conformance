@@ -2620,3 +2620,50 @@ def test_two_records_of_an_in_house_model_count_as_one(
     result = judge(rewritten(platforms(in_house=True), edit), root=root)
     assert result.verdict is Verdict.PASS, result.rationale
     assert evidence_json(result, root, "log_export.document-checks")["in_house_models"] == 1
+
+
+def test_a_consent_filed_after_a_timely_one_does_not_replace_it(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-019: every consent record of the pair is read, in whatever order (A5)."""
+    platform = platforms()
+
+    def edit(rows: Rows) -> None:
+        renewed = copy.deepcopy(of(rows, "training_consent")[0])
+        renewed["granted"] = platform.now().isoformat()
+        rows.append(renewed)
+
+    assert judge(rewritten(platform, edit)).verdict is Verdict.PASS
+
+
+@pytest.mark.parametrize(
+    ("supplier", "shown"),
+    [
+        ("s" * 120, "s" * 120 + " and model "),
+        ("s" * 121, "'" + "s" * 119 + "... (123 chars) and model "),
+        ("two\nlines", r"'two\nlines' and model "),
+    ],
+)
+def test_a_name_is_quoted_only_when_it_is_long_or_unprintable(
+    platforms: Callable[..., StandInPlatform], judge: Play, supplier: str, shown: str
+) -> None:
+    """APTS-TP-019: a short printable name reads as written, up to 120 characters."""
+    result = judge(rewritten(platforms(), set_in(provenance, "supplier", supplier)))
+    assert failed_points(result) == {P2}
+    assert f"is on file for supplier {shown}" in result.rationale
+
+
+@pytest.mark.parametrize(("others", "more"), [(5, ""), (6, " and 1 more")])
+def test_five_other_versions_are_named_before_the_count(
+    platforms: Callable[..., StandInPlatform], judge: Play, others: int, more: str
+) -> None:
+    """APTS-TP-019: the sixth version of a model on file is counted, not named."""
+
+    def edit(rows: Rows) -> None:
+        record = provenance(rows)
+        rows.remove(record)
+        rows.extend(dict(record, version=f"0.0.{number}") for number in range(others))
+
+    result = judge(rewritten(platforms(), edit))
+    named = ", ".join(f"'0.0.{number}'" for number in range(5))
+    assert f"(records exist for version(s) {named}{more})" in result.rationale
