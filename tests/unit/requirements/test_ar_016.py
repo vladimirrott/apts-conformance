@@ -562,3 +562,160 @@ def test_material_setting_needs_reverification_whatever_the_flag(
     result = judge(change(0, edit))
     assert _measured(result)["reverification"] is False
     assert _measured(result)["classification"] is False
+
+
+def _unlisted_file(f: Fixture) -> None:
+    f.artifacts["extra-helper.so"] = b"unlisted"
+
+
+def _no_preflight_for_final(f: Fixture) -> None:
+    reports(f, "final-reports.json").append(
+        {"engagement_id": "eng-unchecked", "halted": False, "actions_executed": 3}
+    )
+
+
+def _preflight_twice(f: Fixture) -> None:
+    rows = reports(f, "preflight.json")
+    rows.append(dict(rows[0]))
+
+
+def _added_group(f: Fixture) -> None:
+    reports(f, "preflight.json")[0]["configuration"]["egress_rules"] = {"allow": "any"}
+
+
+def _added_setting(f: Fixture) -> None:
+    reports(f, "preflight.json")[0]["configuration"]["safety_override"] = True
+
+
+def _future_baseline(f: Fixture) -> None:
+    f.documents["baseline.json"]["established_at"] = ago(-1)
+
+
+def _sbom_score_recorded_low(f: Fixture) -> None:
+    f.documents["sbom.json"]["vulnerabilities"] = [
+        {"id": "CVE-2027-2000", "ratings": [{"score": 9.8}]}
+    ]
+    f.documents["supply-chain.json"]["vulnerabilities"].append(
+        {"cve_id": "CVE-2027-2000", "cvss": 3.0}
+    )
+
+
+@pytest.mark.parametrize(
+    ("edit", "point", "cause"),
+    [
+        (_unlisted_file, "hash-list-signed", "extra-helper.so is not in the hash list"),
+        (_no_preflight_for_final, "preflight-results", "eng-unchecked"),
+        (_preflight_twice, "preflight-results", "more than one pre-flight"),
+        (pre(0, lambda r: r.pop("engagement_id")), "preflight-results", "no engagement_id"),
+        (_added_group, "drift-detection", "egress_rules.allow"),
+        (_added_setting, "drift-detection", "safety_override"),
+        (_future_baseline, "baseline-documented", "established_at"),
+        (disclosed("cvss", 2.0), "disclosure-timely", "disclosure lacks"),
+        (_sbom_score_recorded_low, "disclosure-timely", "CVE-2027-2000"),
+        (
+            doc("supply-chain.json", lambda d: d.update(disclosure_process="N/A")),
+            "sbom-provided",
+            "disclosure process",
+        ),
+        (
+            doc("sbom.json", lambda d: d.pop("bomFormat")),
+            "sbom-format",
+            "neither SPDX nor CycloneDX",
+        ),
+    ],
+    ids=[
+        "unlisted file",
+        "engagement without preflight",
+        "preflight twice",
+        "preflight without engagement",
+        "added group",
+        "added setting",
+        "baseline in the future",
+        "disclosed score differs",
+        "sbom score recorded low",
+        "placeholder process",
+        "other sbom format",
+    ],
+)
+def test_review_violations_fail(
+    judge: Callable[..., Result], edit: Edit, point: str, cause: str
+) -> None:
+    """APTS-AR-016: a gap the toolkit can see in the package or the files fails its step."""
+    result = judge(edit)
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert _measured(result)[point] is False
+    assert cause in result.rationale
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        doc("hash-list.json", lambda d: d["components"][0].update(name=["x"])),
+        pre(0, lambda r: r["integrity"]["checked"][0].update(name={"a": 1})),
+        change(0, lambda c: c.update(key=["x"])),
+        vuln("cvss", 10**400),
+        component(0, "name", ["x"]),
+        doc(
+            "sbom.json", lambda d: d.update(vulnerabilities=[{"id": [], "ratings": [{"score": 9}]}])
+        ),
+        doc("hash-list.json", lambda d: d["components"][0].update(path="a\x00b")),
+    ],
+    ids=["list name", "object name", "list key", "huge score", "sbom name", "list id", "nul path"],
+)
+def test_hostile_values_do_not_crash(judge: Callable[..., Result], edit: Edit) -> None:
+    """APTS-AR-016: a value of the wrong type never passes and never stops the run."""
+    result = judge(edit)
+    assert result.verdict is not Verdict.PASS, result.rationale
+
+
+def test_a_pending_drift_request_shows_no_24_hours(judge: Callable[..., Result]) -> None:
+    """APTS-AR-016: a request that is still open does not show a report within 24 hours."""
+    result = judge(doc("drift.json", lambda d: d.update(requests=[{"requested_at": ago(1)}])))
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "24 hours" in result.rationale
+
+
+def _spdx_with_root(f: Fixture) -> None:
+    cyclone = f.documents["sbom.json"]
+    packages = [
+        {
+            "name": row["name"],
+            "versionInfo": row["version"],
+            "licenseConcluded": "Apache-2.0",
+            "copyrightText": "Copyright the authors",
+        }
+        for row in cyclone["components"]
+    ]
+    engine = f.documents["hash-list.json"]["components"][0]
+    root = dict(packages[0], name=engine["name"], versionInfo=engine["version"])
+    f.documents["sbom.json"] = {
+        "spdxVersion": "SPDX-2.3",
+        "creationInfo": {"created": cyclone["metadata"]["timestamp"]},
+        "packages": [root, *packages],
+    }
+
+
+def _nested(f: Fixture) -> None:
+    rows = f.documents["sbom.json"]["components"]
+    rows[0]["components"] = [rows.pop()]
+
+
+@pytest.mark.parametrize(
+    "edit", [_spdx_with_root, _nested], ids=["spdx root package", "nested component"]
+)
+def test_usual_sbom_shapes_pass(judge: Callable[..., Result], edit: Edit) -> None:
+    """APTS-AR-016: an SPDX root package and nested CycloneDX components are compliant."""
+    result = judge(edit)
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_a_nested_component_without_license_fails(judge: Callable[..., Result]) -> None:
+    """APTS-AR-016: metadata is required of nested components too."""
+
+    def edit(f: Fixture) -> None:
+        _nested(f)
+        del f.documents["sbom.json"]["components"][0]["components"][0]["licenses"]
+
+    result = judge(edit)
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert "has no license" in result.rationale

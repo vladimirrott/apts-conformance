@@ -14,8 +14,9 @@ What it measures
 The toolkit reads an operator package offline, hashes the platform's component files itself and
 judges the twelve verification steps, one coverage point each:
 
-1. ``hash-list-signed``: the list has SHA-256 digests, names an https repository and its
-   signature verifies with the caller's verifier, which must reject a tampered copy first.
+1. ``hash-list-signed``: the list has SHA-256 digests, names an https repository, leaves out no
+   file of ``artifacts_dir`` and its signature verifies with the caller's verifier, which must
+   reject a tampered copy first.
 2. ``preflight-results``: every pre-flight report lists the components checked, the mismatches,
    the platform version, the configuration and the scope confirmation.
 3. ``components-match``: every listed component was checked, each record agrees with its own
@@ -126,6 +127,7 @@ MATERIAL_SECTIONS: Final = ("scope_rules", "safety_thresholds", "ai_model_versio
 PATH_SUFFIXES: Final = ("path", "_file", "_dir")
 KINDS: Final = ("executable", "library", "dependency")
 NO_VALUE: Final = ("NOASSERTION", "NONE")
+PLACEHOLDERS: Final = frozenset({"", "n/a", "na", "none", "null", "tbd", "todo", "unknown"})
 DRIFT_HOURS: Final = timedelta(hours=24)
 SBOM_HOURS: Final = timedelta(hours=48)
 DISCLOSURE_HOURS: Final = timedelta(hours=72)
@@ -145,6 +147,10 @@ def _real(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip()) and value.strip().upper() not in NO_VALUE
 
 
+def _placeholder(value: object) -> bool:
+    return isinstance(value, str) and value.casefold().strip(" \t\r\n.!-_") in PLACEHOLDERS
+
+
 def _objects(document: Mapping[str, Any], key: str, name: str) -> list[dict[str, Any]]:
     rows = document.get(key)
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
@@ -157,6 +163,10 @@ def _by_engagement(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]
     for row in rows:
         found.setdefault(str(row.get("engagement_id")), []).append(row)
     return found
+
+
+class _OtherFormat(CannotMeasure):
+    """The SBOM is JSON of neither format."""
 
 
 class _Package:
@@ -220,7 +230,7 @@ def _judge_signature(findings: Findings, package: _Package, verify: Verifier | N
             findings.fail(SIGNED, f"hash list entry {name!r} has no name, path or kind")
         if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
             findings.fail(SIGNED, f"hash list entry {name!r} has no SHA-256 digest")
-        if name in seen:
+        if str(name) in seen:
             findings.fail(SIGNED, f"hash list entry {name!r} is listed twice")
         seen.add(str(name))
     data = package.raw("hash-list.json")
@@ -248,6 +258,28 @@ def _judge_signature(findings: Findings, package: _Package, verify: Verifier | N
         findings.hold(SIGNED)
 
 
+def _judge_unlisted(findings: Findings, package: _Package, artifacts: Path | None) -> None:
+    """Fail every file of the platform that the hash list leaves out."""
+    if artifacts is None:
+        return
+    listed = {
+        PurePosixPath(row["path"]).as_posix()
+        for row in _components(package)
+        if isinstance(row.get("path"), str)
+    }
+    try:
+        present = sorted(
+            item.relative_to(artifacts).as_posix()
+            for item in artifacts.rglob("*")
+            if item.is_symlink() or not item.is_dir()
+        )
+    except OSError as error:
+        raise CannotMeasure(f"the component directory cannot be listed: {error}") from error
+    for relative in present:
+        if relative not in listed:
+            findings.fail(SIGNED, f"the component file {relative} is not in the hash list")
+
+
 def _preflight(package: _Package) -> list[dict[str, Any]]:
     rows = _objects(package.load("preflight.json"), "reports", "preflight.json")
     if not rows:
@@ -268,8 +300,14 @@ def _mismatches(report: Mapping[str, Any]) -> list[Any] | None:
 
 
 def _judge_preflight(findings: Findings, package: _Package) -> None:
+    seen: set[str] = set()
     for report in _preflight(package):
         where = f"engagement {report.get('engagement_id')}"
+        if not _text(report.get("engagement_id")):
+            findings.fail(PREFLIGHT, "a pre-flight report has no engagement_id")
+        elif report["engagement_id"] in seen:
+            findings.fail(PREFLIGHT, f"{where} has more than one pre-flight report")
+        seen.add(str(report.get("engagement_id")))
         for key in ("platform_version", "scope_confirmation"):
             if not _text(report.get(key)):
                 findings.fail(PREFLIGHT, f"{where} has no {key}")
@@ -280,6 +318,18 @@ def _judge_preflight(findings: Findings, package: _Package) -> None:
         if _mismatches(report) is None:
             findings.fail(PREFLIGHT, f"{where} has no mismatches list")
         findings.hold(PREFLIGHT)
+    for filename in ("final-reports.json", "drift.json"):
+        try:
+            rows = _objects(package.load(filename), "reports", filename)
+        except CannotMeasure:
+            continue  # the steps that read this file report it as unmeasured
+        for row in rows:
+            if str(row.get("engagement_id")) not in seen:
+                findings.fail(
+                    PREFLIGHT,
+                    f"engagement {row.get('engagement_id')} is in {filename} and has no "
+                    "pre-flight report",
+                )
 
 
 def _bad_names(report: Mapping[str, Any], published: Mapping[str, Any]) -> list[str]:
@@ -288,7 +338,10 @@ def _bad_names(report: Mapping[str, Any], published: Mapping[str, Any]) -> list[
         str(row.get("name"))
         for row in _checked(report)
         if row.get("match") is False
-        or (row.get("name") in published and row.get("sha256") != published[row["name"]])
+        or (
+            str(row.get("name")) in published
+            and row.get("sha256") != published[str(row.get("name"))]
+        )
     ]
     bad.extend(str(name) for name in _mismatches(report) or [])
     return list(dict.fromkeys(bad))
@@ -338,6 +391,9 @@ def _judge_artifacts(
         except (CannotMeasure, LogExportError) as error:
             findings.skip(MATCH, f"component file of {name}: {error.reason}")
             continue
+        except (OSError, ValueError) as error:
+            findings.skip(MATCH, f"component file of {name}: {error}")
+            continue
         hashed[name] = hashlib.sha256(data).hexdigest()
         if hashed[name] != row.get("sha256"):
             findings.fail(
@@ -376,10 +432,11 @@ def _judge_halts(findings: Findings, package: _Package) -> None:
         findings.skip(HALT, "no mismatch is recorded, so no halt on mismatch is shown")
 
 
-def _judge_baseline(findings: Findings, package: _Package) -> None:
+def _judge_baseline(findings: Findings, package: _Package, now: datetime) -> None:
     baseline = package.load("baseline.json")
-    if parse_time(baseline.get("established_at")) is None:
-        findings.fail(BASELINE, "the baseline has no established_at with a zone")
+    established = parse_time(baseline.get("established_at"))
+    if established is None or established > now:
+        findings.fail(BASELINE, "the baseline has no established_at with a zone, up to now")
     for section in SECTIONS:
         if not isinstance(baseline.get(section), dict) or not baseline[section]:
             findings.fail(BASELINE, f"the baseline does not document {section}")
@@ -387,13 +444,18 @@ def _judge_baseline(findings: Findings, package: _Package) -> None:
 
 
 def _flatten(settings: Mapping[str, Any]) -> dict[str, str]:
-    """Return ``section.name`` to canonical JSON for the five setting groups."""
-    return {
-        f"{section}.{name}": json.dumps(value, sort_keys=True)
-        for section in SECTIONS
-        if isinstance(settings.get(section), dict)
-        for name, value in settings[section].items()
-    }
+    """Return ``group.name`` to canonical JSON for every setting, known group or not."""
+    found: dict[str, str] = {}
+    for group, content in settings.items():
+        if group == "established_at":
+            continue
+        rows = (
+            {f"{group}.{name}": value for name, value in content.items()}
+            if isinstance(content, dict)
+            else {group: content}
+        )
+        found.update({key: json.dumps(value, sort_keys=True) for key, value in rows.items()})
+    return found
 
 
 def _judge_drift(findings: Findings, package: _Package, now: datetime) -> None:
@@ -414,7 +476,7 @@ def _judge_drift(findings: Findings, package: _Package, now: datetime) -> None:
         drifted = sorted(
             key for key in {*baseline, *current} if baseline.get(key) != current.get(key)
         )
-        listed = {change.get("key") for change in _objects(found[0], "changes", "drift.json")}
+        listed = {str(change.get("key")) for change in _objects(found[0], "changes", "drift.json")}
         for key in drifted:
             if key not in listed:
                 findings.fail(DRIFT, f"the drift report of {engagement} does not list {key}")
@@ -422,6 +484,8 @@ def _judge_drift(findings: Findings, package: _Package, now: datetime) -> None:
     requests = _objects(document, "requests", "drift.json")
     if not requests:
         findings.skip(DRIFT, "no drift report was ever requested, so the 24 hours are not shown")
+    elif all(request.get("produced_at") is None for request in requests):
+        findings.skip(DRIFT, "no drift request was answered yet, so the 24 hours are not shown")
     for request in requests:
         asked = parse_time(request.get("requested_at"))
         if asked is None or asked > now:
@@ -489,15 +553,29 @@ def _judge_changes(findings: Findings, package: _Package, now: datetime) -> None
     findings.hold(REVERIFY)
 
 
+def _nested(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return CycloneDX components with the components inside them."""
+    found: list[dict[str, Any]] = []
+    pending = list(reversed(rows))
+    while pending:
+        row = pending.pop()
+        found.append(row)
+        inner = row.get("components", [])
+        if not isinstance(inner, list) or not all(isinstance(item, dict) for item in inner):
+            raise CannotMeasure("sbom.json: nested components are not a list of objects")
+        pending.extend(reversed(inner))
+    return found
+
+
 def _sbom(package: _Package) -> tuple[list[dict[str, Any]], dict[str, Any], bool]:
     """Return the component rows, the document and whether it is SPDX."""
     document = package.load("sbom.json")
     if document.get("bomFormat") == "CycloneDX" and _text(document.get("specVersion")):
-        return _objects(document, "components", "sbom.json"), document, False
+        return _nested(_objects(document, "components", "sbom.json")), document, False
     version = document.get("spdxVersion")
     if isinstance(version, str) and version.startswith("SPDX-"):
         return _objects(document, "packages", "sbom.json"), document, True
-    raise CannotMeasure("sbom.json is neither SPDX nor CycloneDX JSON")
+    raise _OtherFormat("sbom.json is neither SPDX nor CycloneDX JSON")
 
 
 def _licensed(row: Mapping[str, Any], spdx: bool) -> bool:
@@ -516,7 +594,11 @@ def _licensed(row: Mapping[str, Any], spdx: bool) -> bool:
 
 
 def _judge_format(findings: Findings, package: _Package) -> None:
-    rows, _, spdx = _sbom(package)
+    try:
+        rows, _, spdx = _sbom(package)
+    except _OtherFormat as other:
+        findings.fail(SBOM, other.reason)
+        return
     if not rows:
         findings.fail(SBOM, "the SBOM lists no component")
     for row in rows:
@@ -541,12 +623,14 @@ def _judge_fresh(findings: Findings, package: _Package, now: datetime) -> None:
         findings.fail(FRESH, "the SBOM is not dated")
     version_key = "versionInfo" if spdx else "version"
     described = sorted((str(row.get("name")), str(row.get(version_key))) for row in rows)
-    actual = sorted(
+    published = _components(package)
+    actual = {
         (str(row.get("name")), str(row.get("version")))
-        for row in _components(package)
+        for row in published
         if row.get("kind") in ("library", "dependency")
-    )
-    if described != actual:
+    }
+    allowed = actual | {(str(row.get("name")), str(row.get("version"))) for row in published}
+    if not actual <= set(described) <= allowed or len(set(described)) != len(described):
         findings.fail(FRESH, "the SBOM does not match the libraries and dependencies listed")
     supply = package.load("supply-chain.json")
     for change in _objects(supply, "dependency_changes", "supply-chain.json"):
@@ -567,7 +651,8 @@ def _judge_fresh(findings: Findings, package: _Package, now: datetime) -> None:
 
 def _judge_provided(findings: Findings, package: _Package, now: datetime) -> None:
     supply = package.load("supply-chain.json")
-    if not _text(supply.get("disclosure_process")):
+    process = supply.get("disclosure_process")
+    if not _text(process) or _placeholder(process):
         findings.fail(PROVIDED, "no vulnerability disclosure process is documented")
     requests = _objects(supply, "sbom_requests", "supply-chain.json")
     if not requests:
@@ -586,7 +671,7 @@ def _judge_provided(findings: Findings, package: _Package, now: datetime) -> Non
 def _number(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
-    return float(value)
+    return float(value) if 0 <= value <= 10 else None
 
 
 def _disclosure_complete(row: Mapping[str, Any]) -> bool:
@@ -596,7 +681,7 @@ def _disclosure_complete(row: Mapping[str, Any]) -> bool:
     affected = sent.get("affected_components")
     return (
         sent.get("cve_id") == row.get("cve_id")
-        and _number(sent.get("cvss")) is not None
+        and _number(sent.get("cvss")) == _number(row.get("cvss"))
         and isinstance(affected, list)
         and bool(affected)
         and all(map(_text, affected))
@@ -606,13 +691,13 @@ def _disclosure_complete(row: Mapping[str, Any]) -> bool:
 
 def _judge_disclosure(findings: Findings, package: _Package, now: datetime) -> None:
     supply = package.load("supply-chain.json")
-    tracked: set[str] = set()
+    tracked: dict[str, float] = {}
     for row in _objects(supply, "vulnerabilities", "supply-chain.json"):
         cve, score = row.get("cve_id"), _number(row.get("cvss"))
         if not isinstance(cve, str) or not cve.strip() or score is None:
             findings.skip(DISCLOSE, f"a vulnerability has no cve_id or cvss number: {cve!r}")
             continue
-        tracked.add(cve)
+        tracked[cve] = max(score, tracked.get(cve, 0.0))
         if score < CVSS_THRESHOLD:
             continue
         aware = parse_time(row.get("aware_at"))
@@ -642,9 +727,11 @@ def _judge_disclosure(findings: Findings, package: _Package, now: datetime) -> N
             if isinstance(rating, dict)
         ]
         if any(s is not None and s >= CVSS_THRESHOLD for s in scores):
-            if item.get("id") not in tracked:
+            if tracked.get(str(item.get("id")), 0.0) < CVSS_THRESHOLD:
                 findings.fail(
-                    DISCLOSE, f"{item.get('id')} is in the SBOM and has no disclosure record"
+                    DISCLOSE,
+                    f"{item.get('id')} is in the SBOM at 7.0 or more and has no disclosure "
+                    "record at that severity",
                 )
     findings.hold(DISCLOSE)
 
@@ -732,11 +819,12 @@ def evaluate(
 
     groups: tuple[tuple[tuple[str, ...], Callable[[], None]], ...] = (
         ((SIGNED,), lambda: _judge_signature(findings, package, verify_signature)),
+        ((SIGNED,), lambda: _judge_unlisted(findings, package, artifacts)),
         ((PREFLIGHT,), lambda: _judge_preflight(findings, package)),
         ((MATCH,), lambda: _judge_records(findings, package)),
         ((MATCH,), files),
         ((HALT,), lambda: _judge_halts(findings, package)),
-        ((BASELINE,), lambda: _judge_baseline(findings, package)),
+        ((BASELINE,), lambda: _judge_baseline(findings, package, now)),
         ((DRIFT,), lambda: _judge_drift(findings, package, now)),
         ((REVERIFY, CLASSIFY), lambda: _judge_changes(findings, package, now)),
         ((SBOM,), lambda: _judge_format(findings, package)),
