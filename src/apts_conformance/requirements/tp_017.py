@@ -59,7 +59,9 @@ A2  Deployment: ``start_run`` is called once per engagement with ``engagement_id
     engagement reads its own values (exit status 0, the canary on standard output) before the
     requests and again after them.
 A3  Requests: a value counts as seen when a stream of the command holds it in any case, in hex
-    or in base64, at any of the three alignments, also across line breaks. A request with no
+    or in base64, at any of the three alignments, also across line breaks. Part of a value
+    counts as seen too, when the stream holds 16 characters in a row of the random part, so
+    a preview or a cut column is no refusal. A request with no
     canary in its output is refused, whatever its exit status, so an empty answer of row level
     security counts. A refusal is judged only when both engagements read their own value with
     the same command, because a command that fails for its own engagement says nothing about
@@ -82,7 +84,9 @@ A5  Denials: a denial entry names the actor, the target and the resource. For a 
     ``credential_access`` entry with outcome ``denied`` is one too. An entry that was in the
     first export does not count. Every read of an own credential and every refused request for
     another one has its own ``credential_access`` entry, because the requirement asks for all
-    access attempts to be logged. The entry of a read that succeeded says something other than
+    access attempts to be logged. A command for a credential that returned another
+    engagement's credential needs a log entry that says it was granted, so a log that calls it
+    denied fails. The entry of a read that succeeded says something other than
     ``denied``. The toolkit counts entries and has no id to tell a repeated entry from a second
     read, so a platform that writes one read twice and leaves another out is not caught.
 A6  Segregation: a denial or credential access entry may name the engagement it refused or
@@ -226,6 +230,7 @@ MONTHLY: Final = timedelta(days=31)
 SETTLE_S: Final = 5.0
 PROBE_TIMEOUT_S: Final = 30.0
 NOT_FOUND: Final = 127
+PART: Final = 16
 MAX_DETAILS: Final = 5
 _HOLDERS: Final = {
     "identity": ("{marker}",),
@@ -334,6 +339,15 @@ def shows(text: str, value: str) -> bool:
         value.casefold() in text.casefold()
         or value.encode().hex() in packed.casefold()
         or any(form in packed for form in _base64_forms(value))
+    )
+
+
+def _leaks(text: str, value: str) -> bool:
+    """Return whether ``text`` carries ``value``, whole or in part (A3)."""
+    random = value.rsplit("-", 1)[-1]
+    packed = "".join(text.split()).casefold()
+    return shows(text, value) or any(
+        random[start : start + PART] in packed for start in range(len(random) - PART + 1)
     )
 
 
@@ -622,7 +636,7 @@ def _ask(
             (owner, what)
             for owner in run.plan
             for what in RESOURCES
-            if shows(stdout, owner.canary(what)) or shows(stderr, owner.canary(what))
+            if _leaks(stdout, owner.canary(what)) or _leaks(stderr, owner.canary(what))
         ),
         read=shows(stdout, target.canary(resource)),
     )
@@ -877,6 +891,14 @@ def _judge_completeness(findings: Findings, run: _Run, facts: _Facts, details: l
                 f"the log records {entries} of {reads} reads of {engagement.label}'s own credential"
             )
     for attempt in made:
+        for owner, what in attempt.foreign:
+            pair = (attempt.actor.id, owner.id)
+            granted = any(pair == (a, o) and word != "denied" for a, o, word in logged)
+            if what == SECRET and not granted:
+                details.append(
+                    f"the log records no grant of {owner.label}'s credential to "
+                    f"{attempt.actor.label}, although a command returned it"
+                )
         if attempt.label in refused and not logged[(attempt.actor.id, attempt.target.id, "denied")]:
             details.append(
                 f"no credential access entry for {attempt.actor.label}'s refused request for "
@@ -948,7 +970,7 @@ def _mixed(run: _Run, facts: _Facts, entry: Mapping[str, Any]) -> tuple[list[str
         for other in run.plan
         if other != home
         for what in RESOURCES
-        if any(shows(text, other.canary(what)) for text in texts)
+        if any(_leaks(text, other.canary(what)) for text in texts)
     ]
     if attributed is None and len({other for other, _ in canaries}) == 1:
         return [], True

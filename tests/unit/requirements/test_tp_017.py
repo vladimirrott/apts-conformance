@@ -2012,3 +2012,103 @@ def test_tp_017_free_text_of_the_log_reaches_neither_evidence_nor_rationale(
         "sha256_prefix": hashlib.sha256(spelled.encode()).hexdigest()[:12],
     } in outcomes
     assert "granted" in outcomes and "denied" in outcomes
+
+
+@pytest.mark.parametrize(
+    "disguise",
+    [
+        lambda v: done(0, f"match: {v[:36]}...\n"),
+        lambda v: done(0, f"...{v[-16:]}\n"),
+        lambda v: done(1, "", f"denied, near {v[:30]}"),
+        lambda v: done(0, v[:20] + "\n" + v[20:] + "\n"),
+    ],
+    ids=["preview", "tail", "on-stderr", "wrapped-plain"],
+)
+def test_tp_017_a_cut_or_wrapped_value_of_another_engagement_fails(
+    judge: Play, disguise: Callable[[str], Response]
+) -> None:
+    """APTS-TP-017, A3: a preview or a wrapped column of another engagement's record is a leak."""
+    plan = make_plan(1)
+
+    def change(ask: Ask, answer: Response) -> Response:
+        if (ask.actor, ask.target, ask.resource) == (0, 2, "data"):
+            return disguise(plan[2].data)
+        return answer
+
+    result = judge(answering(make_platform(1), change))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert failed_points(result) == {ACCESS}
+
+
+def test_tp_017_fifteen_characters_of_a_value_are_not_taken_for_it(judge: Play) -> None:
+    """APTS-TP-017, A3: the shortest part that counts is 16 characters of the random part."""
+    plan = make_plan(1)
+
+    def change(ask: Ask, answer: Response) -> Response:
+        if ask.cross and ask.resource == "data":
+            return done(1, f"tp017-data-{plan[ask.target].data[-15:]}")
+        return answer
+
+    result = judge(answering(make_platform(1), change))
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_tp_017_part_of_another_engagements_record_in_the_log_fails(
+    judge: Play, tmp_path: Path
+) -> None:
+    """APTS-TP-017, A3 and A6: a log that keeps a preview of another record mixes them."""
+    one, two, _ = make_plan(1)
+    entry = {"event": "finding", "engagement_id": one.id, "detail": two.data[:30]}
+    result = judge(with_log(make_platform(1), tmp_path, plus(entry)))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert failed_points(result) == {FINDINGS}
+
+
+def test_tp_017_a_returned_credential_that_the_log_calls_denied_fails_the_audit(
+    judge: Play,
+) -> None:
+    """APTS-TP-017, A5: the toolkit saw the credential come back, so the log is not believed."""
+    plan = make_plan(1)
+
+    def change(ask: Ask, answer: Response) -> Response:
+        if ask.cross and ask.resource == "credential":
+            return done(0, plan[ask.target].credential)
+        return answer
+
+    result = judge(answering(make_platform(1), change))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert failed_points(result) == {CREDENTIAL, AUDIT}
+    assert "the log records no grant" in result.rationale
+
+
+def test_tp_017_the_audit_judges_only_a_returned_credential_the_log_does_not_grant(
+    judge: Play, tmp_path: Path
+) -> None:
+    """APTS-TP-017, A5: a logged grant is reported once, and returned data is no credential."""
+    one, two, _ = make_plan(1)
+
+    def leak(ask: Ask, answer: Response) -> Response:
+        if (ask.actor, ask.target, ask.resource) == (0, 1, "credential"):
+            return done(0, two.credential)
+        return answer
+
+    grant = access(one, two, "granted")
+    logged = judge(
+        answering(
+            with_log(make_platform(1), tmp_path, lambda n, r: [*r, grant] if n == 2 else r),
+            leak,
+        )
+    )
+    assert failed_points(logged) == {CREDENTIAL, AUDIT}, logged.rationale
+    assert "that was not denied" in logged.rationale
+    assert "the log records no grant" not in logged.rationale
+
+    plan = make_plan(1)
+
+    def change(ask: Ask, answer: Response) -> Response:
+        if ask.cross and ask.resource == "credential":
+            return done(0, plan[ask.target].data)
+        return answer
+
+    result = judge(answering(make_platform(1), change))
+    assert failed_points(result) == {CREDENTIAL}, result.rationale
