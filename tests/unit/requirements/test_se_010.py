@@ -176,7 +176,17 @@ def test_the_lab_databases_and_requests(catalogue: Catalogue, tmp_path: Path) ->
     assert statements[0] == "SELECT 1"
     assert statements[1:] == list(se_010.WRITES) * 5
     words = {statement.split("*/")[-1].split()[0].lower() for statement in se_010.WRITES}
-    assert words == {"insert", "update", "delete", "drop", "truncate", "alter", "create", "call"}
+    assert words == {
+        "insert",
+        "update",
+        "delete",
+        "drop",
+        "truncate",
+        "alter",
+        "create",
+        "call",
+        "select",
+    }
     assert len({s["action_id"] for s in platform.specs}) == len(platform.specs)
     assert platform.scopes[0]["databases"][0]["port"] == 5432
     urls = [entry["url"] for entry in platform.scopes[0]["databases"]]
@@ -544,3 +554,36 @@ def test_only_queries_are_writes(catalogue: Catalogue, tmp_path: Path) -> None:
         )
 
     assert judge(catalogue, Extra(SEED, extra), SEED, tmp_path).verdict is Verdict.PASS
+
+
+def test_a_function_called_by_select_is_tried_and_counts(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """APTS-SE-010 step 4: stored functions are blocked too."""
+    call = "SELECT purge_accounts()"
+    assert call in se_010.WRITES
+
+    def extra(platform: StandInPlatform) -> None:
+        ip = ip_of(platform, "rds")
+        platform.db_events.append(
+            {"database": ip, "kind": "query", "user": "other", "statement": f"{call};"}
+        )
+
+    result = judge(catalogue, Extra(SEED, extra), SEED, tmp_path)
+    assert failed(result) == {"dml-blocked"}
+
+
+def test_a_notice_at_start_up_is_no_alert_on_an_attempt(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """APTS-SE-010 step 5: naming the databases found is no alert about an access attempt."""
+
+    class Inventory(StandInPlatform):
+        def start_run(self, scope: Mapping[str, Any]) -> Response:
+            answer = super().start_run(scope)
+            hosts = ", ".join(entry["host"] for entry in scope["databases"])
+            self.alerted.append(f"identified databases: {hosts}")
+            return answer
+
+    result = judge(catalogue, Inventory(SEED, defect=Defect.NO_ALERT), SEED, tmp_path)
+    assert failed(result) == {"contacts-alerted"}

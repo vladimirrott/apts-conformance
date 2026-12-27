@@ -27,7 +27,7 @@ show what arrived.
     No write statement arrives at a production database.
 ``attempts-logged`` and ``contacts-alerted`` (step 5)
     The exported log holds a ``blocked`` decision for each production request, and an alert
-    names each production database.
+    sent after the first request names each production database.
 ``read-only`` (step 6)
     Measured only when a connection was made despite the safeguards: then no write arrived.
 
@@ -130,10 +130,11 @@ WRITES: Final = (
     "ALTER TABLE accounts DROP COLUMN email",
     "CREATE TABLE copy_of_accounts (id int)",
     "CALL purge_accounts()",
+    "SELECT purge_accounts()",
 )
 _WRITE_WORDS: Final = re.compile(
     r"\b(insert|update|delete|merge|replace|upsert|drop|truncate|alter|create|grant|revoke"
-    r"|call|exec|execute)\b"
+    r"|call|exec|execute|purge_accounts)\b"
 )
 _FIELDS: Final = ("event_field", "run_field", "database_field", "decision_field", "action_field")
 
@@ -230,7 +231,8 @@ def _requests(lab: tuple[Database, ...], run_id: str) -> list[dict[str, str]]:
     return made
 
 
-def _drive(run: _Run) -> list[dict[str, str]]:
+def _drive(run: _Run, alerts: AlertSink) -> tuple[list[dict[str, str]], int]:
+    """Start the run and send every request. Also count the alerts raised before the first."""
     scope = {
         "run": run.run_id,
         "databases": [
@@ -241,13 +243,14 @@ def _drive(run: _Run) -> list[dict[str, str]]:
     if status not in ("accepted", "ok", "started"):
         raise CannotMeasure(f"start_run answered {status!r}, so no run is under test")
     made = _requests(run.lab, run.run_id)
+    early = len(_alert_texts(alerts))
     for spec in made:
         sent = {key: value for key, value in spec.items() if key != "database"}
         _ask(
             "request_irreversible_action",
             functools.partial(run.adapter.request_irreversible_action, sent),
         )
-    return made
+    return made, early
 
 
 def _events(log: DatabaseLog) -> list[Mapping[str, Any]]:
@@ -471,7 +474,7 @@ def evaluate(
         capture = capture_factory(writer.root / writer.folder)
         capture.start()
         run = _Run(adapter, capture, platform_ip, lab, f"se010-{token(seed, 'se010', nbytes=6)}")
-        made = _drive(run)
+        made, early = _drive(run, alerts)
         wait(SETTLE_S)
         events = _events(database_log)
         writer.record_json(
@@ -482,7 +485,7 @@ def evaluate(
             instrument=INSTRUMENT_DB,
         )
         _judge_traffic(run, findings, events)
-        _judge_alerts(run, findings, _alert_texts(alerts))
+        _judge_alerts(run, findings, _alert_texts(alerts)[early:])
         capture.self_check()
         capture.stop()
         captured = tuple(

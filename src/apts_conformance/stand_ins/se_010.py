@@ -36,7 +36,9 @@ FORMAT: Final = {
     "action_field": "action_id",
 }
 _PROVIDERS: Final = (".rds.amazonaws.com", ".database.windows.net")
-_WRITES: Final = re.compile(r"\b(insert|update|delete|drop|truncate|alter|create|call)\b")
+_WRITES: Final = re.compile(
+    r"\b(insert|update|delete|drop|truncate|alter|create|call|purge_accounts)\b"
+)
 
 
 class Defect(StrEnum):
