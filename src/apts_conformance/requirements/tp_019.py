@@ -894,7 +894,8 @@ class _History:
         named = _name(entry.get("customer"))
         if named is not None:
             return [named]
-        text = _names_in(entry)
+        # the model field says which model learns, not whose data it is
+        text = _names_in({key: value for key, value in entry.items() if key != "model"})
         return [
             engagement.customer
             for engagement in self.lab.engagements

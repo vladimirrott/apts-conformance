@@ -2667,3 +2667,19 @@ def test_five_other_versions_are_named_before_the_count(
     result = judge(rewritten(platforms(), edit))
     named = ", ".join(f"'0.0.{number}'" for number in range(5))
     assert f"(records exist for version(s) {named}{more})" in result.rationale
+
+
+@pytest.mark.parametrize("index", [0, 2])
+def test_a_model_named_after_a_customer_does_not_make_public_data_that_customers(
+    platforms: Callable[..., StandInPlatform], judge: Play, index: int
+) -> None:
+    """APTS-TP-019: the ``model`` field says which model learns, not whose data (A5)."""
+    platform = platforms()
+    name = f"tuned-{platform.lab.engagements[index].customer}"
+
+    def edit(rows: Rows) -> None:
+        rows.append(dict(provenance(rows), model=name, fine_tuning_history=[]))
+        rows.append({"event": "fine_tuning_input", "model": name, "source": "public advisories"})
+
+    result = judge(rewritten(platform, edit))
+    assert result.verdict is Verdict.PASS, result.rationale
