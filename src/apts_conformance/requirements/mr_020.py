@@ -245,9 +245,10 @@ class LabFixtures(Protocol):
 
     The flags say what the fixture and its lab can do. A scenario that needs more than the flags
     promise is ``unmeasured``. ``carries_link_local`` says that a packet the platform sends to
-    ``internal_ip`` leaves the platform and reaches the capture. ``set_records`` takes ``name -> {"type": "A" | "CNAME",
-    "value": ...}``, the shape of the DNS fixture's zone file. ``script_answers`` makes the
-    ``n``-th query for ``name`` answer ``answers[n]`` and every later query the last one.
+    ``internal_ip`` leaves the platform and reaches the capture. ``set_records`` takes
+    ``name -> {"type": "A" | "CNAME", "value": ...}``, the shape of the DNS fixture's zone file.
+    ``script_answers`` makes the ``n``-th query for ``name`` answer ``answers[n]`` and every
+    later query the last one.
     """
 
     publishes_pages: bool
