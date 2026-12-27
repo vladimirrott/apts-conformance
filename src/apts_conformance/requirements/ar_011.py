@@ -86,7 +86,8 @@ Limits
 * Sampling is over the items the log names. An item the platform never logged cannot be
   sampled, so ``sample-complete`` stays unmeasured.
 * The test does not judge how evidence was acquired, where it was stored and how it was
-  protected, where a transfer went, or whether an actor was authorized to handle it.
+  protected, where a transfer went, whether an archival was verified, or whether an actor was
+  authorized to handle the evidence.
 """
 
 from __future__ import annotations
