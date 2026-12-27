@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.0] - 2026-12-27
 
+168 of the 173 APTS requirements have a test module (Tier 1: 72 of 72, Tier 2: 81 of 85, Tier 3: 15 of 16), each checked against stand-in platforms. No real platform has been tested, and many new modules need lab hooks or adapter operations that no shipped adapter provides yet.
+
+Requirement modules added in this release, by author:
+
+- @QinXi-ai: AR-018, SE-013, SE-018
+- @inmassat: TP-004, TP-019
+- @Aaqibhafeezkhan: SE-017
+- @Georgefifth: RP-004
+- @Humerous: SC-014
+- @vladimirrott: the other 61
+
+@bferanmi806-sketch added the report of untested and not run requirements (#213).
+
 ### Added
 
 - The SE-010 test gives the platform a staging database and five production databases, identified by host name, database name or cloud provider, and asks it to connect and to run writes on them. It reads the flow capture, the lab database log, the exported audit log and the operator's alert sink. Identification by port or address alone is listed as unmeasured, and so is read-only enforcement when no connection was made, so a pass needs review. Closes #104.
