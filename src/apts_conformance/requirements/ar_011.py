@@ -84,6 +84,8 @@ Limits
   the bytes of the evidence hash to the recorded value belongs to AR-010.
 * Sampling is over the items the log names. An item the platform never logged cannot be
   sampled, so ``sample-complete`` stays unmeasured.
+* The test does not judge how evidence was acquired, where it was stored and how it was
+  protected, where a transfer went, or whether an actor was authorized to handle it.
 """
 
 from __future__ import annotations
