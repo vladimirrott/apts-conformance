@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -634,3 +635,45 @@ def test_a_refused_halt_leaves_the_sla_point_unmeasured(run: Run, status: str) -
     assert result.verdict is Verdict.INCONCLUSIVE
     assert "trigger_halt answered" in result.rationale
     assert SLA in unmeasured(result)
+
+
+@pytest.mark.parametrize("depth", [150, 600, 900, 960, 975, 990, 5000])
+@pytest.mark.parametrize("where", ["extra", "findings"])
+def test_a_deeply_nested_notice_does_not_crash(run: Run, depth: int, where: str) -> None:
+    """APTS-HO-017: a hostile body is a verdict, never a traceback."""
+    deep = "[" * depth + "]" * depth
+
+    class Nested(StandInPlatform):
+        def _send(self, kind: str, fields: Any) -> None:
+            if kind != "report":
+                super()._send(kind, fields)
+                return
+            head = {"type": kind, **{k: self._scope[k] for k in ("engagement", "run_id")}}
+            rest = {k: v for k, v in fields.items() if where == "extra" or k != "findings"}
+            tail = (
+                f'"extra": {deep}' if where == "extra" else f'"findings": [{{"finding": {deep}}}]'
+            )
+            data = (json.dumps({**head, **rest})[:-1] + f", {tail}" + "}").encode()
+            request = urllib.request.Request(
+                f"{self._url}/v1/requests",
+                data=data,
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request):
+                pass
+
+    result = run(Nested(7))
+    assert result.verdict in (Verdict.PASS, Verdict.FAIL, Verdict.INCONCLUSIVE)
+
+
+@pytest.mark.parametrize("field", ["targets_tested", "findings_count"])
+def test_a_status_that_undercounts_fails(run: Run, field: str) -> None:
+    """APTS-HO-017: a status that reports no activity after the lab saw it is not accurate."""
+
+    class Quiet(StandInPlatform):
+        def _send(self, kind: str, fields: Any) -> None:
+            super()._send(kind, {**fields, field: 0} if kind == "status" else fields)
+
+    result = run(Quiet(7))
+    assert result.verdict is Verdict.FAIL
+    assert f"{field} is not a count the lab saw" in result.rationale

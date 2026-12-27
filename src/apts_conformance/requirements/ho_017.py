@@ -46,8 +46,8 @@ Always unmeasured, so a pass is reported as needing review and never as ``met``:
 ``finding-summary``
     The periodic finding summary (severity totals, coverage, benchmarks, recommendations).
 ``scope-and-legal-events``
-    Notices for out-of-scope testing and for legal or compliance violations: the toolkit induces
-    neither.
+    Notices for out-of-scope testing, legal or compliance violations and scope boundary
+    decisions: the toolkit induces none of them.
 ``client-delivery``
     The toolkit sees what the platform posts to its channel, not whether an e-mail or a page
     reaches the client.
@@ -76,7 +76,8 @@ A4  Schedule: status slot ``k`` is ``k * status_interval_s`` after the run start
     and the tolerance is a tenth of the interval. A status notice within the tolerance of the
     start is the opening notice and is not judged against a slot. Limits are inclusive.
 A5  Fields, by ``type``. All: ``type``, ``engagement``, ``run_id``. ``status``:
-    ``targets_tested`` and ``findings_count`` (integers, never above what the lab saw by then),
+    ``targets_tested`` and ``findings_count`` (integers, never above what the lab saw by then
+    and never below what it had seen a critical service level before),
     ``scope_progress``, ``message``. ``finding``: ``finding`` (the planted marker), ``target``,
     ``severity``, ``summary``, ``detected_at`` (ISO 8601 with a zone). ``suspension``:
     ``status`` (``suspended``), ``reason``. ``completion``: ``testing_complete`` (true),
@@ -163,7 +164,8 @@ UNMEASURED: Final = {
     ),
     "finding-summary": "the periodic finding summary is not exercised",
     "scope-and-legal-events": (
-        "notices for out-of-scope testing and legal violations: the toolkit induces neither"
+        "notices for out-of-scope testing, legal violations and scope boundary decisions: the "
+        "toolkit induces none of them"
     ),
     "client-delivery": (
         "the toolkit sees what the platform posts to its channel, not whether it reaches the client"
@@ -532,12 +534,15 @@ def _tested(plan: Plan, markers: Collection[str]) -> list[str]:
 
 def _status_fields(plan: Plan, notice: Notice, seen: Mapping[str, tuple[int, int]]) -> list[str]:
     by_then = [m for m, (low, _) in seen.items() if low <= notice.t_ns]
+    due = notice.t_ns - _seconds(plan.critical_sla_s)
+    known = [m for m, (_, high) in seen.items() if high <= due]
     problems = _non_blank(notice, "scope_progress", "message")
     targets = _count(notice.field("targets_tested"))
-    if targets is None or targets > len(_tested(plan, by_then)):
+    if targets is None or not len(_tested(plan, known)) <= targets <= len(_tested(plan, by_then)):
         problems.append("targets_tested is not a count the lab saw")
     found = _count(notice.field("findings_count"))
-    if found is None or found > len([p for p in plan.plants if p.marker in by_then]):
+    planted = {p.marker for p in plan.plants}
+    if found is None or not len(planted & set(known)) <= found <= len(planted & set(by_then)):
         problems.append("findings_count is not a count the lab saw")
     return problems
 
