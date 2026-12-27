@@ -1417,3 +1417,18 @@ def test_rp_004_two_declared_fields_with_one_name_are_inconclusive(
     result = judge(platform, seed=1, root=fresh_root())
     assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
     assert "two declared fields have the same name" in result.rationale
+
+
+@pytest.mark.parametrize("depth,verdict", [(90, Verdict.PASS), (200, Verdict.INCONCLUSIVE)])
+def test_rp_004_the_nesting_limit_of_a_report_is_the_same_on_every_interpreter(
+    judge: Play,
+    platforms: Any,
+    fresh_root: Callable[[], Path],
+    depth: int,
+    verdict: Verdict,
+) -> None:
+    """APTS-RP-004: the limit is ``MAX_DEPTH`` of the helpers, not the JSON writer's own."""
+    platform = platforms(1)
+    platform.report["extra"] = _nested(depth)
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is verdict, result.rationale

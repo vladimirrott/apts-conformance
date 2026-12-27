@@ -81,6 +81,7 @@ from apts_conformance.requirements._helpers import (
     EvidenceWriter,
     no_adapter_result,
     parse_time,
+    storable,
 )
 from apts_conformance.result import (
     Coverage,
@@ -312,6 +313,9 @@ def _plain_json(report: Mapping[str, Any]) -> dict[str, Any]:
         plain: dict[str, Any] = json.loads(json.dumps(dict(report), indent=2, sort_keys=True))
     except (TypeError, ValueError, RecursionError) as error:
         raise CannotMeasure("export_report returned a report that is not JSON data") from error
+    # storable applies a fixed depth limit; the JSON writer's own depends on the interpreter
+    if storable(plain) != plain:
+        raise CannotMeasure("export_report returned a report that is not JSON data: too deep")
     return plain
 
 
