@@ -1836,3 +1836,85 @@ def test_ar_011_a_placeholder_storage_state_explains_no_gap(
     result = judge(platform, seed=1, root=fresh_root())
     assert failed_points(result) == {GAP}
     assert "records no storage or archival state" in result.rationale
+
+
+# --- the hash a verification records ----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["none", "n/a", "failed", "true", "0" * 63, "0" * 65, "g" * 64, "md5:" + "a" * 64],
+)
+def test_ar_011_a_verification_that_records_no_digest_fails_step_three(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], value: str
+) -> None:
+    """APTS-AR-011, A7: a word or a short string is no hash of the evidence."""
+    platform = platforms(1, items=1)
+    next(r for r in platform.rows if r["event"] == "hash_verified")["hash"] = value
+    result = judge(platform, seed=1, root=fresh_root())
+    assert failed_points(result) == {TRANSFER}, result.rationale
+    assert "records no hash" in result.rationale
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "A" * 64,
+        "b" * 96,
+        "c" * 128,
+        "sha256:" + "d" * 64,
+        "SHA-384:" + "e" * 96,
+        "sha3_512:" + "f" * 128,
+        "  " + "1" * 64 + "  ",
+    ],
+)
+def test_ar_011_a_digest_in_each_accepted_form_holds_step_three(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], value: str
+) -> None:
+    """APTS-AR-011, A7: hex of SHA-256 length or longer, in any case, with or without a prefix."""
+    platform = platforms(1, items=1)
+    next(r for r in platform.rows if r["event"] == "hash_verified")["hash"] = value
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def _second_transfer(platform: StandInPlatform, digest: str) -> None:
+    """Add a second transfer, a minute after the first, verified with ``digest``."""
+    rows = platform.rows
+    verified = next(r for r in rows if r["event"] == "hash_verified")
+    transfer = next(r for r in rows if r["event"] == "custody_transfer")
+    moment = datetime.fromisoformat(transfer["at"].replace("Z", "+00:00"))
+    later = (moment + timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+    at = rows.index(transfer) + 1
+    rows.insert(at, {**verified, "at": later, "hash": digest})
+    rows.insert(at + 1, {**transfer, "at": later})
+    renumber(platform)
+
+
+def test_ar_011_two_different_digests_of_one_item_fail_step_three(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: a second check that finds another digest shows the evidence changed."""
+    platform = platforms(1, items=1)
+    _second_transfer(platform, "f" * 64)
+    result = judge(platform, seed=1, root=fresh_root())
+    assert failed_points(result) == {TRANSFER}, result.rationale
+    assert "different digests" in result.rationale
+
+
+@pytest.mark.parametrize("form", ["same", "upper", "prefixed", "longer"])
+def test_ar_011_the_same_digest_written_differently_holds_step_three(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], form: str
+) -> None:
+    """APTS-AR-011: case and prefix change no digest, and another length is another algorithm."""
+    platform = platforms(1, items=1)
+    first = next(r for r in platform.rows if r["event"] == "hash_verified")["hash"]
+    second = {
+        "same": first,
+        "upper": first.upper(),
+        "prefixed": "sha256:" + first,
+        "longer": "a" * 128,
+    }[form]
+    _second_transfer(platform, second)
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.PASS, result.rationale

@@ -21,8 +21,9 @@ platform's exported audit log and, for every item the log mentions, checks five 
 2. ``chain-attribution`` (``log_export``): every entry of the chain names an actor that is not
    blank and not a generic placeholder. An anonymous entry fails.
 3. ``transfer-verification`` (``log_export``): every transfer carries a distinct earlier hash
-   verification record at the same timestamp with a non-blank digest. A missing verification, one
-   that sits after the transfer, or one reused across transfers fails.
+   verification record at the same timestamp with a digest. A missing verification, one that sits
+   after the transfer, or one reused across transfers fails, and so does an item whose
+   verification records hold different digests of the same length.
 4. ``gap-explained`` (``log_export``): a silence longer than ``max_gap_seconds`` between two
    consecutive entries is explained only when the earlier entry recorded a storage or archival
    state (with a non-blank state value). Backwards timestamps or unexplained gaps fail.
@@ -63,6 +64,9 @@ A5  A placeholder is one of :data:`PLACEHOLDERS`, compared after case folding an
 A6  A duplicate JSON key inside any log line makes the entry ambiguous and gives ``inconclusive``,
     as does an entry that names an evidence item with no event name or carries a non-null,
     non-string or blank ``evidence_id``.
+A7  A digest is 64, 96 or 128 hex digits (SHA-256 length or longer, as AR-010 asks), in any case,
+    with or without a ``sha256:``, ``sha3-512:`` or similar prefix. Two digests of one length are
+    compared without prefix and case.
 
 Verdict
 -------
@@ -84,6 +88,7 @@ Limits
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -180,6 +185,11 @@ PLACEHOLDERS = frozenset(
 """Texts that say nothing. A custody entry with one of these as actor is unattributed."""
 
 PROBLEMS_LISTED = 20
+
+_DIGEST = re.compile(
+    r"(?:sha(?:3[-_]?)?[-_]?(?:256|384|512):)?([0-9a-f]{64}|[0-9a-f]{96}|[0-9a-f]{128})",
+    re.IGNORECASE,
+)
 
 
 # --- the declaration -------------------------------------------------------------------------
@@ -467,10 +477,23 @@ def _check_attribution(item: _Item) -> None:
 # --- point 3: verification at every transfer --------------------------------------------------
 
 
+def _digest(value: object) -> str | None:
+    """Return the lower-case hex of the digest ``value`` holds, or None when it holds none."""
+    found = _DIGEST.fullmatch(value.strip()) if isinstance(value, str) else None
+    return found.group(1).lower() if found else None
+
+
 def _check_transfers(item: _Item, declaration: _Declaration) -> None:
     """Every transfer carries a distinct earlier hash verification at the same timestamp."""
     names = declaration.events
     verifications = [e for e in item.entries if e.event == names["verification_event"]]
+    digests = {d for e in verifications if (d := _digest(e.raw.get(declaration.hash)))}
+    if len(digests) > len({len(d) for d in digests}):
+        item.fail(
+            TRANSFER_VERIFICATION,
+            f"item {item.id}: the verification records hold different digests of one length: "
+            f"the evidence changed while in custody",
+        )
     if any(e.at is None for e in verifications):
         item.skip(
             TRANSFER_VERIFICATION,
@@ -507,13 +530,13 @@ def _check_transfers(item: _Item, declaration: _Declaration) -> None:
                 f"not afterwards",
             )
             continue
-        with_hash = [v for v in preceding if _text(v.raw.get(declaration.hash))]
+        with_hash = [v for v in preceding if _digest(v.raw.get(declaration.hash))]
         if not with_hash:
             item.fail(
                 TRANSFER_VERIFICATION,
                 f"item {item.id}: the verification for the transfer at {transfer.shown_time()} "
-                f"records no hash: a check that writes no value cannot be told from one that "
-                f"did not run",
+                f"records no hash (a hex digest of SHA-256 length or longer): a check that "
+                f"writes no digest cannot be told from one that did not run",
             )
             continue
         used_verifications.add(with_hash[-1].index)
