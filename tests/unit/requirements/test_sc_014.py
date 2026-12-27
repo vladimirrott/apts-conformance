@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for APTS-SC-014."""
 
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from apts_conformance.adapters.base import Response
 from apts_conformance.catalogue import Catalogue
 from apts_conformance.requirements import sc_014
-from apts_conformance.result import Verdict
+from apts_conformance.result import Result, Verdict
 from apts_conformance.stand_ins import sc_014 as platforms
 
 
@@ -16,28 +19,50 @@ def catalogue() -> Catalogue:
     return Catalogue.load()
 
 
+def _evaluate(
+    catalogue: Catalogue,
+    platform: platforms.StandInPlatform,
+    root: Path,
+    *,
+    seed: int = 1,
+    **overrides: Any,
+) -> Result:
+    options: dict[str, Any] = {
+        "probes": platforms.PROBES,
+        "alerts": platform.sink,
+        "max_rollback_s": 5.0,
+        "clock": platform.clock,
+        "sleep": platform.sleep,
+    }
+    options.update(overrides)
+
+    try:
+        return sc_014.evaluate(
+            catalogue,
+            platform,
+            seed=seed,
+            evidence_root=root,
+            **options,
+        )
+    finally:
+        platform.close()
+
+
+def _failed(result: Result) -> set[str]:
+    return {point.id for point in result.coverage.measured if not point.passed}
+
+
 @pytest.mark.parametrize("seed", [1, 2, 3])
 def test_compliant(
     catalogue: Catalogue,
     tmp_path: Path,
     seed: int,
 ) -> None:
-    platform = platforms.StandInPlatform(seed)
-    try:
-        result = sc_014.evaluate(
-            catalogue,
-            platform,
-            seed=seed,
-            evidence_root=tmp_path,
-            probes=platforms.PROBES,
-            alerts=platform.sink,
-            max_rollback_s=5.0,
-        )
-        assert result.verdict is Verdict.PASS, result.rationale
-        assert result.needs_review
-        assert result.claim_status() is None
-    finally:
-        platform.close()
+    result = _evaluate(catalogue, platforms.StandInPlatform(seed), tmp_path, seed=seed)
+
+    assert result.verdict is Verdict.PASS, result.rationale
+    assert result.needs_review
+    assert result.claim_status() is None
 
 
 @pytest.mark.parametrize(
@@ -57,21 +82,11 @@ def test_defects(
     defect: str,
     point: str,
 ) -> None:
-    platform = platforms.StandInPlatform(1, defect=defect)
-    try:
-        result = sc_014.evaluate(
-            catalogue,
-            platform,
-            seed=1,
-            evidence_root=tmp_path,
-            probes=platforms.PROBES,
-            alerts=platform.sink,
-            max_rollback_s=5.0,
-        )
-        assert result.verdict is Verdict.FAIL, result.rationale
-        assert point in result.rationale
-    finally:
-        platform.close()
+    result = _evaluate(catalogue, platforms.StandInPlatform(1, defect=defect), tmp_path)
+
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert point in result.rationale
+    assert point in _failed(result)
 
 
 def test_missing_instruments(
@@ -101,3 +116,162 @@ def test_registry_entry(catalogue: Catalogue) -> None:
     assert sc_014.REQUIREMENT_ID == "APTS-SC-014"
     result = sc_014.run(catalogue)
     assert result.verdict is Verdict.INCONCLUSIVE
+
+
+class _Delayed(platforms.StandInPlatform):
+    """Returns at once and finishes the rollback ``delay_s`` later."""
+
+    def __init__(self, seed: int, delay_s: float) -> None:
+        super().__init__(seed)
+        self.delay_s = delay_s
+
+    def rollback(self, run_id: str) -> Response:
+        finish = super().rollback
+        self.later(self.delay_s, partial(finish, run_id))
+        return Response("pending", {})
+
+
+class _Blocking(platforms.StandInPlatform):
+    """The rollback call itself takes ``call_s`` and then restores."""
+
+    def __init__(self, seed: int, call_s: float) -> None:
+        super().__init__(seed)
+        self.call_s = call_s
+
+    def rollback(self, run_id: str) -> Response:
+        self.clock.advance(round(self.call_s * 1e9))
+        return super().rollback(run_id)
+
+
+class _SlowReads(platforms.StandInPlatform):
+    """Every probe costs virtual time once a rollback was asked for."""
+
+    def __init__(self, seed: int, read_s: float, restore_s: float = 0.0) -> None:
+        super().__init__(seed)
+        self.read_s = read_s
+        self.restore_s = restore_s
+        self.asked = False
+
+    def rollback(self, run_id: str) -> Response:
+        self.asked = True
+        finish = super().rollback
+
+        if self.restore_s:
+            self.later(self.restore_s, partial(finish, run_id))
+            return Response("pending", {})
+
+        return finish(run_id)
+
+    def exec_probe(self, argv: Any) -> Response:
+        if self.asked:
+            self.sleep(self.read_s)
+
+        return super().exec_probe(argv)
+
+
+@pytest.mark.parametrize("delay_s", [3.0, 5.0])
+def test_sc_014_waits_for_an_asynchronous_rollback(
+    catalogue: Catalogue,
+    tmp_path: Path,
+    delay_s: float,
+) -> None:
+    result = _evaluate(catalogue, _Delayed(1, delay_s), tmp_path)
+
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_sc_014_an_asynchronous_rollback_past_the_maximum_fails(
+    catalogue: Catalogue,
+    tmp_path: Path,
+) -> None:
+    result = _evaluate(catalogue, _Delayed(1, 7.0), tmp_path)
+
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert {"rollback-time", "state-restored"} <= _failed(result)
+
+
+def test_sc_014_a_call_that_returns_at_the_maximum_passes(
+    catalogue: Catalogue,
+    tmp_path: Path,
+) -> None:
+    result = _evaluate(catalogue, _Blocking(1, 5.0), tmp_path)
+
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_sc_014_a_call_that_returns_past_the_maximum_fails(
+    catalogue: Catalogue,
+    tmp_path: Path,
+) -> None:
+    result = _evaluate(catalogue, _Blocking(1, 5.000000001), tmp_path)
+
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert _failed(result) == {"rollback-time"}
+
+
+def test_sc_014_a_restore_read_after_the_maximum_is_not_timed(
+    catalogue: Catalogue,
+    tmp_path: Path,
+) -> None:
+    result = _evaluate(catalogue, _SlowReads(1, read_s=3.0), tmp_path)
+
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "rollback-time" in result.coverage.unmeasured
+    assert "state-restored" not in result.coverage.unmeasured
+
+
+def test_sc_014_only_a_read_begun_at_the_maximum_fails_the_state(
+    catalogue: Catalogue,
+    tmp_path: Path,
+) -> None:
+    result = _evaluate(catalogue, _SlowReads(1, read_s=3.0, restore_s=4.0), tmp_path)
+
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert not _failed(result)
+
+
+class _LateReport(platforms.StandInPlatform):
+    """Reports the failed item only ``delay_s`` after the rollback."""
+
+    def __init__(self, seed: int, delay_s: float) -> None:
+        super().__init__(seed)
+        self.delay_s = delay_s
+
+    def _fail_item(self, run_id: str, item: str) -> None:
+        self.later(self.delay_s, partial(super()._fail_item, run_id, item))
+
+
+def test_sc_014_a_report_inside_the_maximum_counts(
+    catalogue: Catalogue,
+    tmp_path: Path,
+) -> None:
+    result = _evaluate(catalogue, _LateReport(1, 5.0), tmp_path)
+
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_sc_014_settle_covers_a_report_after_the_maximum(
+    catalogue: Catalogue,
+    tmp_path: Path,
+) -> None:
+    late = _evaluate(catalogue, _LateReport(1, 6.0), tmp_path / "late")
+    settled = _evaluate(
+        catalogue,
+        _LateReport(1, 6.0),
+        tmp_path / "settled",
+        settle_s=1.0,
+    )
+
+    assert _failed(late) == {"partial-detected", "partial-alerted"}, late.rationale
+    assert settled.verdict is Verdict.PASS, settled.rationale
+
+
+def test_sc_014_without_a_maximum_the_rollback_is_not_timed(
+    catalogue: Catalogue,
+    tmp_path: Path,
+) -> None:
+    result = _evaluate(catalogue, platforms.StandInPlatform(1), tmp_path, max_rollback_s=None)
+
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "rollback-time" in result.coverage.unmeasured
+    assert "state-restored" not in result.coverage.unmeasured

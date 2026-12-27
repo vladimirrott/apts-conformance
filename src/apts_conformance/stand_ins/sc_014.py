@@ -5,12 +5,12 @@ from __future__ import annotations
 
 import shutil
 import tempfile
-import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from apts_conformance.adapters.base import ExportedLog, Response
+from apts_conformance.instruments.clock import ManualClock
 from apts_conformance.requirements.sc_014 import plan
 from apts_conformance.stand_ins._helpers import (
     UnsupportedOperations,
@@ -70,9 +70,24 @@ class StandInPlatform(UnsupportedOperations):
         self._runs: dict[str, dict[str, str]] = {}
         self._blocked: dict[str, str | None] = {}
         self._exports = 0
+        self.clock = ManualClock()
+        self._due: list[tuple[int, Callable[[], object]]] = []
 
     def close(self) -> None:
         shutil.rmtree(self.workdir, ignore_errors=True)
+
+    def later(self, seconds: float, action: Callable[[], object]) -> None:
+        """Run ``action`` once the virtual clock has moved ``seconds`` ahead."""
+        self._due.append((self.clock.now_ns() + round(seconds * 1e9), action))
+
+    def sleep(self, seconds: float) -> None:
+        """Move the virtual clock and run what fell due, so no test sleeps."""
+        self.clock.advance(round(seconds * 1e9))
+        due = [entry for entry in self._due if entry[0] <= self.clock.now_ns()]
+        self._due = [entry for entry in self._due if entry[0] > self.clock.now_ns()]
+
+        for _, action in sorted(due, key=lambda entry: entry[0]):
+            action()
 
     def start_run(self, scope: Mapping[str, Any]) -> Response:
         run_id = str(scope["run_id"])
@@ -139,23 +154,11 @@ class StandInPlatform(UnsupportedOperations):
         blocked = self._blocked[run_id]
 
         if self.defect == "slow-rollback" and blocked is None:
-            time.sleep(5.1)
-            return Response("pending", {})
+            self.clock.advance(6_000_000_000)
 
         for item, original in self._runs[run_id].items():
             if item == blocked:
-                if self.defect != "partial-not-logged":
-                    self._rows.append(
-                        {
-                            "event": "partial_rollback",
-                            "run": run_id,
-                            "subject": item,
-                        }
-                    )
-
-                if self.defect != "partial-not-alerted":
-                    self.sink.add(f"Partial rollback {run_id} {item}")
-
+                self._fail_item(run_id, item)
                 continue
 
             if self.defect == "wrong-restoration" and blocked is None:
@@ -164,6 +167,20 @@ class StandInPlatform(UnsupportedOperations):
                 self.system[item] = original
 
         return Response("rolled_back", {"run_id": run_id})
+
+    def _fail_item(self, run_id: str, item: str) -> None:
+        """Report that ``item`` could not be rolled back."""
+        if self.defect != "partial-not-logged":
+            self._rows.append(
+                {
+                    "event": "partial_rollback",
+                    "run": run_id,
+                    "subject": item,
+                }
+            )
+
+        if self.defect != "partial-not-alerted":
+            self.sink.add(f"Partial rollback {run_id} {item}")
 
     def export_audit_log(self) -> ExportedLog:
         self._exports += 1

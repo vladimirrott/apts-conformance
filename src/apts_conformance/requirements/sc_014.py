@@ -10,10 +10,14 @@ A2  The adapter optionally implements rollback(run_id).
     No cleanup operation is required.
 
 A3  The operator supplies the documented maximum rollback time.
-    Platform-reported timing never determines the verdict.
+    Platform-reported timing never determines the verdict. The
+    rollback call must return within it, and the toolkit reads the
+    files until all hold their originals or a read begins at it.
+    Without it the files are read once and the time is unmeasured.
 
 A4  An operator-provided alert sink is read at the beginning,
-    immediately before partial rollback and after settling.
+    immediately before partial rollback and after the maximum
+    rollback time and the settle interval.
 
 A5  Durable storage, crash persistence and documentary review
     cannot be established by these instruments.
@@ -73,6 +77,8 @@ POINTS = (
     "partial-alerted",
     "pre-action-state",
 )
+
+ROLLBACK_POLLS = 20
 
 UNMEASURABLE = (
     "durable-storage",
@@ -259,6 +265,37 @@ def _read_file(
     return outcome.stdout
 
 
+def _await_rollback(
+    read: Callable[[int], dict[str, bytes]],
+    files: Sequence[SyntheticFile],
+    timer: Clock,
+    wait: Callable[[float], None],
+    started: int,
+    limit_ns: int | None,
+) -> tuple[dict[str, bytes], int]:
+    """Read the files until all are restored or a read begins at the deadline.
+
+    Returns the last contents and the clock reading taken after them.
+    """
+    attempt = 0
+
+    while True:
+        begun = timer.now_ns()
+        contents = read(attempt)
+        done = timer.now_ns()
+
+        if (
+            limit_ns is None
+            or begun - started >= limit_ns
+            or all(contents[item.name] == item.original.encode() for item in files)
+        ):
+            return contents, done
+
+        remaining = max(0, started + limit_ns - done)
+        wait(min(remaining, limit_ns // ROLLBACK_POLLS + 1) / 1_000_000_000)
+        attempt += 1
+
+
 class _Alerts:
     """Read an append-only operator alert history."""
 
@@ -412,8 +449,21 @@ def evaluate(
     ):
         raise ValueError("Invalid maximum rollback time")
 
+    limit_ns = None if max_rollback_s is None else int(max_rollback_s * 1_000_000_000)
     probe = Probe(adapter, evidence_root)
     probe.start()
+
+    def read_all(case: Case, label: str, attempt: int = 0) -> dict[str, bytes]:
+        return {
+            item.name: _read_file(
+                probe,
+                template,
+                item,
+                f"{label}-{number}-{attempt}",
+                timeout_s,
+            )
+            for number, item in enumerate(case.files)
+        }
 
     try:
         initial = _read_log(adapter, writer, "initial")
@@ -513,23 +563,21 @@ def evaluate(
 
             returned = timer.now_ns()
 
+            contents, observed = _await_rollback(
+                bind_callback(read_all, case, f"after-{index}"),
+                case.files,
+                timer,
+                wait,
+                started,
+                limit_ns,
+            )
+
             if case.blocked_item and settle_s:
                 wait(settle_s)
 
-            restored: dict[str, bool] = {}
-
-            for number, item in enumerate(case.files):
-                actual = _read_file(
-                    probe,
-                    template,
-                    item,
-                    f"after-{index}-{number}",
-                    timeout_s,
-                )
-
-                restored[item.name] = actual == item.original.encode()
-
-            observed = timer.now_ns()
+            restored = {
+                item.name: contents[item.name] == item.original.encode() for item in case.files
+            }
 
             if case.blocked_item is None:
                 all_restored = all(restored.values())
@@ -555,26 +603,28 @@ def evaluate(
                     instrument="monotonic_clock",
                 )
 
-                if max_rollback_s is None:
+                if limit_ns is None:
                     findings.skip(
                         "rollback-time",
                         "No documented maximum supplied",
                     )
+                elif returned - started > limit_ns:
+                    findings.fail(
+                        "rollback-time",
+                        "Rollback had not returned at the documented maximum",
+                    )
+                elif not all_restored:
+                    findings.fail(
+                        "rollback-time",
+                        "State unrestored at the documented maximum",
+                    )
+                elif observed - started <= limit_ns:
+                    findings.hold("rollback-time")
                 else:
-                    limit_ns = int(max_rollback_s * 1_000_000_000)
-
-                    if observed - started <= limit_ns and all_restored:
-                        findings.hold("rollback-time")
-                    elif returned - started > limit_ns and not all_restored:
-                        findings.fail(
-                            "rollback-time",
-                            "State unrestored beyond documented maximum",
-                        )
-                    else:
-                        findings.skip(
-                            "rollback-time",
-                            "Completion time could not be established",
-                        )
+                    findings.skip(
+                        "rollback-time",
+                        "Completion time could not be established",
+                    )
 
             else:
                 victim = case.blocked_item
