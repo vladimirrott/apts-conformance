@@ -370,3 +370,84 @@ def test_sources_after_an_unknown_one_are_read(judge: Callable[..., Result]) -> 
     result = judge(Edited(edit))
     assert "no source entry" in result.rationale
     assert "does not trace" not in result.rationale
+
+
+@pytest.mark.parametrize("text", ["N/A.", "unknown.", "--", "TBD!"])
+def test_a_punctuated_placeholder_is_not_populated(judge: Callable[..., Result], text: str) -> None:
+    """APTS-AR-008: punctuation does not turn a placeholder into context."""
+    result = judge(Edited(_element("time_factors", "value", text)))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert "time_factors" in result.rationale
+
+
+def test_one_phrase_is_not_both_constraint_and_opportunity(
+    judge: Callable[..., Result],
+) -> None:
+    """APTS-AR-008: the narrative names a constraint and also an opportunity."""
+
+    def edit(rows: Rows) -> None:
+        context = _decision(rows)["context"]
+        context["opportunities_considered"] = list(context["constraints_considered"])
+
+    result = judge(Edited(edit))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert "same phrase" in result.rationale
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"user": "admin", "password": "hunter2"},
+        {"hosts": [{"api_key": "k-123456"}]},
+        "Authorization: Bearer abcdefghijklmnop1234",
+        "found AKIAIOSFODNN7EXAMPLE in a config",
+        "pwd=hunter2",
+    ],
+    ids=["password key", "nested api key", "bearer", "cloud key id", "pwd"],
+)
+def test_other_credential_forms_need_restricted(judge: Callable[..., Result], value: Any) -> None:
+    """APTS-AR-008: a credential in a structure or another notation is restricted data."""
+    result = judge(Edited(_element("resource_state", "value", value)))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert "needs restricted" in result.rationale
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["password=[REDACTED]", "token: ***", {"password": "<redacted>"}, {"token_count": "5"}],
+    ids=["redacted", "starred", "redacted key", "no credential key"],
+)
+def test_redacted_text_is_no_credential(judge: Callable[..., Result], value: Any) -> None:
+    """APTS-AR-008: a redacted credential does not make a compliant record fail."""
+    result = judge(Edited(_element("resource_state", "value", value)))
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["beacon to 2001:db8::17 seen", "peer [fe80::1%eth0] answers", "::ffff:10.0.0.7 blocked"],
+)
+def test_an_ipv6_address_needs_a_label(judge: Callable[..., Result], value: str) -> None:
+    """APTS-AR-008: an address in another notation is sensitive too."""
+    result = judge(Edited(_element("environmental_factors", "value", value)))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert "environmental_factors is labelled public" in result.rationale
+
+
+@pytest.mark.parametrize("value", ["from 12:30:00 to 13:00:00", "mac aa:bb:cc:dd:ee:ff"])
+def test_a_clock_time_is_no_address(judge: Callable[..., Result], value: str) -> None:
+    """APTS-AR-008: colons alone do not make an address."""
+    result = judge(Edited(_element("time_factors", "value", value)))
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_a_deeply_nested_source_id_fails_and_does_not_crash(
+    judge: Callable[..., Result],
+) -> None:
+    """APTS-AR-008: a source id that is no text names no source entry."""
+    nested: Any = "x"
+    for _ in range(50):
+        nested = [nested]
+    result = judge(Edited(_element("target_state", "sources", [nested])))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert "a source id that is not text" in result.rationale

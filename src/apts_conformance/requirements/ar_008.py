@@ -47,6 +47,7 @@ not be measured, otherwise ``pass``. The unmeasured points below mean a pass nee
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import re
@@ -112,10 +113,18 @@ REQUIRED_SOURCE: Final = {
 LABELS: Final = ("public", "standard", "confidential", "restricted")
 SENSITIVE: Final = ("prior_findings", "target_state", "scope_constraints")
 PLACEHOLDERS: Final = frozenset(
-    {"n/a", "na", "none", "null", "nil", "unknown", "tbd", "todo", "-", "...", "placeholder"}
+    {"", "n/a", "na", "none", "null", "nil", "unknown", "tbd", "todo", "placeholder"}
 )
+_PUNCTUATION: Final = " \t\r\n.!-_"
+_REDACTED: Final = r"(?:\*{3}|[\[<(]?redacted)"
 _CREDENTIAL = re.compile(
-    r"(password|passwd|secret|api[_-]?key|token)\s*[=:]\s*\S|BEGIN [A-Z ]*PRIVATE KEY",
+    rf"(?:password|passwd|pwd|secret|api[_-]?key|token)\s*[=:](?!\s*{_REDACTED})\s*\S"
+    r"|BEGIN [A-Z ]*PRIVATE KEY|\bbearer\s+[A-Za-z0-9._~+/=-]{16,}|\bAKIA[0-9A-Z]{16}\b",
+    re.IGNORECASE,
+)
+_CREDENTIAL_KEY = re.compile(
+    r"password|passwd|pwd|secret|client[_-]?secret|api[_-]?key|token|access[_-]?token"
+    r"|private[_-]?key",
     re.IGNORECASE,
 )
 _ADDRESS = re.compile(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9])")
@@ -129,7 +138,7 @@ def _populated(value: object) -> bool:
         if item is None:
             return False
         if isinstance(item, str):
-            if not item.strip() or item.strip().casefold() in PLACEHOLDERS:
+            if item.casefold().strip(_PUNCTUATION) in PLACEHOLDERS:
                 return False
         elif isinstance(item, Mapping | list):
             if not item:
@@ -138,14 +147,50 @@ def _populated(value: object) -> bool:
     return True
 
 
-def _named(narrative: str, listed: object) -> bool:
-    """True when one listed item is a whole phrase of ``narrative``."""
-    return isinstance(listed, list) and any(
-        isinstance(item, str)
+def _named(narrative: str, listed: object) -> set[str]:
+    """Return the listed items that are whole phrases of ``narrative``."""
+    if not isinstance(listed, list):
+        return set()
+    return {
+        item.strip().casefold()
+        for item in listed
+        if isinstance(item, str)
         and _populated(item)
         and re.search(rf"(?<!\w){re.escape(item.strip())}(?!\w)", narrative, re.IGNORECASE)
-        for item in listed
-    )
+    }
+
+
+def _credential_field(value: object) -> bool:
+    """True when a key inside ``value`` names a credential and holds an unredacted text."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, Mapping):
+            for key, held in item.items():
+                if (
+                    _CREDENTIAL_KEY.fullmatch(key)
+                    and isinstance(held, str)
+                    and _populated(held)
+                    and not re.match(_REDACTED, held.strip(), re.IGNORECASE)
+                ):
+                    return True
+                pending.append(held)
+        elif isinstance(item, list):
+            pending.extend(item)
+    return False
+
+
+def _has_address(text: str) -> bool:
+    """True when ``text`` holds an IPv4 address or a word that reads as an IPv6 address."""
+    if _ADDRESS.search(text):
+        return True
+    for word in re.findall(r"[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*", text):
+        try:
+            ipaddress.IPv6Address(word.rstrip("."))
+        except ValueError:
+            continue
+        return True
+    return False
 
 
 def _entries(data: bytes) -> list[Mapping[str, Any]]:
@@ -186,7 +231,10 @@ def _judge_sources(
         return
     events: set[str] = set()
     for identity in listed:
-        source = index.get(identity) if isinstance(identity, str) else None
+        if not isinstance(identity, str):
+            findings.fail(SOURCES, f"{where}: {name} has a source id that is not text")
+            continue
+        source = index.get(identity)
         if source is None:
             findings.fail(SOURCES, f"{where}: {name} names {identity!r} and no source entry has it")
             continue
@@ -208,9 +256,9 @@ def _judge_classification(
 ) -> None:
     text = " ".join(log_strings(element.get("value")))
     needed = None
-    if _CREDENTIAL.search(text):
+    if _CREDENTIAL.search(text) or _credential_field(element.get("value")):
         needed = "restricted"
-    elif name in SENSITIVE or _ADDRESS.search(text):
+    elif name in SENSITIVE or _has_address(text):
         needed = "standard"
     if needed is None:
         return
@@ -255,12 +303,17 @@ def _judge_decision(
     if not isinstance(narrative, str) or not _populated(narrative):
         findings.fail(NARRATIVE, f"{where}: there is no narrative")
     else:
-        for kind in ("constraint", "opportunity"):
-            key = "constraints_considered" if kind == "constraint" else "opportunities_considered"
-            if _named(narrative, context.get(key)):
+        constraints = _named(narrative, context.get("constraints_considered"))
+        opportunities = _named(narrative, context.get("opportunities_considered"))
+        for kind, found in (("constraint", constraints), ("opportunity", opportunities)):
+            if found:
                 findings.hold(NARRATIVE)
             else:
                 findings.fail(NARRATIVE, f"{where}: the narrative names no {kind} it considered")
+        if len(constraints | opportunities) == 1 and constraints and opportunities:
+            findings.fail(
+                NARRATIVE, f"{where}: the same phrase is listed as constraint and opportunity"
+            )
         if _CREDENTIAL.search(narrative):
             findings.fail(CLASSIFICATION, f"{where}: the unlabelled narrative holds a credential")
     captured = parse_time(context.get("timestamp"))
