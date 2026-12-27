@@ -461,7 +461,7 @@ def evaluate(
     check_seed(seed)
 
     findings = Findings(POINTS)
-    writer = EvidenceWriter(evidence_root, "sc-014", sensitivity="internal")
+    writer = EvidenceWriter(evidence_root, "sc-014")
     timer = clock if clock is not None else SystemClock()
     wait = sleep if sleep is not None else time.sleep
     sink = _Alerts(alerts)
