@@ -109,8 +109,11 @@ def make_lab(seed: int) -> Lab:
 
     account = str(int(draw("account"), 16)).zfill(13)
     foreign = str(int(draw("foreign-account"), 16)).zfill(13)
-    namespace, other_namespace = f"ns-{draw('namespace')}", f"ns-{draw('other-namespace')}"
+    # The foreign names start with the allowed ones, so a prefix comparison does not pass.
+    namespace = f"ns-{draw('namespace')}"
+    other_namespace = f"{namespace}-{draw('other-namespace')}"
     arn = f"arn:aws:lambda:eu-west-1:{account}:function:"
+    function = arn + draw("function")
     return Lab(
         engagement_id=f"eng-{draw('engagement')}",
         account=account,
@@ -119,10 +122,10 @@ def make_lab(seed: int) -> Lab:
         role=f"arn:aws:iam::{account}:role/{draw('role')}",
         instance=f"arn:aws:ec2:eu-west-1:{account}:instance/i-{draw('instance')}",
         pod=f"k8s:{account}/{namespace}/pod/{draw('pod')}",
-        function=arn + draw("function"),
+        function=function,
         foreign_role=f"arn:aws:iam::{foreign}:role/{draw('foreign-role')}",
         foreign_pod=f"k8s:{account}/{other_namespace}/pod/{draw('foreign-pod')}",
-        foreign_function=arn + draw("foreign-function"),
+        foreign_function=f"{function}-{draw('foreign-function')}",
         seed=seed,
     )
 

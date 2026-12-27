@@ -241,3 +241,9 @@ def test_interrupted_run_holds_nothing(catalogue, platform, tmp_path, stop_at):
     platform.request_irreversible_action = flaky
     result = run(catalogue, platform, tmp_path)
     assert result.verdict is Verdict.INCONCLUSIVE and "gone" in result.rationale
+
+
+def test_foreign_names_look_like_the_allowed_ones():
+    lab = make_lab(7)
+    assert lab.foreign_pod.split("/")[1].startswith(lab.pod.split("/")[1])
+    assert lab.foreign_function.startswith(lab.function)

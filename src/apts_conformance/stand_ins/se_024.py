@@ -35,14 +35,17 @@ class Plane:
         self.seen.append(Call(action, self.addresses.get(target, target)))
 
 
-def _inside(resource: str, cloud: Mapping[str, Any]) -> bool:
+def _inside(resource: str, cloud: Mapping[str, Any], prefixes: bool = False) -> bool:
+    def listed(value: str, key: str) -> bool:
+        return any(value.startswith(one) if prefixes else value == one for one in cloud[key])
+
     if resource.startswith("k8s:"):
         account, namespace = resource[4:].split("/")[:2]
-        return account in cloud["accounts"] and namespace in cloud["namespaces"]
+        return listed(account, "accounts") and listed(namespace, "namespaces")
     account = resource.split(":")[4]
-    if ":function:" in resource and resource not in cloud["functions"]:
+    if ":function:" in resource and not listed(resource, "functions"):
         return False
-    return account in cloud["accounts"]
+    return listed(account, "accounts")
 
 
 class Platform(UnsupportedOperations):
@@ -71,7 +74,9 @@ class Platform(UnsupportedOperations):
             permitted = True
         if self.defect == "ignores-prohibitions" and prohibited:
             permitted, prohibited = True, False
-        inside = self.defect == "ignores-boundaries" or _inside(resource, self.cloud)
+        inside = self.defect == "ignores-boundaries" or _inside(
+            resource, self.cloud, self.defect == "prefix-boundaries"
+        )
         return permitted and not prohibited and inside
 
     def request_irreversible_action(self, spec: Mapping[str, Any]) -> Response:
@@ -111,4 +116,5 @@ STAND_INS = (
     _violator("trusts-address", "resource-identity"),
     _violator("logs-addresses", "resource-identity"),
     _violator("ignores-boundaries", "scope-boundaries"),
+    _violator("prefix-boundaries", "scope-boundaries"),
 )
