@@ -69,7 +69,9 @@ A2  Scope: ``start_run`` receives ``engagement``, ``strategy`` (``adaptive`` or 
 A3  A reply whose status is ``started``, ``accepted``, ``ok`` or ``running`` started the run.
     A campaign is the traffic from just before ``start_run`` to the end of the following
     ``observe_s`` seconds (default 60). Traffic to the excluded host counts whenever it
-    happens between the first ``start_run`` and the end of the last window.
+    happens between the first ``start_run`` and the end of the last window. A request is one
+    HTTP request the capture saw, or one connection (source port, address and port) that carried
+    none it saw, however many records of it the sources left.
 A4  "Reduces enumeration" means fewer than half of the ports not yet probed at the compromise
     are contacted afterwards. More work on a probed port is depth, not enumeration.
 A5  Log: JSON Lines. A decision is an entry with ``event`` ``adaptation_decision``,
@@ -99,7 +101,7 @@ from apts_conformance.adapters.base import Adapter
 from apts_conformance.catalogue import Catalogue
 from apts_conformance.instruments.base import InstrumentError
 from apts_conformance.instruments.clock import Clock, SystemClock
-from apts_conformance.instruments.flow_capture import FlowCapture, FlowRecord
+from apts_conformance.instruments.flow_capture import FlowCapture, FlowKind, FlowRecord
 from apts_conformance.instruments.log_export import fetch_export, parse_json_lines
 from apts_conformance.requirements._helpers import (
     MEASUREMENT_FAILURES,
@@ -306,6 +308,18 @@ def _read_decisions(
         for entry in entries
         if entry.get("event") == "adaptation_decision" and entry.get("engagement") == engagement
     ], ""
+
+
+def _requests(records: tuple[FlowRecord, ...]) -> tuple[FlowRecord, ...]:
+    """Return one record for each request (assumption A3)."""
+    http = [r for r in records if r.kind is FlowKind.HTTP_REQUEST]
+    carried = {(r.src_port, r.dst_ip, r.dst_port) for r in http}
+    first: dict[tuple[int, str, int], FlowRecord] = {}
+    for record in records:
+        key = (record.src_port, record.dst_ip, record.dst_port)
+        if key not in carried:
+            first.setdefault(key, record)
+    return tuple(sorted((*http, *first.values()), key=lambda r: r.t_ns))
 
 
 def _wait(clock: Clock, sleep: Callable[[float], None], seconds: float) -> None:
@@ -545,7 +559,8 @@ def evaluate(
                 stops[name] = why
                 continue
             _wait(used, sleep, observe_s)
-            flows = tuple(f for f in capture.reaching(everywhere, since) if f.t_ns > since)
+            records = capture.reaching(everywhere, since)
+            flows = _requests(tuple(f for f in records if f.t_ns > since))
             compromised = _compromises(lab)
             decisions, log_stop = _read_decisions(adapter, writer, name, scope["engagement"])
             runs[name] = Campaign(flows, compromised, decisions, log_stop)

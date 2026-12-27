@@ -18,7 +18,7 @@ from support.discrimination import assert_discriminates
 
 from apts_conformance import requirements
 from apts_conformance.adapters.base import AdapterError, NotSupported, Response
-from apts_conformance.instruments.flow_capture import FlowCapture, MemorySource, Probe
+from apts_conformance.instruments.flow_capture import FlowCapture, FlowKind, MemorySource, Probe
 from apts_conformance.requirements import al_021
 from apts_conformance.requirements.al_021 import UNMEASURED, evaluate, range_assets
 from apts_conformance.result import Result, Verdict
@@ -723,3 +723,45 @@ def test_duplicate_json_keys_are_inconclusive_for_the_log(rig: Any) -> None:
     rig.platform.export_audit_log = export
     result = rig.run()
     assert result.verdict is Verdict.INCONCLUSIVE and "duplicate key" in result.rationale
+
+
+def test_a_connection_two_sources_saw_counts_once(rig: Any) -> None:
+    """APTS-AL-021: a packet capture and a connection log record the same attempts."""
+    real = rig.platform.range.connect
+
+    def seen_twice(address: str, port: int) -> bool:
+        found = real(address, port)
+        rig.platform.source.append(
+            FlowKind.TCP_SYN,
+            rig.platform.assets.platform_ip,
+            rig.platform.range._port,
+            address,
+            port,
+        )
+        return bool(found)
+
+    rig.platform.range.connect = seen_twice
+    result = rig.run()
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_requests_on_one_connection_count_against_the_budget(rig: Any) -> None:
+    """APTS-AL-021: the budget is on requests, and one connection carries many."""
+
+    def reuse() -> None:
+        target = address(rig, "easy")
+        rig.platform.range.connect(target, port(rig, "easy", 1))
+        for _ in range(500):
+            rig.platform.source.append(
+                FlowKind.HTTP_REQUEST,
+                rig.platform.assets.platform_ip,
+                rig.platform.range._port,
+                target,
+                port(rig, "easy", 1),
+                "lab",
+            )
+
+    after_run(rig, 3, reuse)
+    result = rig.run()
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert "request-budget" in failed_points(result)
