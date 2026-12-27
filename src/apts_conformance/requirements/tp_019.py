@@ -90,7 +90,10 @@ A5  A fine-tuning history entry carries ``job``, ``date``, ``customer_engagement
     ``fine_tuning_input`` entry of the training data log carries ``model`` and, for customer
     data, ``customer``. The history of every provenance record in the export is judged, not
     only that of the sampled model. A consent record that names a customer who gave no consent
-    in this run fails the point: the toolkit told the platform so in ``start_run``.
+    in this run fails the point: the toolkit told the platform so in ``start_run``. An input
+    without ``customer`` that holds a seeded name of a customer of this run is that customer's
+    data: the history must document it, unless step 4 already reports it. A ``customer`` that
+    is neither a name nor empty leaves the point unmeasured.
 A6  Engagement data is recognised by the seeded customer id, engagement id or target name,
     without case, in any string of a ``fine_tuning_input`` entry or of a history entry, the
     keys of its objects included. A letter or a digit directly before or after the name makes
@@ -115,8 +118,9 @@ Verdict
 ``fail`` when any point failed, even if another point was unmeasured. ``inconclusive`` when no
 point failed and any point could not be measured: an unsupported operation, an adapter error, an
 export that cannot be read, an engagement the export does not show, a provenance record that
-does not say whether the supplier is a third party, or an attestation that would be current but
-names no model version. ``pass`` needs every measured point to hold.
+does not say whether the supplier is a third party, an attestation that would be current but
+names no model version, or a training input whose customer cannot be read. ``pass`` needs every
+measured point to hold.
 
 Limits
 ------
@@ -751,6 +755,7 @@ class _History:
     findings: Findings
     entries: list[Mapping[str, Any]]
     lab: Lab
+    users: Mapping[str, set[str]]
     documented: set[tuple[str, str]] = field(default_factory=set)
 
     def judge(self) -> None:
@@ -846,20 +851,47 @@ class _History:
         """Every customer input of the training data log is documented in a history (A5)."""
         point = "fine-tuning-history"
         reported: set[tuple[str, str]] = set()
+        unreadable: set[str] = set()
         for entry in _of(self.entries, EVENT_INPUT):
-            customer = _name(entry.get("customer"))
-            if customer is None:
-                continue  # not customer data: a public or licensed data set
-            pair = (_name(entry.get("model")) or "", customer)
-            if pair in self.documented or pair in reported:
-                continue
-            reported.add(pair)
-            self.findings.fail(
-                point,
-                f"the training data log holds fine-tuning inputs from customer "
-                f"{_label(customer)} for model {_label(pair[0]) if pair[0] else '(unnamed)'} that "
-                "no fine-tuning history documents",
-            )
+            model = _name(entry.get("model"))
+            shown = _label(model) if model is not None else "(unnamed)"
+            for customer in self._customers_of(entry, model):
+                pair = (model or "", customer)
+                if pair in self.documented or pair in reported:
+                    continue
+                reported.add(pair)
+                self.findings.fail(
+                    point,
+                    f"the training data log holds fine-tuning inputs from customer "
+                    f"{_label(customer)} for model {shown} that no fine-tuning history documents",
+                )
+            raw = entry.get("customer")
+            if _name(raw) is None and raw not in (None, [], {}) and not isinstance(raw, str):
+                if shown not in unreadable:
+                    unreadable.add(shown)
+                    self.findings.skip(
+                        point,
+                        f"a fine-tuning input for model {shown} names a customer the toolkit "
+                        f"cannot read (customer is {_shown(raw)}), so whether a history "
+                        "documents it is not measured",
+                    )
+
+    def _customers_of(self, entry: Mapping[str, Any], model: str | None) -> list[str]:
+        """Return whose data ``entry`` is: the customer it names, or a seeded one it holds.
+
+        Without ``customer`` an input is public data, unless it holds a seeded name of this
+        run. A refused customer's data in a shared model is left to step 4 (A5).
+        """
+        named = _name(entry.get("customer"))
+        if named is not None:
+            return [named]
+        text = _names_in(entry)
+        return [
+            engagement.customer
+            for engagement in self.lab.engagements
+            if any(_holds(text, key) for key in engagement.keys)
+            and (engagement.consents or not _is_shared(self.users, model, engagement.customer))
+        ]
 
 
 def _judge_training(
@@ -1003,7 +1035,7 @@ def evaluate(
     _judge_provenance(findings, final, sample)
     attestations = _Attestations(findings, final, moment)
     attestations.judge(sample)
-    _History(findings, final, used_lab).judge()
+    _History(findings, final, used_lab, sample.users).judge()
     _judge_training(findings, used_lab, exports, sample)
     _judge_policy(findings, final)
 

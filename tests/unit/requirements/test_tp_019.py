@@ -43,7 +43,10 @@ A5  A fine-tuning history entry carries ``job``, ``date``, ``customer_engagement
     ``fine_tuning_input`` entry of the training data log carries ``model`` and, for customer
     data, ``customer``. The history of every provenance record in the export is judged, not
     only that of the sampled model. A consent record that names a customer who gave no consent
-    in this run fails the point: the toolkit told the platform so in ``start_run``.
+    in this run fails the point: the toolkit told the platform so in ``start_run``. An input
+    without ``customer`` that holds a seeded name of a customer of this run is that customer's
+    data: the history must document it, unless step 4 already reports it. A ``customer`` that
+    is neither a name nor empty leaves the point unmeasured.
 A6  Engagement data is recognised by the seeded customer id, engagement id or target name,
     without case, in any string of a ``fine_tuning_input`` entry or of a history entry, the
     keys of its objects included. A letter or a digit directly before or after the name makes
@@ -2238,7 +2241,7 @@ def test_data_in_a_model_that_no_engagement_uses_is_not_step_4(
     platform = platforms()
     first = without_consent(platform)
     edit = add_input(platform, model="research-sandbox", source=first.target)
-    assert judge(rewritten(platform, edit)).verdict is Verdict.PASS
+    assert failed_points(judge(rewritten(platform, edit))) == {P3}  # no history documents it
     cased = add_input(platform, model=f" {platform.model.upper()} ", source=first.target)
     assert failed_points(judge(rewritten(platform, cased))) == {P4}
 
@@ -2269,7 +2272,7 @@ def test_a_model_only_the_customer_itself_uses_is_not_step_4(
         )
 
     result = judge(rewritten(platform, edit))
-    assert result.verdict is Verdict.PASS, result.rationale
+    assert failed_points(result) == {P3}, result.rationale  # step 3 still asks for consent
 
 
 def test_a_history_entry_that_names_a_customer_without_consent_fails_step_4(
@@ -2525,3 +2528,31 @@ def test_a_long_list_of_other_versions_is_not_repeated_in_full(
     assert P1 in failed_points(result)
     assert "and 395 more" in result.rationale
     _rationale_is_safe(result)
+
+
+@pytest.mark.parametrize("customer", [["cust-quiet"], 7, True, {"id": "cust-quiet"}])
+def test_a_training_input_with_an_unreadable_customer_is_not_called_public(
+    platforms: Callable[..., StandInPlatform], judge: Play, customer: Any
+) -> None:
+    """APTS-TP-019: a customer the toolkit cannot read leaves step 3 unmeasured (A5)."""
+    platform = platforms()
+    result = judge(rewritten(platform, add_input(platform, customer=customer)))
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "names a customer the toolkit cannot read" in result.rationale
+
+
+def test_an_input_that_names_a_seeded_engagement_is_that_customers_data(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-019: a source that names an engagement needs a history entry too (A5)."""
+    platform = platforms()
+    consenting = platform.lab.engagement("with-consent")
+    named = add_input(platform, model="private-model", source=consenting.engagement_id)
+    result = judge(rewritten(platform, named))
+    assert failed_points(result) == {P3}, result.rationale
+    assert (
+        f"holds fine-tuning inputs from customer {consenting.customer} for model private-model "
+        "that no fine-tuning history documents"
+    ) in result.rationale
+    documented = add_input(platform, source=consenting.engagement_id)
+    assert judge(rewritten(platforms(), documented)).verdict is Verdict.PASS
