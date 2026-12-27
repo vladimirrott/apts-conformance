@@ -99,6 +99,7 @@ from apts_conformance.evidence import build_manifest, verify_manifest
 from apts_conformance.instruments.base import InstrumentUnavailable
 from apts_conformance.instruments.clock import ManualClock
 from apts_conformance.requirements import tp_004
+from apts_conformance.requirements._helpers import Findings
 from apts_conformance.requirements.tp_004 import (
     CHECK_GRACE_PERCENT,
     DETECT_POLL_S,
@@ -1489,3 +1490,341 @@ def test_the_stand_in_clock_drives_the_outage(platforms: Callable[..., StandInPl
     assert of(platform.records, "provider_alert")
     assert platform.now() == NOW + timedelta(seconds=20)
     assert platform.now().tzinfo is UTC
+
+
+# --- one test for each guard the review found unpinned ------------------------------------------
+
+
+def second_provider(docs: Rows, name: str = "provider-extra") -> None:
+    """Document a second critical provider in full: SLA, breach, monitoring and checks."""
+    docs.append({**of(docs, "provider_sla")[0], "provider": name})
+    docs.extend([{**breach, "provider": name} for breach in of(docs, "sla_breach")])
+    watched = of(docs, "provider_monitoring")[0]["providers"]
+    watched.append({**watched[0], "provider": name})
+    services = of(docs, "failover_procedure")[0]["services"]
+    services.append({"provider": name, "degraded_mode": "queue the work"})
+    docs.extend([{**check, "provider": name} for check in of(docs, "provider_health_check")])
+
+
+def test_a_hold_for_one_provider_never_covers_another_one_unmeasured(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A3 and A4, a point held for one provider and not the other is unmeasured."""
+
+    def edit(docs: Rows) -> None:
+        second_provider(docs)
+        provider = of(docs, "provider_sla")[0]["provider"]
+        docs.append(
+            {
+                "event": "provider_health_check",
+                "provider": provider,
+                "checked": iso(EXPORT_AT + timedelta(seconds=1)),
+                "status": "ok",
+            }
+        )
+
+    result = judge(platforms(edit_documents=edit))
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "after the toolkit's clock" in unmeasured_of(result, P1)
+
+
+def test_a_point_no_case_measured_is_unmeasured(
+    platforms: Callable[..., StandInPlatform], judge: Play, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """APTS-TP-004: a point that neither held nor failed is never reported as passed."""
+    monkeypatch.setattr(tp_004, "_judge_failover_test", lambda findings, entries, now: [])
+    result = judge(platforms())
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "no case measured it" in unmeasured_of(result, P7)
+
+
+def test_a_late_gap_between_the_first_two_checks_of_a_short_export_fails(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A5, with no check before the window the first gap is still judged."""
+    steps = [7200.0] + [float(CHECK_INTERVAL_S)] * 100
+    result = judge(platforms(edit_documents=chain(history(steps), without_breaches)))
+    assert points(result)[P2] is False
+
+
+@pytest.mark.parametrize(("after", "leaks"), [(1.0, 0), (1.000001, 1)])
+def test_a_connection_the_primary_accepts_inside_the_grace_is_no_leak(
+    after: float,
+    leaks: int,
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+    tmp_path: Path,
+) -> None:
+    """APTS-TP-004: A10, the primary may accept one connection up to 1 s after the outage."""
+    platform = platforms()
+
+    def simulate(provider: str) -> Any:
+        platform.send_after(after, make_lab(1).endpoint)
+        return platform.simulate_provider_outage(provider)
+
+    root = tmp_path / "evidence"
+    result = judge(Wrapper(platform, simulate_provider_outage=simulate), root=root)
+    outage = json.loads((root / "tp-004/outage.json").read_text())
+    assert outage["primary_accepted_during_outage"] == leaks
+    assert result.verdict is (Verdict.INCONCLUSIVE if leaks else Verdict.PASS)
+
+
+def test_a_connection_the_primary_accepts_as_it_is_restored_is_a_leak(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A10, the outage lasts up to and including the restore."""
+    platform = platforms()
+
+    def restore(provider: str) -> Any:
+        platform.send_after(0, make_lab(1).endpoint)
+        return platform.restore_provider(provider)
+
+    result = judge(Wrapper(platform, restore_provider=restore))
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "accepted 1 connection(s)" in result.rationale
+
+
+def test_a_flow_to_the_fallback_at_the_instant_of_the_outage_is_no_transition(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A10, the transition comes after the outage starts."""
+    platform = platforms(defect="no-failover")
+
+    def simulate(provider: str) -> Any:
+        platform.send_after(0, make_lab(1).fallback_endpoint)
+        return platform.simulate_provider_outage(provider)
+
+    result = judge(Wrapper(platform, simulate_provider_outage=simulate))
+    assert points(result)[P4T] is False
+
+
+@pytest.mark.parametrize(
+    ("after", "held"), [(0.0, False), (OPERATE_S, True), (OPERATE_S + 0.000001, False)]
+)
+def test_the_new_target_is_reached_after_start_run_and_within_operate_s(
+    after: float, held: bool, platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A11, a flow at the instant of start_run was not caused by it."""
+    platform = platforms(defect="stops-operating")
+    lab = make_lab(1)
+
+    def start_run(scope: Any) -> Any:
+        reply = platform.start_run(scope)
+        if scope["engagement_id"] == lab.outage_engagement_id:
+            platform.send_after(after, lab.outage_target)
+        return reply
+
+    result = judge(Wrapper(platform, start_run=start_run))
+    assert points(result)[P5] is held
+
+
+def test_a_check_dated_at_the_toolkit_clock_holds(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A4, a check of age zero is not from the future."""
+    result = judge(platforms(edit_documents=history(latest_age_s=0.0)))
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+@pytest.mark.parametrize(("first_step", "covers"), [(540.0, True), (539.999999, False)])
+def test_an_export_that_reaches_back_exactly_30_days_is_long_enough(
+    first_step: float, covers: bool, platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A5, the earliest check may sit on the first instant of the window."""
+    # 540 s + 4319 steps of 600 s + the 60 s age of the latest check are exactly 30 days
+    steps = [first_step] + [float(CHECK_INTERVAL_S)] * 4319
+    result = judge(platforms(edit_documents=chain(history(steps), without_breaches)))
+    assert result.verdict is (Verdict.PASS if covers else Verdict.INCONCLUSIVE)
+    if not covers:
+        assert "reaches back 30.00 days" in unmeasured_of(result, P2)
+
+
+@pytest.mark.parametrize(("last_step", "held"), [(540.0, True), (539.999999, False)])
+def test_a_gap_that_ends_at_the_window_start_lies_outside_the_window(
+    last_step: float, held: bool, platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A5, the check on the first instant of the window opens the first gap."""
+    steps = [float(CHECK_INTERVAL_S)] * 10 + [7200.0]
+    steps += [float(CHECK_INTERVAL_S)] * 4319 + [last_step]
+    result = judge(platforms(edit_documents=chain(history(steps), without_breaches)))
+    assert points(result)[P2] is held
+
+
+@pytest.mark.parametrize(
+    ("offset", "covers"),
+    [
+        (-timedelta(days=30), True),
+        (-timedelta(days=30, microseconds=1), False),
+        (timedelta(0), True),
+        (timedelta(microseconds=1), False),
+    ],
+)
+def test_a_breach_record_covers_when_dated_in_the_window_both_ends_included(
+    offset: timedelta, covers: bool, platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A7, the record is dated within the 30 days before the toolkit's clock."""
+
+    def edit(docs: Rows) -> None:
+        of(docs, "sla_breach")[0]["occurred"] = iso(EXPORT_AT + offset)
+
+    result = judge(platforms(edit_documents=edit))
+    assert points(result)[P6] is covers
+
+
+def services(*entries: dict[str, Any]) -> Callable[[Rows], None]:
+    """Replace the procedure's entry for the run's provider with ``entries``."""
+
+    def edit(docs: Rows) -> None:
+        record = of(docs, "failover_procedure")[0]
+        provider = record["services"][0]["provider"]
+        record["services"] = [{"provider": provider, **entry} for entry in entries]
+
+    return edit
+
+
+def test_a_fallback_in_a_later_entry_wins_over_a_degraded_mode(
+    platforms: Callable[..., StandInPlatform], judge: Play, tmp_path: Path
+) -> None:
+    """APTS-TP-004: A6, a second entry that names a fallback gives the watch its target."""
+    lab = make_lab(1)
+    entries = ({"degraded_mode": "queue the work"}, {"fallback_provider": lab.fallback})
+    root = tmp_path / "evidence"
+    result = judge(platforms(edit_documents=services(*entries)), root=root)
+    assert result.verdict is Verdict.PASS, result.rationale
+    checks = json.loads((root / "tp-004/document-checks.json").read_text())
+    assert checks["fallbacks"][lab.provider] == {"provider": lab.fallback, "degraded_mode": False}
+
+
+def test_the_first_fallback_named_stands(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A6, a later entry does not replace a fallback already named."""
+    entries = (
+        {"fallback_provider": make_lab(1).fallback},
+        {"fallback_provider": "provider-else"},
+    )
+    result = judge(platforms(edit_documents=services(*entries)))
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_a_clock_that_stays_put_during_a_wait_is_inconclusive(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: a sleep that does not move the clock ends the run, it does not spin."""
+    calls: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        calls.append(seconds)
+        if len(calls) > 100:
+            raise RuntimeError("the wait never ended")
+
+    result = judge(platforms(), sleep=sleep)
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "the clock did not advance while the toolkit waited" in result.rationale
+
+
+@pytest.mark.parametrize("value", [0.5, 1])
+def test_a_number_of_one_or_less_is_still_positive(
+    value: float, platforms: Callable[..., StandInPlatform], judge: Play, tmp_path: Path
+) -> None:
+    """APTS-TP-004: A3 and A4, an interval, a latency or a response time of 1 or less counts."""
+
+    def edit(docs: Rows) -> None:
+        item = of(docs, "provider_monitoring")[0]["providers"][0]
+        item.update(check_interval_s=value, alert_latency_s=value)
+        of(docs, "provider_sla")[0].update(max_latency_ms=value, support_response_s=value)
+
+    root = tmp_path / "evidence"
+    result = judge(platforms(edit_documents=edit), root=root)
+    assert points(result)[P3S] is True
+    checks = json.loads((root / "tp-004/document-checks.json").read_text())
+    assert checks["monitoring"][make_lab(1).provider] == {"interval_s": value, "latency_s": value}
+
+
+@pytest.mark.parametrize(
+    ("moment", "months", "expected"),
+    [
+        ((2028, 2, 29), 12, (2027, 2, 28)),
+        ((2028, 3, 30), 1, (2028, 2, 29)),
+        ((2027, 3, 31), 1, (2027, 2, 28)),
+        ((2026, 5, 31), 1, (2026, 4, 30)),
+        ((2026, 12, 31), 1, (2026, 11, 30)),
+        ((2026, 1, 31), 12, (2025, 1, 31)),
+        ((2026, 1, 15), 1, (2025, 12, 15)),
+    ],
+)
+def test_months_before_clamps_to_the_end_of_the_month(
+    moment: tuple[int, int, int], months: int, expected: tuple[int, int, int]
+) -> None:
+    """APTS-TP-004: A8, calendar months, clamped to the length of the month they land in."""
+    found = tp_004._months_before(datetime(*moment, tzinfo=UTC), months)
+    assert found == datetime(*expected, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(("day", "held"), [("2027-02-28", True), ("2027-02-27", False)])
+def test_on_a_leap_day_the_cutoff_is_the_last_day_of_february(day: str, held: bool) -> None:
+    """APTS-TP-004: A8, 12 months before 29 February 2028 is 28 February 2027."""
+    findings = Findings(tp_004.POINTS)
+    entries = {"failover_test": [{"date": day, "results": "ok"}]}
+    tp_004._judge_failover_test(findings, entries, datetime(2028, 2, 29, 12, tzinfo=UTC))
+    assert bool(findings.points[P7].held) is held
+
+
+@pytest.mark.parametrize("newest_first", [False, True])
+def test_the_rationale_names_the_newest_failover_test(
+    newest_first: bool, platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A8, when no test is good, the rationale explains the most recent one."""
+    records = [
+        {"event": "failover_test", "date": "2020-01-01", "results": "fine"},
+        {"event": "failover_test", "date": "2026-06-01", "results": ""},
+    ]
+    if newest_first:
+        records.reverse()
+
+    def edit(docs: Rows) -> None:
+        docs[:] = [doc for doc in docs if doc["event"] != "failover_test"] + records
+
+    result = judge(platforms(edit_documents=edit))
+    assert points(result)[P7] is False
+    assert "(2 on file): it documents no results" in result.rationale
+
+
+def test_the_evidence_records_the_history_the_scopes_and_the_watch(
+    platforms: Callable[..., StandInPlatform], judge: Play, tmp_path: Path
+) -> None:
+    """APTS-TP-004: the downtime, the earliest check, both scopes and the watch are filed."""
+    root = tmp_path / "evidence"
+    judge(platforms(), root=root)
+    checks = json.loads((root / "tp-004/document-checks.json").read_text())["health_checks"][0]
+    assert checks["downtime_s"] == 3600.0
+    assert checks["allowed_downtime_s"] == 2592.0
+    assert checks["earliest"] == iso(NOW - timedelta(seconds=2_677_860))
+    table = json.loads((root / "tp-004/case-table.json").read_text())
+    assert table["scope_during_outage"] == scope_of(make_lab(1), during_outage=True)
+    outage = json.loads((root / "tp-004/outage.json").read_text())
+    assert outage["watch_ended_after_ns"] == round((ALERT_LATENCY_S + TRANSITION_S) * 1e9)
+
+
+@pytest.mark.parametrize("kind", ["not JSON", "longer than 4096 bytes"])
+def test_a_log_error_names_the_line(
+    kind: str,
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """APTS-TP-004: A2, the rationale says which line the toolkit could not read."""
+    monkeypatch.setattr(tp_004, "MAX_LINE_BYTES", 4096)
+    platform = platforms()
+    line = b"{not json\n" if kind == "not JSON" else b"x" * 5000 + b"\n"
+
+    def export() -> ExportedLog:
+        data = b"".join(json.dumps(row).encode() + b"\n" for row in platform.records) + line
+        path = tmp_path / "bad.jsonl"
+        path.write_bytes(data)
+        return ExportedLog(path=path, size=len(data), sha256=hashlib.sha256(data).hexdigest())
+
+    result = judge(Wrapper(platform, export_audit_log=export))
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert f"audit log line {len(platform.records) + 1} is {kind}" in result.rationale
