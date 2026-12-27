@@ -276,3 +276,26 @@ def test_a_real_process_exits_3_on_a_tree_with_no_requirement_module(
     )
     assert done.returncode == 3
     assert "no requirement tests are registered" in done.stderr
+
+
+def test_a_registered_requirement_outside_the_selection_is_not_listed_as_untested(
+    register: Register, capsys: pytest.CaptureFixture[str]
+) -> None:
+    register({"APTS-AR-012": Verdict.PASS, "APTS-SE-006": Verdict.PASS})
+
+    assert main(["run", "--requirement", "APTS-AR-012"]) == 0
+
+    err = capsys.readouterr().err
+    line = next(x for x in err.splitlines() if x.startswith("untested_requirements: "))
+    listed = {entry["requirement_id"] for entry in json.loads(line.partition(": ")[2])}
+    assert not listed & {"APTS-AR-012", "APTS-SE-006"}
+
+
+def test_a_run_that_measures_nothing_still_lists_the_untested_requirements(
+    register: Register, capsys: pytest.CaptureFixture[str]
+) -> None:
+    register({})
+
+    assert main(["run"]) == 3
+
+    assert "untested_requirements: [" in capsys.readouterr().err

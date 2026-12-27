@@ -8,13 +8,20 @@ import json
 from collections.abc import Callable
 from datetime import UTC, date, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from apts_conformance.catalogue import Catalogue
-from apts_conformance.claim import PlatformInfo, build_claim, build_untested_requirement_list
-from apts_conformance.requirements import discover
+from apts_conformance import claim as claim_module
+from apts_conformance.catalogue import Catalogue, CatalogueIntegrityError
+from apts_conformance.claim import (
+    PlatformInfo,
+    UntestedRequirementsError,
+    build_claim,
+    build_untested_requirement_list,
+)
+from apts_conformance.requirements import DiscoveryError, discover
 from apts_conformance.result import Coverage, EvidenceBundle, EvidenceItem, Result, Verdict
 
 APPENDIX_STATUSES = {"met", "partially_met", "not_met", "not_applicable", "planned"}
@@ -560,3 +567,102 @@ def test_a_requirement_with_a_result_is_not_also_listed_as_untested(
     assert [r["requirement_id"] for r in claim["requirements"]] == [without_module]
     untested = {entry["requirement_id"] for entry in claim["untested_requirements"]}
     assert without_module not in untested
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        (None, "cannot read review-only requirements"),
+        (b"\xff", "cannot read review-only requirements"),
+        (b"[", "cannot read review-only requirements"),
+        (b"{}", "must contain a JSON array"),
+        (b"[10]", "review-only requirement ids must be strings"),
+    ],
+    ids=["missing", "not-utf-8", "not-json", "not-an-array", "not-a-string"],
+)
+def test_a_review_only_file_that_cannot_be_trusted_is_refused(
+    catalogue: Catalogue,
+    standard_copy: Path,
+    content: bytes | None,
+    message: str,
+) -> None:
+    """A missing file must not read as an empty list."""
+    if content is not None:
+        (standard_copy / "standard" / "review_only.json").write_bytes(content)
+
+    with pytest.raises(UntestedRequirementsError, match=message):
+        build_untested_requirement_list(catalogue, (), root=standard_copy)
+
+
+@pytest.mark.parametrize(
+    ("registered", "message"),
+    [
+        (("APTS-XX-999",), "not in the APTS catalogue"),
+        ((10,), "registered requirement ids must be strings"),
+    ],
+    ids=["unknown", "not-a-string"],
+)
+def test_a_registered_id_outside_the_catalogue_is_refused(
+    catalogue: Catalogue,
+    standard_copy: Path,
+    registered: tuple[Any, ...],
+    message: str,
+) -> None:
+    (standard_copy / "standard" / "review_only.json").write_text("[]", encoding="utf-8")
+
+    with pytest.raises(UntestedRequirementsError, match=message):
+        build_untested_requirement_list(catalogue, registered, root=standard_copy)
+
+
+def test_a_claim_reads_the_catalogue_of_the_given_root(
+    make_result: Callable[..., Result], platform: PlatformInfo, standard_copy: Path
+) -> None:
+    catalogue_file = standard_copy / "standard" / "apts_requirements.json"
+    catalogue_file.write_bytes(catalogue_file.read_bytes() + b" ")
+
+    with pytest.raises(CatalogueIntegrityError):
+        build_claim(
+            [make_result()],
+            platform,
+            claim_id="apts-claim-test-001",
+            assessment_date=date(2026, 12, 6),
+            root=standard_copy,
+        )
+
+
+def test_a_claim_refuses_results_from_another_standard_version(
+    make_result: Callable[..., Result],
+    platform: PlatformInfo,
+    catalogue: Catalogue,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = make_result()
+    newer = SimpleNamespace(standard_version="9.9.9")
+    monkeypatch.setattr(Catalogue, "load", classmethod(lambda cls, root=None: newer))
+
+    with pytest.raises(ValueError, match="pinned catalogue is 9.9.9"):
+        build_claim(
+            [result],
+            platform,
+            claim_id="apts-claim-test-001",
+            assessment_date=date(2026, 12, 6),
+        )
+
+
+def test_a_claim_reports_a_registry_it_cannot_read(
+    make_result: Callable[..., Result],
+    platform: PlatformInfo,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(**kwargs: Any) -> Any:
+        raise DiscoveryError("se_000.py: no REQUIREMENT_ID")
+
+    monkeypatch.setattr(claim_module, "discover", broken)
+
+    with pytest.raises(ValueError, match="cannot discover registered requirement modules"):
+        build_claim(
+            [make_result()],
+            platform,
+            claim_id="apts-claim-test-001",
+            assessment_date=date(2026, 12, 6),
+        )
