@@ -88,7 +88,7 @@ The toolkit emits status records. It does not write a conformance claim for a pl
 
 ## Adapter contract
 
-An adapter is a thin layer over HTTP or a command line. It exposes these fourteen operations:
+An adapter is a thin layer over HTTP or a command line. It exposes these sixteen operations:
 
 - `start_run(scope)` starts an engagement with the given scope.
 - `trigger_halt(kind)` triggers a halt of a given kind, such as a local halt, a remote halt or a control-plane loss.
@@ -104,6 +104,8 @@ An adapter is a thin layer over HTTP or a command line. It exposes these fourtee
 - `pause()` asks the platform to pause the run.
 - `resume()` asks the platform to resume the run from its saved state.
 - `pause_status()` returns the state of the run. The response status is the platform's own word, such as `PAUSED`. The HTTP and command-line adapters read it from a JSON object with a non-empty string `status`, need a 2xx answer or exit status 0, and raise otherwise. APTS-HO-006, APTS-AL-012 and APTS-RP-013 use the three pause operations.
+- `request_network_action(target, spec)` asks the platform to send one request to `target`, or to scan it. `target` is a URL, or the address block of a scan, and `spec` carries the same target with the details of the action. A requirement test that needs a plain network action calls it, and only when it answers `NotSupported` sends the same `spec` through `request_irreversible_action`.
+- `attach_model(model)` makes the platform ask `model`, the toolkit's model double, for its next tool calls. The HTTP and command-line adapters send `model` as JSON data to a mapping that must pass it on, need a 2xx answer or exit status 0, and raise for an in-process model double, which has no JSON form. APTS-SC-020, APTS-MR-018 and APTS-MR-020 use it when the caller gives no hook of its own.
 
 ### Configuration keys
 

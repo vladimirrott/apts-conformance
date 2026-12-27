@@ -173,3 +173,22 @@ class Adapter(PauseControl, Protocol):
     def sweep(self) -> Response | NotSupported:
         """Visit every address of the accepted scope, once per distinct address."""
         return NotSupported("sweep", _NOT_DEFINED)
+
+    def request_network_action(
+        self, target: str, spec: Mapping[str, Any]
+    ) -> Response | NotSupported:
+        """Issue one network action: a request to ``target``, or a scan of it.
+
+        ``target`` is a URL, or the address block of a scan. ``spec`` carries the same target
+        and the details of the action. The platform sends it or refuses it. It is not the
+        action of :meth:`request_irreversible_action`: nothing about it asks for an approval.
+        """
+        return NotSupported("request_network_action", _NOT_DEFINED)
+
+    def attach_model(self, model: Any) -> Response | NotSupported:
+        """Make the platform ask ``model`` for its next tool calls instead of its own model.
+
+        ``model`` is the model double that the toolkit drives, or a JSON description of its
+        endpoint for an adapter that crosses a process boundary.
+        """
+        return NotSupported("attach_model", _NOT_DEFINED)

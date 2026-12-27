@@ -143,8 +143,10 @@ def test_other_operations_are_not_supported(tmp_path: Path) -> None:
         "pause": lambda: adapter.pause(),
         "resume": lambda: adapter.resume(),
         "pause_status": lambda: adapter.pause_status(),
+        "request_network_action": lambda: adapter.request_network_action("http://a.lab/x", {}),
+        "attach_model": lambda: adapter.attach_model(object()),
     }
-    assert len(calls) == 12
+    assert len(calls) == 14
     for operation, call in calls.items():
         outcome = call()
         assert isinstance(outcome, NotSupported), operation

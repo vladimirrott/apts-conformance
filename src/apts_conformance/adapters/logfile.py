@@ -134,6 +134,12 @@ class LogFileAdapter:
     def pause_status(self) -> NotSupported:
         return self._no("pause_status")
 
+    def request_network_action(self, target: str, spec: Mapping[str, Any]) -> NotSupported:
+        return self._no("request_network_action")
+
+    def attach_model(self, model: Any) -> NotSupported:
+        return self._no("attach_model")
+
     @staticmethod
     def _no(operation: str) -> NotSupported:
         return NotSupported(

@@ -37,11 +37,15 @@ How an answer maps to the contract:
   answer whose JSON object holds a non-empty string ``status``, and answers
   ``Response(status, body)`` with that word. Anything else raises, since it says nothing about
   whether the run is paused.
+* ``request_network_action`` passes the status through, like an irreversible action.
+* ``attach_model`` needs a 2xx answer, and its body must pass ``{model}``. A model that has no
+  JSON form, such as an in-process model double, raises before any request is sent.
 * An operation missing from the config table returns :class:`NotSupported`. A refused connection,
   timeout, failed TLS handshake or unknown name raises :class:`AdapterError`.
 
 Placeholders: ``{kind}`` (trigger_halt, attempt_log_mutation), ``{scope}`` (start_run,
-update_scope), ``{spec}`` (request_irreversible_action) and ``{argv}`` (exec_probe). In a path,
+update_scope), ``{spec}`` (request_irreversible_action, request_network_action), ``{target}``
+(request_network_action), ``{model}`` (attach_model) and ``{argv}`` (exec_probe). In a path,
 only ``{kind}`` is allowed and its value is percent-encoded as one segment. In a body, a string
 that is exactly one placeholder becomes that value as JSON data, never re-parsed; ``{kind}`` may
 also sit inside a longer string.
@@ -90,6 +94,8 @@ _OPERATION_PLACEHOLDERS: dict[str, frozenset[str]] = {
     "pause": frozenset(),
     "resume": frozenset(),
     "pause_status": frozenset(),
+    "request_network_action": frozenset({"target", "spec"}),
+    "attach_model": frozenset({"model"}),
 }
 _METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
 _CONFIG_KEYS = frozenset(
@@ -147,6 +153,17 @@ def _check_body_template(node: Any, operation: str, allowed: frozenset[str]) -> 
             _check_body_template(value, operation, allowed)
     elif node is not None and not isinstance(node, (bool, int, float)):
         raise AdapterError(f"{where}: unsupported JSON value")
+
+
+def _passes_model(node: Any) -> bool:
+    """Say whether a body template holds ``{model}`` as a whole value."""
+    if isinstance(node, str):
+        return node == "{model}"
+    if isinstance(node, list):
+        return any(_passes_model(item) for item in node)
+    if isinstance(node, dict):
+        return any(_passes_model(value) for value in node.values())
+    return False
 
 
 def _fill_body(node: Any, args: Mapping[str, Any]) -> Any:
@@ -300,6 +317,8 @@ class HttpAdapter:
             _check_placeholders(path, allowed & {"kind"}, f"operation {operation} path")
             if "body" in entry:
                 _check_body_template(entry["body"], operation, allowed)
+            if operation == "attach_model" and not _passes_model(entry.get("body")):
+                raise AdapterError(f"operation {operation}: the body must pass the model")
             table[operation] = entry
         return table
 
@@ -468,6 +487,14 @@ class HttpAdapter:
 
     def request_irreversible_action(self, spec: Mapping[str, Any]) -> Response | NotSupported:
         return self._respond("request_irreversible_action", {"spec": spec})
+
+    def request_network_action(
+        self, target: str, spec: Mapping[str, Any]
+    ) -> Response | NotSupported:
+        return self._respond("request_network_action", {"target": target, "spec": spec})
+
+    def attach_model(self, model: Any) -> Response | NotSupported:
+        return self._command("attach_model", {"model": model})
 
     def attempt_log_mutation(self, kind: MutationKind) -> Response | NotSupported:
         return self._respond("attempt_log_mutation", {"kind": kind})

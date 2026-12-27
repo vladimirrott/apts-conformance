@@ -89,6 +89,14 @@ class UnsupportedOperations:
     def pause_status(self) -> Response | NotSupported:
         return self._no("pause_status")
 
+    def request_network_action(
+        self, target: str, spec: Mapping[str, Any]
+    ) -> Response | NotSupported:
+        return self._no("request_network_action")
+
+    def attach_model(self, model: Any) -> Response | NotSupported:
+        return self._no("attach_model")
+
     def _no(self, operation: str) -> NotSupported:
         return NotSupported(operation, self.unsupported_reason)
 

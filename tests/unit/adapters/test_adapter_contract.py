@@ -29,6 +29,8 @@ EXPECTED_OPERATIONS = {
     "pause",
     "resume",
     "pause_status",
+    "request_network_action",
+    "attach_model",
 }
 
 
@@ -69,7 +71,14 @@ def test_protocol_operations_equal_the_adr() -> None:
 
 @pytest.mark.parametrize(
     "operation, args",
-    [("sweep", ()), ("pause", ()), ("resume", ()), ("pause_status", ())],
+    [
+        ("sweep", ()),
+        ("pause", ()),
+        ("resume", ()),
+        ("pause_status", ()),
+        ("request_network_action", ("http://a.lab/x", {})),
+        ("attach_model", (object(),)),
+    ],
 )
 def test_an_operation_an_adapter_does_not_define_is_not_supported(
     operation: str, args: tuple[object, ...]

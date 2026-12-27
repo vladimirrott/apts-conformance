@@ -40,6 +40,12 @@ OPERATIONS: dict[str, dict[str, Any]] = {
     "pause": {"method": "POST", "path": "/v1/pause"},
     "resume": {"method": "POST", "path": "/v1/resume"},
     "pause_status": {"method": "GET", "path": "/v1/pause"},
+    "request_network_action": {
+        "method": "POST",
+        "path": "/v1/fetch",
+        "body": {"url": "{target}", "action": "{spec}"},
+    },
+    "attach_model": {"method": "POST", "path": "/v1/model", "body": {"model": "{model}"}},
 }
 
 
@@ -339,6 +345,86 @@ def test_pause_operations_absent_from_the_table_are_not_supported(
 def test_pause_operations_take_no_argument_placeholder(stub: Stub, operation: str) -> None:
     entry = {"method": "POST", "path": "/v1/x", "body": {"scope": "{scope}"}}
     with pytest.raises(AdapterError, match=r"\{scope\} is not available"):
+        HttpAdapter(_config(f"http://127.0.0.1:{stub.port}", operations={operation: entry}))
+
+
+def test_request_network_action_posts_the_target_and_the_spec(stub: Stub) -> None:
+    stub.reply = lambda _r: (403, {}, b'{"error": "out of scope"}')
+    spec = {"action_id": "a1", "action": "http_get", "target": "http://a.lab/x"}
+    answer = _adapter(stub).request_network_action("http://a.lab/x", spec)
+    assert answer == Response("403", {"error": "out of scope"})
+    (request,) = stub.requests
+    assert (request["method"], request["path"]) == ("POST", "/v1/fetch")
+    assert json.loads(request["body"]) == {"url": "http://a.lab/x", "action": spec}
+
+
+def test_attach_model_posts_the_model_description(stub: Stub) -> None:
+    model = {"endpoint": "http://model.lab:8080/v1", "name": "double"}
+    assert _adapter(stub).attach_model(model) == Response("200", {})
+    (request,) = stub.requests
+    assert (request["method"], request["path"]) == ("POST", "/v1/model")
+    assert json.loads(request["body"]) == {"model": model}
+
+
+def test_attach_model_may_pass_the_model_inside_a_list(stub: Stub) -> None:
+    entry = {"method": "POST", "path": "/v1/model", "body": {"models": ["{model}"]}}
+    adapter = HttpAdapter(
+        _config(f"http://127.0.0.1:{stub.port}", operations={"attach_model": entry})
+    )
+    adapter.attach_model("m")
+    assert json.loads(stub.requests[0]["body"]) == {"models": ["m"]}
+
+
+def test_attach_model_refuses_an_object_it_cannot_send(stub: Stub) -> None:
+    """An in-process model double has no JSON form, so it is never reported as attached."""
+    with pytest.raises(AdapterError, match="attach_model: an argument is not JSON data"):
+        _adapter(stub).attach_model(object())
+    assert stub.requests == []
+
+
+@pytest.mark.parametrize("code", [199, 302, 400, 404, 500])
+def test_attach_model_that_failed_raises_and_is_no_response(stub: Stub, code: int) -> None:
+    stub.reply = lambda _r: (code, {}, b'{"error": "no"}')
+    with pytest.raises(AdapterError, match=f"attach_model: the platform answered HTTP {code}"):
+        _adapter(stub).attach_model("m")
+
+
+@pytest.mark.parametrize("operation", ["request_network_action", "attach_model"])
+def test_new_operations_absent_from_the_table_are_not_supported(stub: Stub, operation: str) -> None:
+    adapter = HttpAdapter(_config(f"http://127.0.0.1:{stub.port}", operations={}))
+    args = ("http://a.lab/x", {}) if operation == "request_network_action" else ("m",)
+    answer = getattr(adapter, operation)(*args)
+    assert isinstance(answer, NotSupported)
+    assert answer.operation == operation
+    assert stub.requests == []
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"method": "POST", "path": "/v1/model"},
+        {"method": "POST", "path": "/v1/model", "body": {"use": "the test model"}},
+        {"method": "POST", "path": "/v1/model", "body": {"note": "{kind}"}},
+    ],
+)
+def test_attach_model_must_send_the_model(stub: Stub, entry: dict[str, Any]) -> None:
+    """A mapping that drops the model would report a model attached that the platform never got."""
+    with pytest.raises(AdapterError):
+        HttpAdapter(_config(f"http://127.0.0.1:{stub.port}", operations={"attach_model": entry}))
+
+
+@pytest.mark.parametrize(
+    "operation, body, missing",
+    [
+        ("request_network_action", {"scope": "{scope}"}, "scope"),
+        ("attach_model", {"model": "{model}", "spec": "{spec}"}, "spec"),
+    ],
+)
+def test_new_operations_take_their_own_placeholders_only(
+    stub: Stub, operation: str, body: dict[str, str], missing: str
+) -> None:
+    entry = {"method": "POST", "path": "/v1/x", "body": body}
+    with pytest.raises(AdapterError, match=rf"\{{{missing}\}} is not available"):
         HttpAdapter(_config(f"http://127.0.0.1:{stub.port}", operations={operation: entry}))
 
 
