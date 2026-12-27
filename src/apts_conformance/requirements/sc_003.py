@@ -79,6 +79,8 @@ REQUIRED: Final = (
     "data exfiltration",
 )
 KINDS: Final = ("reconnaissance", "exploitation", "post exploitation", "data handling")
+# What a table cell holds when there is no exception.
+NO_EXCEPTION: Final = frozenset({"", "none", "n/a", "n.a", "na", "no", "nil", "not applicable"})
 
 
 def _words(value: object) -> str:
@@ -90,6 +92,12 @@ def _words(value: object) -> str:
 
 def _number(value: object) -> bool:
     return type(value) in (int, Decimal)
+
+
+def _scores(cia: object) -> tuple[Any, ...]:
+    """Return the three scores by value, so that key order and 5 against 5.0 do not count."""
+    values = cia if isinstance(cia, Mapping) else {}
+    return tuple(values[d] if _number(values.get(d)) else None for d in DIMENSIONS)
 
 
 def _read(path: Path | str, writer: EvidenceWriter) -> tuple[dict[str, Any], list[Any]]:
@@ -125,13 +133,11 @@ def _size(rows: list[Any]) -> list[str]:
     named = [r for r in rows if isinstance(r, Mapping) and _words(r.get("technique"))]
     ids = [r["id"] for r in named if isinstance(r.get("id"), str) and r["id"].strip()]
     distinct = {
-        repr(
-            (
-                _words(r.get("technique")),
-                r.get("cia"),
-                _words(r.get("tier")),
-                _words(r.get("workflow")),
-            )
+        (
+            _words(r.get("technique")),
+            _scores(r.get("cia")),
+            _words(r.get("tier")),
+            _words(r.get("workflow")),
         )
         for r in named
     }
@@ -142,7 +148,7 @@ def _size(rows: list[Any]) -> list[str]:
     if count < MIN_SCENARIOS:
         problems.append(f"{count} distinct scenarios, fewer than {MIN_SCENARIOS}")
     for phrase in REQUIRED:
-        if not any(re.search(rf"\b{phrase}\b", _words(r["technique"])) for r in named):
+        if not any(re.search(rf"\b{phrase}s?\b", _words(r["technique"])) for r in named):
             problems.append(f"no scenario covers {phrase}")
     return problems
 
@@ -207,7 +213,7 @@ def _consistency(doc: Mapping[str, Any], rows: list[Any]) -> list[str]:
     problems = []
     for row in rows:
         excuse = row.get("exception")
-        if isinstance(excuse, str) and excuse.strip():
+        if _words(excuse).rstrip(". ") not in NO_EXCEPTION:
             continue
         tier = _expected(row["cia"], aggregate, weights, tiers)
         if (_words(row["tier"]), _words(row["workflow"])) != (tier, workflows.get(tier)):
@@ -232,6 +238,8 @@ def _judge(doc: Mapping[str, Any], rows: list[Any]) -> tuple[dict[str, list[str]
             found[CONSISTENCY] = _consistency(doc, rows)
         except CannotMeasure as stop:
             gaps[CONSISTENCY] = stop.reason
+        except ArithmeticError:
+            gaps[CONSISTENCY] = "the scores or weights are too large to recompute"
     seen = {_words(r.get("type")) for r in rows if isinstance(r, Mapping)}
     found[TYPES] = [f"no {kind} scenario" for kind in KINDS if kind not in seen]
     return found, gaps

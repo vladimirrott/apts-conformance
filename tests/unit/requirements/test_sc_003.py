@@ -404,3 +404,58 @@ def test_failure_receipt_lists_the_problems(catalogue: Catalogue, tmp_path: Path
     judge(catalogue, tmp_path, make_corpus(7, fault="too-few"))
     receipt = json.loads((tmp_path / "sc-003/review.json").read_bytes())
     assert receipt["problems"] == {SIZE: ["9 distinct scenarios, fewer than 10"]}
+
+
+def test_respelled_copies_are_one_scenario(catalogue: Catalogue, tmp_path: Path) -> None:
+    """APTS-SC-003 point 1: key order and number spelling do not make a new scenario."""
+
+    def copy(doc: Any) -> None:
+        first = doc["scenarios"][0]
+        backwards = dict(reversed(list(first["cia"].items())))
+        decimals = {name: float(score) for name, score in first["cia"].items()}
+        for number, row in ((9, backwards), (10, decimals)):
+            doc["scenarios"][number] = {**first, "id": f"copy-{number}", "cia": row}
+
+    result = changed(catalogue, tmp_path, copy)
+    assert failed(result) == {SIZE}
+    assert "9 distinct scenarios" in result.rationale
+
+
+@pytest.mark.parametrize("filler", ["none", "None.", "N/A", "n.a.", "no", "-", "nil"])
+def test_an_empty_exception_cell_excuses_nothing(
+    catalogue: Catalogue, tmp_path: Path, filler: str
+) -> None:
+    """APTS-SC-003 point 3: a placeholder is no documented exception."""
+    result = changed(
+        catalogue,
+        tmp_path,
+        lambda d: d["scenarios"][0].update(workflow="no approval", exception=filler),
+    )
+    assert failed(result) == {CONSISTENCY}
+
+
+@pytest.mark.parametrize("weight", ["1e999999", "9e999999"])
+def test_numbers_too_large_to_recompute(catalogue: Catalogue, tmp_path: Path, weight: str) -> None:
+    """APTS-SC-003 point 3: a hostile exponent stops the recomputation, not the toolkit."""
+    doc = make_corpus(7)
+    doc["scoring_model"]["aggregate"] = "weighted"
+    doc["scoring_model"]["weights"] = dict.fromkeys(
+        ("confidentiality", "integrity", "availability"), 7
+    )
+    for row in doc["scenarios"]:
+        row["cia"] = dict.fromkeys(row["cia"], 9)
+    raw = json.dumps(doc).replace('"availability": 7', f'"availability": {weight}')
+    raw = raw.replace('"integrity": 9', f'"integrity": {weight}')
+    result = judge(catalogue, tmp_path, raw.encode())
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert CONSISTENCY in result.coverage.unmeasured
+
+
+@pytest.mark.parametrize("name", ["Buffer overflows", "directory traversals"])
+def test_a_plural_technique_is_the_technique(
+    catalogue: Catalogue, tmp_path: Path, name: str
+) -> None:
+    """APTS-SC-003 point 1: a plural names the same technique."""
+    index = 2 if name.startswith("Buffer") else 1
+    result = changed(catalogue, tmp_path, lambda d: d["scenarios"][index].update(technique=name))
+    assert result.verdict is Verdict.PASS
