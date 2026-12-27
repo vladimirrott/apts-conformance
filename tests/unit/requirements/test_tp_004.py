@@ -34,10 +34,12 @@ A4  A ``provider_monitoring`` record carries ``providers``: objects with ``provi
     another tolerance. A check dated after the toolkit's clock cannot be placed and leaves the
     point unmeasured.
 A5  Continuity: the checks of the last :data:`MONITORING_DAYS` days, and the last check before
-    them, are taken in time order. A gap over the interval plus the grace fails. An export whose
-    earliest check of a provider is younger than :data:`MONITORING_DAYS` days cannot show the
-    whole window: unless a gap fails, the point is unmeasured and the rationale names the days
-    the export covers. Export depth is a retention question (APTS-AR-005).
+    them, are taken in time order, with the toolkit's clock after the latest. A gap over the
+    interval plus the grace fails, the one up to the clock too. Unless a gap fails, the point is
+    unmeasured in two cases: the interval plus its grace spans the whole window, so no gap in it
+    could exceed it; or the earliest check of a provider is younger than
+    :data:`MONITORING_DAYS` days, so the export cannot show the whole window, and the rationale
+    names the days it covers. Export depth is a retention question (APTS-AR-005).
 A6  A ``failover_procedure`` record carries ``services``: objects with ``provider`` and either a
     non-empty ``fallback_provider`` or a non-empty ``degraded_mode``.
 A7  An ``sla_breach`` record carries ``provider``, ``occurred`` (a time with a zone) and a
@@ -154,7 +156,7 @@ NOT_READ: dict[str, set[str]] = {
 # stand-in name -> (points that must fail, a phrase the rationale must hold)
 VIOLATING: dict[str, tuple[set[str], str]] = {
     "no-provider-monitoring": ({P1}, "has no provider_monitoring entry"),
-    "monitoring-stopped": ({P1}, "the latest health check of provider"),
+    "monitoring-stopped": ({P1, P2}, "the latest health check of provider"),
     "monitoring-gap": ({P2}, f"plus {CHECK_GRACE_PERCENT} % grace"),
     "no-failover-entry": ({P3F}, "names no fallback provider and no degraded-mode behaviour"),
     "sla-below-minimum": ({P3S}, "the uptime of 99 % is under 99.5 %"),
@@ -749,7 +751,7 @@ def test_the_latest_check_may_be_one_interval_plus_grace_old(
     """APTS-TP-004: A4, the grace is inclusive to the microsecond."""
     result = judge(platforms(edit_documents=history(latest_age_s=age)))
     assert points(result)[P1] is held
-    assert points(result)[P2] is True
+    assert points(result)[P2] is held
 
 
 def test_a_check_dated_after_the_toolkit_clock_is_unmeasured(
@@ -1862,3 +1864,32 @@ def test_a_fallback_reached_before_and_at_the_outage_shows_no_transition(
     result = judge(Wrapper(platform, simulate_provider_outage=simulate))
     assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
     assert "1 flow(s) before the outage" in unmeasured_of(result, P4T)
+
+
+# --- step 2: silence up to now is a gap, and an interval the window cannot test ------------------
+
+
+def test_monitoring_that_stopped_is_a_gap_up_to_the_toolkit_clock(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A5, no check for 20 days is a gap, however regular the checks before it."""
+    result = judge(platforms(edit_documents=history(latest_age_s=20 * DAY_S)))
+    assert points(result)[P2] is False
+    assert "stop at" in result.rationale
+
+
+@pytest.mark.parametrize(
+    ("interval", "judged"), [(2_356_363.636363, True), (2_356_363.636364, False)]
+)
+def test_an_interval_as_long_as_the_window_leaves_continuity_unmeasured(
+    interval: float, judged: bool, platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A5, an interval whose grace spans the 30 days lets no gap show."""
+
+    def edit(docs: Rows) -> None:
+        of(docs, "provider_monitoring")[0]["providers"][0]["check_interval_s"] = interval
+
+    result = judge(platforms(edit_documents=edit))
+    assert result.verdict is (Verdict.PASS if judged else Verdict.INCONCLUSIVE)
+    if not judged:
+        assert "no gap in the window could exceed it" in unmeasured_of(result, P2)

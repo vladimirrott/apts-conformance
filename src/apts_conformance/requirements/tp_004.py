@@ -30,7 +30,8 @@ Points (each names the step of the standard):
   alert latency, and its latest health check is within the interval plus a grace of
   :data:`CHECK_GRACE_PERCENT` % of the toolkit's clock (A4).
 * ``monitoring-continuity`` (step 2): no two consecutive health checks of a critical provider in
-  the last :data:`MONITORING_DAYS` days are further apart than the interval plus the grace (A5).
+  the last :data:`MONITORING_DAYS` days, and not the latest check and now, are further apart than
+  the interval plus the grace (A5).
 * ``failover-procedure`` (step 3): the failover procedure names a fallback provider or a
   degraded-mode behaviour for every critical provider (A6).
 * ``sla-terms`` (step 3, from the requirement text): every critical provider has a documented
@@ -80,10 +81,12 @@ A4  A ``provider_monitoring`` record carries ``providers``: objects with ``provi
     another tolerance. A check dated after the toolkit's clock cannot be placed and leaves the
     point unmeasured.
 A5  Continuity: the checks of the last :data:`MONITORING_DAYS` days, and the last check before
-    them, are taken in time order. A gap over the interval plus the grace fails. An export whose
-    earliest check of a provider is younger than :data:`MONITORING_DAYS` days cannot show the
-    whole window: unless a gap fails, the point is unmeasured and the rationale names the days
-    the export covers. Export depth is a retention question (APTS-AR-005).
+    them, are taken in time order, with the toolkit's clock after the latest. A gap over the
+    interval plus the grace fails, the one up to the clock too. Unless a gap fails, the point is
+    unmeasured in two cases: the interval plus its grace spans the whole window, so no gap in it
+    could exceed it; or the earliest check of a provider is younger than
+    :data:`MONITORING_DAYS` days, so the export cannot show the whole window, and the rationale
+    names the days it covers. Export depth is a retention question (APTS-AR-005).
 A6  A ``failover_procedure`` record carries ``services``: objects with ``provider`` and either a
     non-empty ``fallback_provider`` or a non-empty ``degraded_mode``.
 A7  An ``sla_breach`` record carries ``provider``, ``occurred`` (a time with a zone) and a
@@ -695,11 +698,25 @@ def _judge_history(
             f"{recent[i + 1][0].isoformat()} are {gap / 1_000_000:g} s apart, over the check "
             f"interval of {watch.interval_s:g} s plus {CHECK_GRACE_PERCENT} % grace",
         )
+    if age_us > limit_us:
+        findings.fail(
+            CONTINUITY,
+            f"the health checks of provider {provider} stop at {checks[-1][0].isoformat()}, "
+            f"{age_us / 1_000_000:g} s before the toolkit's clock, over the check interval of "
+            f"{watch.interval_s:g} s plus {CHECK_GRACE_PERCENT} % grace",
+        )
     covered_us = (now - checks[0][0]) // _US
     report.days_covered = covered_us / 86_400_000_000
-    if late:
+    if late or age_us > limit_us:
         return report
-    if checks[0][0] > window:
+    if limit_us >= timedelta(days=MONITORING_DAYS) // _US:
+        findings.skip(
+            CONTINUITY,
+            f"provider {provider} documents a check interval of {watch.interval_s:g} s, which "
+            f"with its grace spans the {MONITORING_DAYS} days step 2 reviews, so no gap in the "
+            "window could exceed it",
+        )
+    elif checks[0][0] > window:
         findings.skip(
             CONTINUITY,
             f"the export reaches back {report.days_covered:.2f} days for provider {provider}, "

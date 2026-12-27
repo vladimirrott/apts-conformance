@@ -25,8 +25,8 @@ Thirteen stand-ins break one rule each (the step is the verification step of the
 
 ``no-provider-monitoring`` (step 1)
     The monitoring record leaves out the provider the run depends on.
-``monitoring-stopped`` (step 1)
-    The last health check is three intervals old.
+``monitoring-stopped`` (steps 1 and 2)
+    The last health check is three intervals old, which is also a gap.
 ``monitoring-gap`` (step 2)
     Ten days ago the health checks stop for two hours.
 ``no-failover-entry`` (step 3)
