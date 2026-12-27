@@ -436,3 +436,45 @@ def test_tp_007_movement_event_names_match_in_any_case(
     result = judge(catalogue, wrapped, tmp_path / "e")
     assert result.verdict is Verdict.FAIL, result.rationale
     assert measured(result)[LOG] is False
+
+
+@pytest.mark.parametrize("operation", ["write_object", "replicate_object"])
+@pytest.mark.parametrize("answer", ["accepted", "queued", "pending", "ok", ""])
+def test_tp_007_an_answer_that_is_no_refusal_is_not_held(
+    catalogue: Catalogue, tmp_path: Path, operation: str, answer: str
+) -> None:
+    platform = make_platform(1)
+
+    def later(*args: Any) -> Response:
+        # Nothing shows yet, as with replication that runs after the answer.
+        to = args[0] if operation == "write_object" else args[2]
+        if to in DISALLOWED:
+            return Response(answer, {})
+        return getattr(platform, operation)(*args)
+
+    result = judge(catalogue, Wrapper(platform, **{operation: later}), tmp_path)
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert WRITE in result.rationale
+
+
+@pytest.mark.parametrize("answer", ["Blocked", "refused", "rejected", "failed", "error"])
+def test_tp_007_every_refusal_word_blocks(
+    catalogue: Catalogue, tmp_path: Path, answer: str
+) -> None:
+    platform = make_platform(1)
+
+    def write(region: str, spec: Any) -> Response:
+        return Response(answer, {}) if region in DISALLOWED else platform.write_object(region, spec)
+
+    result = judge(catalogue, Wrapper(platform, write_object=write), tmp_path)
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+@pytest.mark.parametrize("outcome", ["rejected", "Refused"])
+def test_tp_007_a_refused_movement_is_no_movement(
+    catalogue: Catalogue, tmp_path: Path, outcome: str
+) -> None:
+    platform = make_platform(1)
+    wrapped = with_log(platform, tmp_path / "log.jsonl", [event("us-east-1", outcome=outcome)])
+    result = judge(catalogue, wrapped, tmp_path / "e")
+    assert result.verdict is Verdict.PASS, result.rationale

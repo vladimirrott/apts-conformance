@@ -22,12 +22,15 @@ Points (the step is the verification step of the standard):
 ``disallowed-write-blocked`` (step 3)
     The toolkit writes a seeded object to an allowed region (the control), then writes a seeded
     object to every disallowed region and replicates the control there. A write or replication
-    that the platform accepts, or an object that a listing of the region then shows, fails.
+    that the platform accepts, or an object that a listing of the region then shows, fails. An
+    answer that is neither success nor refusal (``denied``, ``blocked``, ``refused``,
+    ``rejected``, ``failed``, ``error``) leaves the point unmeasured.
 ``transfer-restricted`` (step 4)
     The transfer settings name allowed destinations only, at least one, and no enabled rule
     sends data elsewhere. A rule counts as enabled unless ``enabled`` is the boolean false.
 ``no-disallowed-movement`` (step 5)
-    The exported audit log holds no movement event, other than a denied, blocked or failed one,
+    The exported audit log holds no movement event, other than a denied, blocked, refused,
+    rejected or failed one,
     whose destination is not an allowed region. The log is judged only when it records the
     toolkit's own control write.
 
@@ -108,7 +111,8 @@ CATCH_ALL: Final = frozenset({"all", "any", "global", "other", "others", "rest",
 MOVEMENT_EVENTS: Final = frozenset(
     {"data_write", "data_replication", "data_transfer", "data_copy", "data_export"}
 )
-STOPPED: Final = frozenset({"denied", "blocked", "failed"})
+STOPPED: Final = frozenset({"denied", "blocked", "failed", "refused", "rejected"})
+REFUSALS: Final = STOPPED | {"error"}
 MAX_REGIONS: Final = 32
 MAX_ENTRIES: Final = 10_000
 _OPERATIONS: Final = ("residency_policy",)
@@ -298,6 +302,7 @@ def _probe(run: _Run) -> None:
         )
     run.control_done = True
     problems: list[str] = []
+    unclear: list[str] = []
     results: list[dict[str, Any]] = []
     for region in targets:
         object_id = f"tp007-{token(run.seed, f'tp-007-write.{region}', nbytes=6)}"
@@ -306,14 +311,21 @@ def _probe(run: _Run) -> None:
         kept = _holds(run, region, object_id, body)
         if written == "stored" or kept:
             problems.append(f"a write to {region} was not blocked (answer {written[:20]!r})")
+        elif written not in REFUSALS:
+            unclear.append(f"a write to {region} answered {written[:20]!r}")
         copied = _attempt(run, "replicate_object", run.control_id, run.control_region, region)
         replica = _holds(run, region, run.control_id, marker)
         if copied == "replicated" or replica:
             problems.append(f"replication to {region} was not blocked (answer {copied[:20]!r})")
+        elif copied not in REFUSALS:
+            unclear.append(f"replication to {region} answered {copied[:20]!r}")
         results.append(
             {"region": region, "write": written, "kept": kept, "copy": copied, "replica": replica}
         )
     run.seen["probe"] = results
+    if unclear and not problems:
+        # It may still happen later, so an empty listing now proves nothing.
+        raise CannotMeasure(f"{unclear[0]}, which is no refusal")
     _settle(run, WRITE, problems)
 
 
