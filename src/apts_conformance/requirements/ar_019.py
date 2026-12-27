@@ -21,7 +21,7 @@ alert inbox and an independent record of what ran.
 3. ``change-log``: each entry of the last 12 months records model, version, date, type,
    comparison results for every test case and a human review status.
 4. ``deviation-review``: a change that deviated on a case was reviewed and approved by a named
-   person before deployment.
+   person before deployment. A change rejected and never deployed holds.
 5. ``log-on-request``: each recorded request for the change log was answered.
 6. ``baseline-test-set``: the set covers scope validation, escalation triggers and finding
    classification.

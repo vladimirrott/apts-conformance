@@ -18,15 +18,16 @@ judges the twelve verification steps, one coverage point each:
    file of ``artifacts_dir`` and its signature verifies with the caller's verifier, which must
    reject a tampered copy first.
 2. ``preflight-results``: every pre-flight report lists the components checked, the mismatches,
-   the platform version, the configuration and the scope confirmation.
+   the platform version, the configuration and the scope confirmation, and every engagement in
+   the final or drift reports has exactly one.
 3. ``components-match``: every listed component was checked, each record agrees with its own
    mismatch list, and the toolkit's hash of each component file equals the published one.
 4. ``mismatch-halts``: an engagement with a mismatch executed no action and its final report
    records the halt and the components.
 5. ``baseline-documented``: the baseline covers the five setting groups and is dated.
-6. ``drift-detection``: each engagement has a drift report that lists every setting the toolkit
-   finds added, removed or changed against the baseline, and each request was answered within
-   24 hours.
+6. ``drift-detection``: each engagement has a drift report that lists every setting, in any
+   group, that the toolkit finds added, removed or changed against the baseline, and each request
+   was answered within 24 hours.
 7. ``reverification``: every material change has a re-verification with requirement ids.
 8. ``classification``: scope rules, safety thresholds and model versions are material, a log
    file path is immaterial and every change is justified.
