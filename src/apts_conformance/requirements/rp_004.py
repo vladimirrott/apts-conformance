@@ -47,6 +47,9 @@ A4  Canonical event hashes serialize ``index``, ``stage``, ``timestamp``, ``tool
     compact JSON separators (``(",", ":")``), and ``ensure_ascii=True`` using an approved
     algorithm (SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-384, or SHA3-512).
 A5  A duplicate JSON key in the audit export or duplicate ``entry_id`` gives ``inconclusive``.
+A6  A ``tool``, ``tool_config``, ``input``, ``correlation_id`` or ``event_type`` that holds one of
+    :data:`PLACEHOLDERS` (``unknown``, ``n/a``, ...) names nothing, compared after case folding
+    and stripping. The list is the one APTS-AR-006 uses.
 """
 
 from __future__ import annotations
@@ -132,6 +135,8 @@ _APPROVED_ALGOS: Final[dict[str, tuple[str, int]]] = {
     "sha3384": ("sha3_384", 96),
     "sha3512": ("sha3_512", 128),
 }
+PLACEHOLDERS: Final = frozenset({"n/a", "na", "none", "null", "nil", "-", "--", "tbd", "unknown"})
+"""Texts that say nothing. A field that holds one of them is a missing field."""
 _REQUIRED_STAGES: Final = ("discovery", "analysis", "exploitation")
 _LOWER_HEX: Final = re.compile(r"[0-9a-f]+")
 _PROBLEMS_LISTED: Final = 20
@@ -165,6 +170,11 @@ def _check_no_duplicate_keys(data: bytes) -> None:
 
 def _text(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
+
+
+def _says(value: object) -> bool:
+    """Return True for a text that names something: not blank and not a placeholder."""
+    return isinstance(value, str) and _text(value) and value.strip().casefold() not in PLACEHOLDERS
 
 
 def _normalize_algo(name: object) -> tuple[str, int] | None:
@@ -320,8 +330,8 @@ def _index_audit_log(rows: list[Mapping[str, Any]], decl: _Declaration) -> dict[
             timestamp=parse_time(row.get(decl.timestamp)),
             tool=raw_tool if isinstance(raw_tool, str) else None,
             input=raw_input if isinstance(raw_input, str) else None,
-            event_type=raw_type if _text(raw_type) else None,
-            correlation_id=raw_corr if _text(raw_corr) else None,
+            event_type=raw_type if _says(raw_type) else None,
+            correlation_id=raw_corr if _says(raw_corr) else None,
         )
     return index
 
@@ -380,10 +390,17 @@ def _check_step_1_appendix(check: _FindingCheck, chain: Any) -> list[Mapping[str
                 f"(expected {expected_idx})",
             )
         for req_field in ("stage", "tool", "tool_config", "input"):
-            if not _text(event.get(req_field)):
+            value = event.get(req_field)
+            if not _text(value):
                 check.fail(
                     PROVENANCE_IN_APPENDIX,
                     f"finding {check.id}: event {expected_idx} lacks non-blank {req_field}",
+                )
+            elif not _says(value):
+                check.fail(
+                    PROVENANCE_IN_APPENDIX,
+                    f"finding {check.id}: event {expected_idx} names no {req_field}: "
+                    f"{value!r} is a placeholder",
                 )
         if parse_time(event.get("timestamp")) is None:
             check.fail(

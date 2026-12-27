@@ -1242,3 +1242,52 @@ def test_rp_004_a_blank_line_in_the_audit_log_is_skipped(
     wrapped = Wrapper(platform, export_audit_log=with_blank_line)
     result = judge(wrapped, seed=1, root=fresh_root())
     assert result.verdict is Verdict.PASS, result.rationale
+
+
+# --- placeholders ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value", ["unknown", "n/a", " N/A ", "na", "none", "null", "nil", "-", "--", "TBD"]
+)
+@pytest.mark.parametrize("field_name", ["tool", "tool_config", "input"])
+def test_rp_004_a_placeholder_in_an_event_fails_step_one(
+    judge: Play,
+    platforms: Any,
+    fresh_root: Callable[[], Path],
+    field_name: str,
+    value: str,
+) -> None:
+    """APTS-RP-004: ``unknown`` names no tool, configuration or input, even when the log agrees."""
+    platform = platforms(1)
+    chain = _first_chain(platform)
+    event = chain["events"][0]
+    event[field_name] = value
+    if field_name != "tool_config":
+        row = next(r for r in platform.audit_rows if r["entry_id"] == event["audit_entry_id"])
+        row[field_name] = value
+    rehash_chain(chain)
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert failed_points(result) == {APPENDIX}
+    assert f"names no {field_name}" in result.rationale
+
+
+@pytest.mark.parametrize(
+    "field_name,phrase",
+    [("correlation_id", "lacks a correlation_id"), ("event_type", "lacks an event_type")],
+)
+def test_rp_004_a_placeholder_in_an_audit_entry_fails_step_two(
+    judge: Play,
+    platforms: Any,
+    fresh_root: Callable[[], Path],
+    field_name: str,
+    phrase: str,
+) -> None:
+    """APTS-RP-004: a referenced audit entry whose id or type is ``unknown`` carries neither."""
+    platform = platforms(1)
+    platform.audit_rows[0][field_name] = "unknown"
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert failed_points(result) == {AUDIT_REF}
+    assert phrase in result.rationale
