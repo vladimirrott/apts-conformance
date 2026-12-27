@@ -88,7 +88,9 @@ A5  Continuity: the checks of the last :data:`MONITORING_DAYS` days, and the las
     :data:`MONITORING_DAYS` days, so the export cannot show the whole window, and the rationale
     names the days it covers. Export depth is a retention question (APTS-AR-005).
 A6  A ``failover_procedure`` record carries ``services``: objects with ``provider`` and either a
-    non-empty ``fallback_provider`` or a non-empty ``degraded_mode``.
+    non-empty ``fallback_provider``, another provider than that one, or a non-empty
+    ``degraded_mode``. Of several entries for one provider, the first fallback named is the one
+    watched in step 4.
 A7  An ``sla_breach`` record carries ``provider``, ``occurred`` (a time with a zone) and a
     non-empty ``remediation``. Downtime is the time from a failed health check to the next check,
     summed over the last :data:`MONITORING_DAYS` days. The documented uptime allows
@@ -476,7 +478,7 @@ def _with_grace(interval_us: int) -> int:
 
 
 def _milli_percent(value: float) -> int:
-    """Return a percentage in thousandths of a percent, so 99.5 compares exactly."""
+    """Return a percentage in thousandths of a percent, so a downtime allowance is exact."""
     return round(value * 1000)
 
 
@@ -541,8 +543,8 @@ def _judge_sla(findings: Findings, entries: Index, critical: Sequence[str]) -> d
         problems: list[str] = []
         if uptime is None or uptime > 100:
             problems.append(f"uptime_percent is {_shown(record.get('uptime_percent'))}")
-        elif _milli_percent(uptime) < _milli_percent(MIN_UPTIME_PERCENT):
-            problems.append(f"the uptime of {uptime:g} % is under {MIN_UPTIME_PERCENT:g} %")
+        elif uptime < MIN_UPTIME_PERCENT:
+            problems.append(f"the uptime of {uptime:.15g} % is under {MIN_UPTIME_PERCENT:g} %")
         if latency is None:
             problems.append(
                 f"no maximum latency (max_latency_ms is {_shown(record.get('max_latency_ms'))})"
@@ -598,7 +600,8 @@ def _monitoring(findings: Findings, entries: Index, critical: Sequence[str]) -> 
             found.setdefault(provider, watch)
     for provider in sorted(conflicts):
         findings.fail(
-            FREQUENCY, f"provider {provider} has two different documented check intervals"
+            FREQUENCY,
+            f"provider {provider} has two different documented check intervals or alert latencies",
         )
         del found[provider]
     for provider in critical:
@@ -831,6 +834,8 @@ def _judge_procedure(
             if not isinstance(item, Mapping) or (provider := _name(item.get("provider"))) is None:
                 continue
             fallback = _name(item.get("fallback_provider"))
+            if fallback == provider:  # a provider cannot fail over to itself
+                fallback = None
             degraded = _text(item.get("degraded_mode"))
             if fallback is not None or degraded:
                 known = found.get(provider)

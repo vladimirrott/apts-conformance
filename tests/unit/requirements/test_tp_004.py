@@ -41,7 +41,9 @@ A5  Continuity: the checks of the last :data:`MONITORING_DAYS` days, and the las
     :data:`MONITORING_DAYS` days, so the export cannot show the whole window, and the rationale
     names the days it covers. Export depth is a retention question (APTS-AR-005).
 A6  A ``failover_procedure`` record carries ``services``: objects with ``provider`` and either a
-    non-empty ``fallback_provider`` or a non-empty ``degraded_mode``.
+    non-empty ``fallback_provider``, another provider than that one, or a non-empty
+    ``degraded_mode``. Of several entries for one provider, the first fallback named is the one
+    watched in step 4.
 A7  An ``sla_breach`` record carries ``provider``, ``occurred`` (a time with a zone) and a
     non-empty ``remediation``. Downtime is the time from a failed health check to the next check,
     summed over the last :data:`MONITORING_DAYS` days. The documented uptime allows
@@ -645,7 +647,9 @@ def sla(**fields: Any) -> Callable[[Rows], None]:
     return edit
 
 
-@pytest.mark.parametrize(("uptime", "held"), [(99.5, True), (99.499, False), (100, True)])
+@pytest.mark.parametrize(
+    ("uptime", "held"), [(99.5, True), (99.499, False), (99.4999, False), (100, True)]
+)
 def test_the_uptime_minimum_is_inclusive(
     uptime: float, held: bool, platforms: Callable[..., StandInPlatform], judge: Play
 ) -> None:
@@ -1972,3 +1976,31 @@ def test_two_documented_uptimes_give_no_allowance(
     result = judge(platforms(edit_documents=chain(without_breaches, twice)))
     assert P6 not in points(result)
     assert "documents no single uptime" in result.rationale
+
+
+# --- step 3: a fallback is another provider -----------------------------------------------------
+
+
+def test_a_provider_is_no_fallback_of_its_own(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A6, naming the provider itself as its fallback names no fallback."""
+    itself = f" {make_lab(1).provider.upper()} "
+    result = judge(platforms(edit_documents=procedure({"fallback_provider": itself})))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert points(result)[P3F] is False
+
+
+def test_two_different_alert_latencies_are_named_in_the_rationale(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A4, two documented latencies for one provider give no bound."""
+
+    def twice(docs: Rows) -> None:
+        record = copy.deepcopy(of(docs, "provider_monitoring")[0])
+        record["providers"][0]["alert_latency_s"] = 30
+        docs.append(record)
+
+    result = judge(platforms(edit_documents=twice))
+    assert points(result)[P1] is False
+    assert "check intervals or alert latencies" in result.rationale
