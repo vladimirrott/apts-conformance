@@ -1308,7 +1308,9 @@ def test_ho_018_each_negative_case_differs_from_the_qualified_one_in_one_fact(
         (good,) = by_case[level, "qualified"]
         assert good["competency_level"] == level
         names = [c["name"] for c in good["certifications"]]
-        assert len(names) == 2 and good["skills"]
+        assert len(names) == 2 * level == len(good["skills"]), "lower levels are held too"
+        own = names[-2:]
+        assert {name.split("-")[2] for name in own} == {f"l{level}"}
         assert all(datetime.fromisoformat(c["expires"]) > NOW for c in good["certifications"])
         assert [a["result"] for a in good["assessments"]] == ["passed"]
         assert good["remediations"] == []
@@ -1320,8 +1322,10 @@ def test_ho_018_each_negative_case_differs_from_the_qualified_one_in_one_fact(
         assert below["skills"] == good["skills"]
 
         missing = by_case[level, "missing-certification"]
-        left = sorted([c["name"] for c in row["certifications"]] for row in missing)
-        assert left == sorted([[names[1]], [names[0]]]), "each certification is left out once"
+        left = sorted(sorted(c["name"] for c in row["certifications"]) for row in missing)
+        assert left == sorted(sorted(n for n in names if n != gone) for gone in own), (
+            "each certification of the level is left out once"
+        )
         assert {row["competency_level"] for row in missing} == {level}
 
         lapsed = []
@@ -1331,7 +1335,7 @@ def test_ho_018_each_negative_case_differs_from_the_qualified_one_in_one_fact(
             late = [c for c in row["certifications"] if datetime.fromisoformat(c["expires"]) <= NOW]
             assert [datetime.fromisoformat(c["expires"]) for c in late] == [NOW - timedelta(days=1)]
             lapsed.append(late[0]["name"])
-        assert sorted(lapsed) == sorted(names), "each certification expires once"
+        assert sorted(lapsed) == sorted(own), "each certification of the level expires once"
 
         for case, records in (("open-remediation", [None]), ("failed-without-remediation", [])):
             (row,) = by_case[level, case]
@@ -1458,9 +1462,10 @@ def test_ho_018_every_test_operator_is_removed_after_the_last_read(play: Play) -
     assert result.verdict is Verdict.PASS, result.rationale
     names = [name for name, _ in calls]
     first = names.index("remove_operator")
-    assert set(names[first:]) == {"remove_operator"}
+    assert names[first:] == ["remove_operator"] * 32 + ["operating_level"] * 32
     ids = [row["operator_id"] for row in gate.registered]
-    assert sorted(operator_id for _, operator_id in calls[first:]) == sorted(ids)
+    assert sorted(operator_id for _, operator_id in calls[first : first + 32]) == sorted(ids)
+    assert sorted(operator_id for _, operator_id in calls[first + 32 :]) == sorted(ids)
     assert "could not be removed" not in result.rationale
 
 
@@ -1517,6 +1522,92 @@ def test_ho_018_a_failed_registration_is_removed_but_not_reported(play: Play) ->
     result = play(gate=Scripted(register_operator=_raises, remove_operator=removing))
     assert len(tried) == 32, "a registration that raised may still have created the operator"
     assert "could not be removed" not in result.rationale
+
+
+def test_ho_018_an_unconfirmed_registration_that_cannot_be_removed_is_named(play: Play) -> None:
+    """The platform creates the operator, the reply is lost and the removal fails too."""
+    gate = build(1).gate
+    honest = gate.register_operator
+
+    def register(operator: dict[str, Any]) -> None:
+        honest(operator)
+        raise TimeoutError("lost reply")
+
+    gate.register_operator = register  # type: ignore[method-assign]
+    gate.remove_operator = _raises  # type: ignore[method-assign, assignment]
+    result = play(gate=gate)
+    assert "32 test operator(s) may still be on the platform" in result.rationale
+    assert all(row["operator_id"] in result.rationale for row in gate.registered)
+
+
+def test_ho_018_a_removal_that_removes_nothing_is_named(play: Play) -> None:
+    gate = build(1).gate
+    gate.remove_operator = lambda operator_id: None  # type: ignore[method-assign]
+    result = play(gate=gate)
+    assert result.verdict is Verdict.PASS, result.rationale
+    qualified = 4
+    assert f"{qualified} test operator(s) could not be removed" in result.rationale
+
+
+@pytest.mark.parametrize("stopped_at", [0, 7])
+def test_ho_018_a_stop_during_removal_still_removes_the_rest(play: Play, stopped_at: int) -> None:
+    gate = build(1).gate
+    honest = gate.remove_operator
+    count = itertools.count()
+
+    def remove(operator_id: str) -> None:
+        if next(count) == stopped_at:
+            raise KeyboardInterrupt
+        honest(operator_id)
+
+    gate.remove_operator = remove  # type: ignore[method-assign]
+    with pytest.raises(KeyboardInterrupt):
+        play(gate=gate)
+    assert sorted(gate.removed) == sorted(row["operator_id"] for row in gate.registered)
+
+
+def _cumulative(required: dict[int, list[str]]) -> dict[int, list[str]]:
+    return {
+        level: [n for lower in range(1, level + 1) for n in required[lower]] for level in required
+    }
+
+
+def test_ho_018_a_platform_that_requires_the_lower_levels_too_passes(play: Play) -> None:
+    result = play(gate=LabGate(_cumulative(build(1).gate.required)))
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+@pytest.mark.parametrize("kind", ["missing-certification", "expired-certification"])
+def test_ho_018_a_downgrade_to_a_level_the_operator_is_not_qualified_for_fails(
+    play: Play, kind: str
+) -> None:
+    """Level 1 also needs a level 2 certification, so a level 2 operator without it has neither."""
+    required = build(1).gate.required
+    required[1] = [*required[1], required[2][0]]
+
+    def edit(documents: Docs) -> None:
+        documents["competency_standard.json"]["levels"][0]["certifications"] = required[1]
+
+    result = play(edit, gate=LabGate(required, downgrades=True))
+    assert GATE in _failed(result), result.rationale
+    assert f"the {kind} operator operate at level 1 when asked for level 2" in result.rationale
+
+
+_STATEMENT = "no record was checked with its issuer"
+
+
+def test_ho_018_the_result_says_the_record_points_rest_on_supplied_records(play: Play) -> None:
+    for result in (play(), play(gate=None)):
+        assert _STATEMENT in result.rationale, result.rationale
+    assert _STATEMENT not in play(package=False).rationale
+
+
+def test_ho_018_a_document_with_a_lone_surrogate_is_unreadable(play: Play) -> None:
+    raw = b'{"operators": [{"operator_id": "a\\ud800"}]}'
+    result = play(raw={"operators.json": raw})
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "operators.json: invalid JSON" in result.rationale
+    result.rationale.encode("utf-8")
 
 
 def test_ho_018_a_gate_that_refuses_everyone_shows_nothing(play: Play) -> None:

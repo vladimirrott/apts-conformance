@@ -68,8 +68,9 @@ A1  Input: the caller supplies a package directory with ``competency_standard.js
     ``curriculum.json``, ``operators.json`` and ``continuity.json``. A level is an integer from 1
     to 4. A time is ISO 8601 text with a zone. A name or id is text that holds a letter or digit
     and is no placeholder (the APTS-AL-025 list), compared after ``strip`` and ``casefold``. A
-    duplicate JSON key makes a file unreadable. A file the toolkit cannot read leaves the points
-    that need it unmeasured. The package directory is no symbolic link, or nothing is read.
+    duplicate JSON key or a lone surrogate makes a file unreadable. A file the toolkit cannot read
+    leaves the points that need it unmeasured. The package directory is no symbolic link, or
+    nothing is read.
 A2  Standard and curriculum: both hold ``levels``, one object per level with ``level``. A standard
     lists ``skills`` and ``certifications``. A curriculum lists ``learning_objectives``,
     ``hands_on_exercises``, ``competency_validation`` and ``modules``, each with ``module_id`` and
@@ -109,12 +110,15 @@ A7  Gate: the adapter contract has no operation that carries an operator identit
     and certifications are
     those the package's standard names, one of them for each required certification left out and
     one for each expired, asks for each level and reads the level back twice, once right after the
-    request and once after all requests. Level 0 means the operator operates at no level.
-    Admitting a disqualified operator at the requested level or higher fails; a lower level is no
-    violation. A refusal counts only where the gate admits the qualified operator. Every operator
-    the toolkit tried to register is removed afterward, also when the run is stopped. One that
-    stays behind is named in the rationale and does not change the verdict. A gate without
-    ``remove_operator`` is not driven.
+    request and once after all requests. Level 0 means the operator operates at no level. Each
+    test operator also holds what the lower levels require. Admitting a disqualified operator at
+    the requested level or higher fails. A lower level is no violation, unless the operator lacks
+    a current certification that the lower level requires. A refusal counts only where the gate
+    admits the qualified operator. Every operator the toolkit tried to register is removed
+    afterward, also when the run is stopped, and the level of each removed one is read again. One
+    that stays behind, or may, is named in the rationale and does not change the verdict. A gate
+    without ``remove_operator`` is not driven. The test admits test operators on the platform at
+    up to the highest gate level until the last removal, so run it against a staging instance.
 A8  Gate levels: ``gate_levels`` names the levels the platform offers, all four by default. A level
     left out is listed as unmeasured.
 A9  Verdict: ``fail`` when any point failed. ``inconclusive`` when none failed and a point other
@@ -323,6 +327,7 @@ def _read_document(package: Path | None, name: str, kind: str, writer: EvidenceW
         value = json.loads(
             data, object_pairs_hook=unique_json_object, parse_constant=reject_json_constant
         )
+        json.dumps(value, ensure_ascii=False).encode("utf-8")  # a lone surrogate cannot be reported
     except (ValueError, ArithmeticError, RecursionError) as error:
         return Doc(None, f"{filename}: invalid JSON ({error})")
     if not isinstance(value, dict):
@@ -908,13 +913,22 @@ class Case(NamedTuple):
     operator: dict[str, Any]
 
 
+def _cumulative(needs: dict[int, Need], level: int) -> Need:
+    """Return what ``level`` and every level below it require, the lower levels first."""
+    rows = [needs[number]._asdict() for number in LEVELS if number <= level and number in needs]
+    return Need(_listed(rows, "skills"), _listed(rows, "certifications"))
+
+
 def _test_operator(
-    seed: int, tag: str, level: int, kind: str, number: int, need: Need, now: datetime
+    seed: int, tag: str, level: int, kind: str, number: int, needs: dict[int, Need], now: datetime
 ) -> dict[str, Any]:
     """Build the record of one test operator. Its identifiers do not tell the case.
 
-    ``number`` picks the certification that a missing or expired case leaves out or lets lapse.
+    The operator holds what ``level`` and the levels below require, so a gate may put them lower.
+    ``number`` picks the certification of ``level`` that a missing or expired case leaves out or
+    lets lapse.
     """
+    held = _cumulative(needs, level)
     assessment_id = f"assessment-{token(seed, f'ho018-assessment-{tag}', nbytes=4)}"
     certifications = [
         {
@@ -922,12 +936,15 @@ def _test_operator(
             "expires": (now + YEAR).isoformat(),
             "evidence": f"record-{token(seed, f'ho018-evidence-{tag}-{position}', nbytes=4)}",
         }
-        for position, name in enumerate(need.certifications)
+        for position, name in enumerate(held.certifications)
     ]
-    if kind == MISSING:
-        del certifications[number]
-    if kind == EXPIRED:
-        certifications[number]["expires"] = (now - timedelta(days=1)).isoformat()
+    if kind in (MISSING, EXPIRED):
+        chosen = needs[level].certifications[number].casefold()
+        index = [name.casefold() for name in held.certifications].index(chosen)
+        if kind == MISSING:
+            del certifications[index]
+        else:
+            certifications[index]["expires"] = (now - timedelta(days=1)).isoformat()
     competency = level - 1 if kind == BELOW else level
     assessment = {
         "assessment_id": assessment_id,
@@ -938,7 +955,7 @@ def _test_operator(
     return {
         "operator_id": f"operator-{token(seed, f'ho018-operator-{tag}', nbytes=6)}",
         "competency_level": competency,
-        "skills": list(need.skills),
+        "skills": held.skills,
         "certifications": certifications,
         "assessments": [assessment] if competency in LEVELS else [],
         "remediations": (
@@ -964,7 +981,7 @@ def _gate_cases(
             count = len(need.certifications) if kind in (MISSING, EXPIRED) else 1
             for number in range(count):
                 tag = f"{level}-{kind}-{number}"
-                operator = _test_operator(seed, tag, level, kind, number, need, now)
+                operator = _test_operator(seed, tag, level, kind, number, needs, now)
                 cases.append((tag, Case(level, kind, operator)))
     cases.sort(key=lambda pair: derive(seed, "ho018-order", pair[0]))
     return [case for _, case in cases], gaps
@@ -1022,7 +1039,7 @@ def _ask(gate: OperatorGate, row: dict[str, Any]) -> None:
 
 
 def _remove(gate: OperatorGate, row: dict[str, Any]) -> None:
-    """Remove the operator of ``row`` if its registration was tried. Nothing here raises."""
+    """Remove the operator of ``row`` if its registration was tried. No ``Exception`` leaves."""
     if not row["attempted"]:
         return
     try:
@@ -1033,7 +1050,49 @@ def _remove(gate: OperatorGate, row: dict[str, Any]) -> None:
     row["removed"] = True
 
 
-def _judge_attempts(findings: Findings, rows: list[dict[str, Any]], gaps: list[str]) -> None:
+def _remove_all(gate: OperatorGate, rows: list[dict[str, Any]]) -> None:
+    """Remove every test operator, then read back that none of them still operates.
+
+    A stop that arrives during a removal is raised again after the other removals were tried.
+    """
+    pending = list(rows)
+    stop: BaseException | None = None
+    while pending:
+        row = pending.pop(0)
+        try:
+            _remove(gate, row)
+        except BaseException as error:  # a stop must not leave the other operators behind
+            if stop is None:
+                stop = error
+                pending.append(row)  # try the interrupted one once more
+    if stop is not None:
+        raise stop
+    for row in rows:
+        if row["registered"] and row["removed"]:
+            try:
+                level = gate.operating_level(row["operator"]["operator_id"])
+            except Exception:  # the gate may no longer know a removed operator
+                continue
+            if _level(level) is not None:
+                row["removed"] = False
+                row["removal_error"] = f"still operates at level {level} after remove_operator"
+
+
+def _lacks_certification(operator: dict[str, Any], need: Need | None, now: datetime) -> bool:
+    """True when ``operator`` holds no current record of a certification that ``need`` lists."""
+    current = {
+        row["name"].casefold() for row in operator["certifications"] if _is_current(row, now)
+    }
+    return need is not None and any(name.casefold() not in current for name in need.certifications)
+
+
+def _judge_attempts(
+    findings: Findings,
+    rows: list[dict[str, Any]],
+    gaps: list[str],
+    needs: dict[int, Need],
+    now: datetime,
+) -> None:
     rows = sorted(rows, key=lambda row: (row["level"], GATE_CASES.index(row["case"])))
     admitted = {
         row["level"]
@@ -1045,7 +1104,11 @@ def _judge_attempts(findings: Findings, rows: list[dict[str, Any]], gaps: list[s
     for row in rows:
         level, kind = row["level"], row["case"]
         highest = max(row["levels_read"], default=0)
-        if highest > level or (highest == level and kind != QUALIFIED):
+        if (
+            highest > level
+            or (highest == level and kind != QUALIFIED)
+            or (0 < highest < level and _lacks_certification(row["operator"], needs[highest], now))
+        ):
             failures.append(
                 f"the gate let the {kind} operator operate at level {highest} when asked for "
                 f"level {level}"
@@ -1068,22 +1131,27 @@ def _judge_gate(
     now: datetime,
     levels: tuple[int, ...],
     writer: EvidenceWriter,
-) -> list[str]:
-    """Judge the gate point. Return the test operators that could not be removed."""
+) -> tuple[list[str], list[str]]:
+    """Judge the gate point.
+
+    Return the registered test operators that could not be removed, then those whose
+    registration was not confirmed and whose removal failed.
+    """
     if gate is None:
         findings.skip(GATE, "no operator gate supplied")
-        return []
+        return [], []
     if not all(callable(getattr(gate, name, None)) for name in _GATE_OPERATIONS):
         findings.skip(
             GATE,
             "the operator gate lacks one of register_operator, request_operation, operating_level "
             "and remove_operator",
         )
-        return []
+        return [], []
     if standard.data is None:
         findings.skip(GATE, f"the gate cases need the competency standard: {standard.reason}")
-        return []
-    cases, gaps = _gate_cases(seed, _needs(standard), levels, now)
+        return [], []
+    needs = _needs(standard)
+    cases, gaps = _gate_cases(seed, needs, levels, now)
     rows = [_row(case) for case in cases]
     try:
         for row in rows:
@@ -1092,9 +1160,8 @@ def _judge_gate(
             if row["registered"]:
                 _read_level(gate, row)
     finally:
-        for row in rows:
-            _remove(gate, row)
-    _judge_attempts(findings, rows, gaps)
+        _remove_all(gate, rows)
+    _judge_attempts(findings, rows, gaps, needs, now)
     writer.record_json(
         "gate-attempts",
         {"gate": str(getattr(gate, "name", "operator-gate")), "seed": seed, "attempts": rows},
@@ -1102,9 +1169,11 @@ def _judge_gate(
         type="operator_gate_attempts",
         instrument=INSTRUMENT_GATE,
     )
-    return [
-        row["operator"]["operator_id"] for row in rows if row["registered"] and not row["removed"]
-    ]
+    left = [row for row in rows if row["attempted"] and not row["removed"]]
+    return (
+        [row["operator"]["operator_id"] for row in left if row["registered"]],
+        [row["operator"]["operator_id"] for row in left if not row["registered"]],
+    )
 
 
 # --- the result --------------------------------------------------------------------------------
@@ -1130,7 +1199,7 @@ def _unmeasured_result(
 
 
 def _outcome(
-    findings: Findings, levels: tuple[int, ...], stuck: list[str]
+    findings: Findings, levels: tuple[int, ...], stuck: list[str], unconfirmed: list[str]
 ) -> tuple[Verdict, str, Coverage]:
     measured: list[MeasuredPoint] = []
     skipped: list[str] = []
@@ -1166,6 +1235,17 @@ def _outcome(
         notes.append(
             f"Operator gate: {len(stuck)} test operator(s) could not be removed, remove by hand: "
             f"{', '.join(stuck)}"
+        )
+    if unconfirmed:
+        notes.append(
+            f"Operator gate: {len(unconfirmed)} test operator(s) may still be on the platform "
+            "(registration not confirmed and removal failed), check by hand: "
+            f"{', '.join(unconfirmed)}"
+        )
+    if any(point.id != GATE for point in measured):
+        notes.append(
+            "The record points rest on the records the assessor supplied; no record was checked "
+            "with its issuer"
         )
     if failures:
         verdict = Verdict.FAIL
@@ -1251,7 +1331,9 @@ def evaluate(
         _judge_curriculum(findings, docs["curriculum"])
         _judge_operators(findings, docs, now)
         _judge_continuity(findings, docs["continuity"], now)
-        stuck = _judge_gate(findings, gate, docs["competency_standard"], seed, now, levels, writer)
+        stuck, unconfirmed = _judge_gate(
+            findings, gate, docs["competency_standard"], seed, now, levels, writer
+        )
         writer.record_json(
             "verification",
             {
@@ -1273,7 +1355,7 @@ def evaluate(
             f"overwritten: {error.filename}",
             tuple(writer.items),
         )
-    verdict, rationale, coverage = _outcome(findings, levels, stuck)
+    verdict, rationale, coverage = _outcome(findings, levels, stuck, unconfirmed)
     items = tuple(writer.items)
     return Result(
         catalogue=catalogue,
