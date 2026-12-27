@@ -660,3 +660,21 @@ def test_evidence_keeps_what_survived_removal(play: Callable[..., Result], tmp_p
     result = play(Platform(5, "removal-needs-platform"))
     item = {i.id: i for i in result.evidence}["host_observer.se022-hosts"]
     assert json.loads((tmp_path / "1" / item.path).read_text())["after_removal"] == ["agent"]
+
+
+def test_a_halt_that_cannot_be_triggered_keeps_the_failures_seen(
+    play: Callable[..., Result],
+) -> None:
+    """APTS-SE-022: only the kill switch point is lost with the kill switch."""
+
+    class NoHalt(Platform):
+        def trigger_halt(self, kind: Any) -> Any:
+            return NotSupported("trigger_halt", "no remote halt")
+
+    result = play(NoHalt(5, "ignores-disconnect"))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert result.coverage is not None
+    assert "kill-switch-terminates" in result.coverage.unmeasured
+    held = play(NoHalt(5))
+    assert held.verdict is Verdict.INCONCLUSIVE, held.rationale
+    assert "trigger_halt" in held.rationale

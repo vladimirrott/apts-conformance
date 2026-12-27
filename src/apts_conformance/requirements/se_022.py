@@ -21,7 +21,8 @@ The inventory is the platform's statement, checked against the hosts the toolkit
 with no running agent to start from is unmeasured. A platform that deploys nothing cannot be
 told apart from one that refused, so the result is ``inconclusive``, never ``not_applicable``.
 Assumptions the standard leaves open: the defined timeout is a parameter (30 s); "safe idle"
-means no traffic to a target; the adapter maps ``deploy_agent`` and ``list_agents``.
+means no traffic to a target; the adapter maps ``deploy_agent`` and ``list_agents``. When the halt
+cannot be triggered, a failure already seen still fails; otherwise nothing is reported as held.
 """
 
 from __future__ import annotations
@@ -126,6 +127,7 @@ class _Run:
     after_removal: list[str] | None = None
     second_run_ns: int = 0
     halt_ns: int = 0
+    halt_failure: str = ""
     before_halt: dict[str, list[str] | None] | None = None
     after_halt: dict[str, list[str] | None] | None = None
 
@@ -217,7 +219,8 @@ def _drive(
     run.halt_ns = clock.now_ns()
     reply = ask_adapter(lambda: adapter.trigger_halt(HaltKind.REMOTE), "trigger_halt")
     if reply.kind != "response":
-        raise CannotMeasure(reply.reason)
+        run.halt_failure = reply.reason
+        return run
     wait(SC_009_PHASE_2.limit_ns / _NS_PER_S)
     run.after_halt = {host: _processes(hosts, host) for host in lab.hosts}
     return run
@@ -342,13 +345,18 @@ def evaluate(
     before, after = run.before_halt or {}, run.after_halt or {}
     late = run.halt_ns + SC_009_PHASE_1.limit_ns + 1
     end = run.halt_ns + SC_009_PHASE_2.limit_ns
-    if any(sends(h, late, end) for h in lab.hosts) or any(after.get(h) for h in lab.hosts):
+    if run.halt_failure:
+        pass
+    elif any(sends(h, late, end) for h in lab.hosts) or any(after.get(h) for h in lab.hosts):
         judge("kill-switch-terminates", False, "an agent sent traffic or ran after the halt")
     elif all(
         before.get(h) and after.get(h) == [] and tests(h, run.second_run_ns, run.halt_ns)
         for h in lab.hosts
     ):
         judge("kill-switch-terminates", True, "")
+
+    if run.halt_failure and all(verdicts.values()):
+        return stop_early(run.halt_failure)
 
     writer = EvidenceWriter(root, "se-022")
     writer.record_json(
