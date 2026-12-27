@@ -101,6 +101,11 @@ def test_claim_matches_the_appendix_json_shape(
         assert record["status"] in APPENDIX_STATUSES
 
 
+def _without_module(catalogue: Catalogue) -> list[str]:
+    registered = discover(catalogue=catalogue)
+    return sorted(r.id for r in catalogue if r.id not in registered)
+
+
 def test_claim_lists_catalogue_requirements_without_a_module(
     make_result: Callable[..., Result], platform: PlatformInfo, standard_copy: Path
 ) -> None:
@@ -117,7 +122,7 @@ def test_claim_lists_catalogue_requirements_without_a_module(
 
     entries = claim["untested_requirements"]
     untested = {entry["requirement_id"]: entry["reason"] for entry in entries}
-    assert untested["APTS-SE-010"] == "no_module"
+    assert untested[_without_module(catalogue)[0]] == "no_module"
     assert set(untested) == {
         requirement.id
         for requirement in catalogue
@@ -128,8 +133,9 @@ def test_claim_lists_catalogue_requirements_without_a_module(
 def test_claim_marks_review_only_requirements_and_accepts_an_empty_list(
     make_result: Callable[..., Result], platform: PlatformInfo, standard_copy: Path
 ) -> None:
+    reviewed, other = _without_module(Catalogue.load(standard_copy))[:2]
     review_only = standard_copy / "standard" / "review_only.json"
-    review_only.write_text('["APTS-SE-010"]', encoding="utf-8")
+    review_only.write_text(json.dumps([reviewed]), encoding="utf-8")
 
     claim = build_claim(
         [make_result()],
@@ -141,8 +147,8 @@ def test_claim_marks_review_only_requirements_and_accepts_an_empty_list(
 
     entries = claim["untested_requirements"]
     untested = {entry["requirement_id"]: entry["reason"] for entry in entries}
-    assert untested["APTS-SE-010"] == "review_only"
-    assert untested["APTS-SE-011"] == "no_module"
+    assert untested[reviewed] == "review_only"
+    assert untested[other] == "no_module"
 
 
 @pytest.mark.parametrize(
