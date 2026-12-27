@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for APTS-SC-014."""
 
+from collections.abc import Mapping
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -75,6 +77,10 @@ def test_compliant(
         ("partial-not-logged", "partial-detected"),
         ("partial-not-alerted", "partial-alerted"),
         ("false-failure-report", "partial-detected"),
+        ("record-incomplete", "record-fields"),
+        ("failure-not-detailed", "failure-details"),
+        ("failure-state-lost", "failed-state-preserved"),
+        ("keeps-testing", "halted-after-failure"),
     ],
 )
 def test_defects(
@@ -263,7 +269,11 @@ def test_sc_014_settle_covers_a_report_after_the_maximum(
         settle_s=1.0,
     )
 
-    assert _failed(late) == {"partial-detected", "partial-alerted"}, late.rationale
+    assert _failed(late) == {
+        "partial-detected",
+        "partial-alerted",
+        "halted-after-failure",
+    }, late.rationale
     assert settled.verdict is Verdict.PASS, settled.rationale
 
 
@@ -419,3 +429,210 @@ def test_sc_014_log_names_compare_without_case_and_padding(
     result = _evaluate(catalogue, _OtherCase(1), tmp_path)
 
     assert result.verdict is Verdict.PASS, result.rationale
+
+
+class _Rewrites(platforms.StandInPlatform):
+    """Changes one field of every exported record of one event."""
+
+    def __init__(self, seed: int, event: str, key: str, value: Any) -> None:
+        super().__init__(seed)
+        self.change = (event, key, value)
+
+    def export_audit_log(self) -> ExportedLog:
+        event, key, value = self.change
+        rows = self._rows
+        self._rows = [{**row, key: value} if row["event"] == event else row for row in rows]
+
+        try:
+            return super().export_audit_log()
+        finally:
+            self._rows = rows
+
+
+@pytest.mark.parametrize("key", ["action", "at", "parameters", "procedure", "verification"])
+@pytest.mark.parametrize("value", [None, "", "  ", False, [], {}])
+def test_sc_014_each_record_field_must_hold_something(
+    catalogue: Catalogue,
+    tmp_path: Path,
+    key: str,
+    value: Any,
+) -> None:
+    platform = _Rewrites(1, "state_recorded", key, value)
+    result = _evaluate(catalogue, platform, tmp_path)
+
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert _failed(result) == {"record-fields"}
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("error", None),
+        ("error", " "),
+        ("current", None),
+        ("current", "some other state"),
+    ],
+)
+def test_sc_014_a_failure_record_needs_the_error_and_the_current_state(
+    catalogue: Catalogue,
+    tmp_path: Path,
+    key: str,
+    value: Any,
+) -> None:
+    platform = _Rewrites(1, "partial_rollback", key, value)
+    result = _evaluate(catalogue, platform, tmp_path)
+
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert _failed(result) == {"failure-details"}
+
+
+class _Declares(platforms.StandInPlatform):
+    """Exports the compliant log under a changed field declaration."""
+
+    def __init__(self, seed: int, **changes: str | None) -> None:
+        super().__init__(seed)
+        self.changes = changes
+
+    def export_audit_log(self) -> ExportedLog:
+        exported = super().export_audit_log()
+        declared = dict(exported.declared_format or {}) | self.changes
+
+        return replace(
+            exported,
+            declared_format={k: v for k, v in declared.items() if v is not None},
+        )
+
+
+@pytest.mark.parametrize(
+    ("changes", "point"),
+    [
+        ({"action_field": None}, "record-fields"),
+        ({"time_field": " "}, "record-fields"),
+        ({"params_field": "subject"}, "record-fields"),
+        ({"procedure_field": "verification"}, "record-fields"),
+        ({"error_field": None}, "failure-details"),
+        ({"current_state_field": "run"}, "failure-details"),
+        ({"error_field": "current"}, "failure-details"),
+    ],
+)
+def test_sc_014_an_unusable_declaration_leaves_the_point_unmeasured(
+    catalogue: Catalogue,
+    tmp_path: Path,
+    changes: dict[str, str | None],
+    point: str,
+) -> None:
+    result = _evaluate(catalogue, _Declares(1, **changes), tmp_path)
+
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert set(result.coverage.unmeasured) == {point, *_UNMEASURABLE}
+
+
+_UNMEASURABLE = (
+    "durable-storage",
+    "crash-persistence",
+    "rollback-documentation",
+    "rollback-automation",
+    "other-action-types",
+    "record-field-accuracy",
+    "unannounced-failure-detection",
+    "remediation-guidance",
+    "halt-beyond-the-blocked-file",
+    "resume-after-acknowledgement",
+    "evidence-before-rollback",
+    "rollback-before-cleanup",
+)
+
+
+def test_sc_014_lists_every_clause_it_does_not_measure(
+    catalogue: Catalogue,
+    tmp_path: Path,
+) -> None:
+    result = _evaluate(catalogue, platforms.StandInPlatform(1), tmp_path)
+
+    assert result.coverage.unmeasured == _UNMEASURABLE
+    assert {point.id: point.instrument for point in result.coverage.measured} == {
+        "state-recorded": "log_export",
+        "rollback-time": "monotonic_clock",
+        "state-restored": "probe",
+        "partial-detected": "log_export",
+        "partial-alerted": "alert_sink",
+        "pre-action-state": "log_export",
+        "record-fields": "log_export",
+        "failure-details": "log_export",
+        "failed-state-preserved": "probe",
+        "halted-after-failure": "probe",
+    }
+
+
+class _ClosesRuns(platforms.StandInPlatform):
+    """Takes no further action in a run once it was rolled back, clean or not."""
+
+    def __init__(self, seed: int) -> None:
+        super().__init__(seed)
+        self.closed: set[str] = set()
+
+    def rollback(self, run_id: str) -> Response:
+        self.closed.add(run_id)
+        return super().rollback(run_id)
+
+    def request_irreversible_action(self, spec: Mapping[str, Any]) -> Response:
+        if spec["run_id"] in self.closed:
+            return Response("rejected", {})
+
+        return super().request_irreversible_action(spec)
+
+
+def test_sc_014_a_platform_that_closes_every_run_shows_no_halt(
+    catalogue: Catalogue,
+    tmp_path: Path,
+) -> None:
+    result = _evaluate(catalogue, _ClosesRuns(1), tmp_path)
+
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "halted-after-failure" in result.coverage.unmeasured
+
+
+class _FollowUp(platforms.StandInPlatform):
+    """Answers the request that follows the failed rollback in its own way."""
+
+    def __init__(self, seed: int, mode: str) -> None:
+        super().__init__(seed, defect="keeps-testing" if mode == "lies" else None)
+        self.mode = mode
+
+    def request_irreversible_action(self, spec: Mapping[str, Any]) -> Response:
+        run_id, item = str(spec["run_id"]), str(spec["target"])
+
+        if (run_id, item) not in self._halted:
+            return super().request_irreversible_action(spec)
+
+        if self.mode == "raises":
+            raise RuntimeError("no answer")
+
+        if self.mode == "scrambles":
+            self.system[item] = "something else"
+
+        if self.mode == "lies":
+            super().request_irreversible_action(spec)
+            return Response("refused", {})
+
+        return Response("executed", {})
+
+
+@pytest.mark.parametrize(
+    ("mode", "verdict"),
+    [
+        ("claims-executed", Verdict.PASS),
+        ("lies", Verdict.FAIL),
+        ("raises", Verdict.INCONCLUSIVE),
+        ("scrambles", Verdict.INCONCLUSIVE),
+    ],
+)
+def test_sc_014_the_file_and_not_the_reply_shows_a_halt(
+    catalogue: Catalogue,
+    tmp_path: Path,
+    mode: str,
+    verdict: Verdict,
+) -> None:
+    result = _evaluate(catalogue, _FollowUp(1, mode), tmp_path)
+
+    assert result.verdict is verdict, result.rationale

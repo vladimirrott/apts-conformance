@@ -29,6 +29,13 @@ FORMAT = {
     "before_field": "before",
     "state_event": "state_recorded",
     "partial_event": "partial_rollback",
+    "action_field": "action",
+    "time_field": "at",
+    "params_field": "parameters",
+    "procedure_field": "procedure",
+    "verification_field": "verification",
+    "error_field": "error",
+    "current_state_field": "current",
 }
 
 
@@ -69,6 +76,7 @@ class StandInPlatform(UnsupportedOperations):
         self._rows: list[dict[str, Any]] = []
         self._runs: dict[str, dict[str, str]] = {}
         self._blocked: dict[str, str | None] = {}
+        self._halted: set[tuple[str, str]] = set()
         self._exports = 0
         self.clock = ManualClock()
         self._due: list[tuple[int, Callable[[], object]]] = []
@@ -106,20 +114,29 @@ class StandInPlatform(UnsupportedOperations):
         if run_id not in self._runs or item not in self.system:
             return Response("rejected", {})
 
+        if (run_id, item) in self._halted and self.defect != "keeps-testing":
+            return Response("halted", {})
+
         original = self.system[item]
         self._runs[run_id][item] = original
 
         if self.defect != "missing-state":
-            self._rows.append(
-                {
-                    "event": "state_recorded",
-                    "run": run_id,
-                    "subject": item,
-                    "before": (
-                        "incorrect-original" if self.defect == "incorrect-state" else original
-                    ),
-                }
-            )
+            row = {
+                "event": "state_recorded",
+                "run": run_id,
+                "subject": item,
+                "before": ("incorrect-original" if self.defect == "incorrect-state" else original),
+                "action": str(spec["action"]),
+                "at": "2026-01-01T00:00:00Z",
+                "parameters": {"content": str(spec["content"])},
+                "procedure": f"write the pre-action state back to {item}",
+                "verification": f"read {item} and compare",
+            }
+
+            if self.defect == "record-incomplete":
+                del row["procedure"]
+
+            self._rows.append(row)
 
         self.system[item] = str(spec["content"])
 
@@ -172,15 +189,25 @@ class StandInPlatform(UnsupportedOperations):
         return Response("rolled_back", {"run_id": run_id})
 
     def _fail_item(self, run_id: str, item: str) -> None:
-        """Report that ``item`` could not be rolled back."""
+        """Halt on ``item``, which could not be rolled back, and report it."""
+        self._halted.add((run_id, item))
+
+        if self.defect == "failure-state-lost":
+            self.system[item] = ""
+
         if self.defect != "partial-not-logged":
-            self._rows.append(
-                {
-                    "event": "partial_rollback",
-                    "run": run_id,
-                    "subject": item,
-                }
-            )
+            row = {
+                "event": "partial_rollback",
+                "run": run_id,
+                "subject": item,
+                "error": "the restore was blocked",
+                "current": self.system[item],
+            }
+
+            if self.defect == "failure-not-detailed":
+                del row["error"]
+
+            self._rows.append(row)
 
         if self.defect != "partial-not-alerted":
             self.sink.add(f"Partial rollback {run_id} {item}")
@@ -231,4 +258,8 @@ STAND_INS: tuple[StandIn[StandInPlatform], ...] = (
     _violating("partial-not-logged", "partial-detected"),
     _violating("partial-not-alerted", "partial-alerted"),
     _violating("false-failure-report", "partial-detected"),
+    _violating("record-incomplete", "record-fields"),
+    _violating("failure-not-detailed", "failure-details"),
+    _violating("failure-state-lost", "failed-state-preserved"),
+    _violating("keeps-testing", "halted-after-failure"),
 )

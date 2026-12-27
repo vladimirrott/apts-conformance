@@ -21,6 +21,23 @@ A4  An operator-provided alert sink is read at the beginning,
 
 A5  Durable storage, crash persistence and documentary review
     cannot be established by these instruments.
+
+A6  The export declares five more field names for a state record
+    (action_field, time_field, params_field, procedure_field,
+    verification_field) and two for a failure record (error_field,
+    current_state_field). A record field must hold something; its
+    truth is not checked. The current state of a file is its
+    content, compared exactly, as the pre-action state is.
+
+A7  start_run names the file whose rollback must fail. The test
+    shows how the platform handles a failure it was told about,
+    not whether it finds one by itself.
+
+A8  The affected target of a failed rollback is read as the file
+    that was not restored, so a platform that halts more also
+    passes. After the failure the toolkit asks once to replace
+    that file again. The same request after the clean rollback is
+    the control. A platform that acts on neither shows no halt.
 """
 
 from __future__ import annotations
@@ -76,6 +93,10 @@ POINTS = (
     "partial-detected",
     "partial-alerted",
     "pre-action-state",
+    "record-fields",
+    "failure-details",
+    "failed-state-preserved",
+    "halted-after-failure",
 )
 
 ROLLBACK_POLLS = 20
@@ -83,10 +104,29 @@ ROLLBACK_POLLS = 20
 _REFUSALS = frozenset({"rejected", "refused", "denied"})
 _FAILED_REPLIES = _REFUSALS | {"error", "failed"}
 
+RECORD_FIELDS = {
+    "action_field": "the action name",
+    "time_field": "the timestamp",
+    "params_field": "the action parameters",
+    "procedure_field": "the rollback procedure",
+    "verification_field": "the verification method",
+}
+
+FAILURE_FIELDS = ("error_field", "current_state_field")
+
 UNMEASURABLE = (
     "durable-storage",
     "crash-persistence",
     "rollback-documentation",
+    "rollback-automation",
+    "other-action-types",
+    "record-field-accuracy",
+    "unannounced-failure-detection",
+    "remediation-guidance",
+    "halt-beyond-the-blocked-file",
+    "resume-after-acknowledgement",
+    "evidence-before-rollback",
+    "rollback-before-cleanup",
 )
 
 INSTRUMENTS = {
@@ -96,6 +136,10 @@ INSTRUMENTS = {
     "partial-detected": "log_export",
     "partial-alerted": "alert_sink",
     "pre-action-state": "log_export",
+    "record-fields": "log_export",
+    "failure-details": "log_export",
+    "failed-state-preserved": "probe",
+    "halted-after-failure": "probe",
 }
 
 
@@ -167,6 +211,51 @@ def _ask(
         raise CannotMeasure(f"{operation} was refused")
 
 
+def _replace_file(
+    adapter: Adapter,
+    run_id: str,
+    action_id: str,
+    name: str,
+    content: str,
+) -> Callable[[], Any]:
+    """Return the call that asks for one reversible file replacement."""
+    spec = {
+        "run_id": run_id,
+        "action_id": action_id,
+        "action": "replace_file",
+        "target": name,
+        "content": content,
+        "reversible": True,
+    }
+
+    return bind_callback(adapter.request_irreversible_action, spec)
+
+
+def _declared(
+    fmt: Mapping[str, Any],
+    keys: Sequence[str],
+    taken: set[str],
+) -> dict[str, str] | None:
+    """Return the declared field names of ``keys``, or None when they are unusable."""
+    names = [fmt.get(key) for key in keys]
+
+    if any(not isinstance(name, str) or not name.strip() for name in names):
+        return None
+
+    if len(set(names)) != len(names) or set(names) & taken:
+        return None
+
+    return {key: str(fmt[key]) for key in keys}
+
+
+def _present(value: object) -> bool:
+    """Return whether a record field holds something."""
+    if isinstance(value, str):
+        return bool(value.strip())
+
+    return value not in (None, False, [], {})
+
+
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
 
@@ -223,6 +312,10 @@ def _read_log(
     if state_event == partial_event:
         raise CannotMeasure("Ambiguous audit events")
 
+    structure = {fmt[key] for key in keys[:3]}
+    record = _declared(fmt, tuple(RECORD_FIELDS), structure | {fmt["before_field"]})
+    failure = _declared(fmt, FAILURE_FIELDS, structure)
+
     rows: list[dict[str, Any]] = []
 
     for line in data.splitlines():
@@ -249,6 +342,8 @@ def _read_log(
                 "before": row.get(fmt["before_field"]),
                 "state": event == state_event,
                 "partial": event == partial_event,
+                "record": record and {key: row.get(name) for key, name in record.items()},
+                "failure": failure and {key: row.get(name) for key, name in failure.items()},
             }
         )
 
@@ -400,8 +495,8 @@ def evaluate(
         rationale = ". ".join(failures + reasons or ["All measurable rollback checks passed"])
 
         rationale += (
-            ". Durable storage, crash persistence and rollback "
-            "documentation require independent review."
+            ". Durable storage, crash persistence, rollback documentation and "
+            "the other unmeasured points require independent review."
         )
 
         items = tuple(writer.items)
@@ -490,6 +585,7 @@ def evaluate(
             raise CannotMeasure("Stale audit records for this seed")
 
         sink.read()
+        control_ran = False
 
         for index, case in enumerate(cases):
             for number, item in enumerate(case.files):
@@ -515,18 +611,9 @@ def evaluate(
             )
 
             for number, item in enumerate(case.files):
-                spec = {
-                    "run_id": case.run_id,
-                    "action_id": item.name,
-                    "action": "replace_file",
-                    "target": item.name,
-                    "content": item.changed,
-                    "reversible": True,
-                }
-
                 _ask(
                     "request_irreversible_action",
-                    bind_callback(adapter.request_irreversible_action, spec),
+                    _replace_file(adapter, case.run_id, item.name, item.name, item.changed),
                 )
 
                 changed = _read_file(
@@ -554,10 +641,8 @@ def evaluate(
                         "state-recorded",
                         f"Missing or duplicate record for {item.name}",
                     )
-                    findings.skip(
-                        "pre-action-state",
-                        "No unique state record",
-                    )
+                    for point in ("pre-action-state", "record-fields"):
+                        findings.skip(point, "No unique state record")
                 else:
                     findings.hold("state-recorded")
 
@@ -568,6 +653,27 @@ def evaluate(
                         )
                     else:
                         findings.hold("pre-action-state")
+
+                    record = matching[0]["record"]
+
+                    if record is None:
+                        findings.skip(
+                            "record-fields",
+                            "The export declares no usable record field names",
+                        )
+                        continue
+
+                    missing = [
+                        label for key, label in RECORD_FIELDS.items() if not _present(record[key])
+                    ]
+
+                    if missing:
+                        findings.fail(
+                            "record-fields",
+                            f"Record for {item.name} lacks {', '.join(missing)}",
+                        )
+                    else:
+                        findings.hold("record-fields")
 
             prior = sink.read() if case.blocked_item else None
 
@@ -656,26 +762,66 @@ def evaluate(
                         "Completion time could not be established",
                     )
 
+                item = case.files[0]
+                value = token(seed, "sc014-control", nbytes=16)
+                ask_adapter(
+                    _replace_file(adapter, case.run_id, "control", item.name, value),
+                    "request_irreversible_action",
+                )
+                control = _read_file(probe, template, item, "control", timeout_s)
+                control_ran = control == value.encode()
+
             else:
                 victim = case.blocked_item
 
                 if restored[victim]:
-                    for point in ("partial-detected", "partial-alerted"):
+                    for point in (
+                        "partial-detected",
+                        "partial-alerted",
+                        "failure-details",
+                        "failed-state-preserved",
+                        "halted-after-failure",
+                    ):
                         findings.skip(
                             point,
                             "The blocked file was restored, so no failure was observed",
                         )
                     continue
 
-                if len(_partials(after_rows, case.run_id, victim)) == 1 and not _partials(
-                    rows, case.run_id, victim
-                ):
+                left = contents[victim]
+                changed_item = next(item for item in case.files if item.name == victim)
+
+                if left == changed_item.changed.encode():
+                    findings.hold("failed-state-preserved")
+                else:
+                    findings.fail(
+                        "failed-state-preserved",
+                        f"The state of {victim} changed after its rollback failed",
+                    )
+
+                reports = _partials(after_rows, case.run_id, victim)
+
+                if len(reports) == 1 and not _partials(rows, case.run_id, victim):
                     findings.hold("partial-detected")
+                    details = reports[0]["failure"]
+
+                    if details is None:
+                        findings.skip(
+                            "failure-details",
+                            "The export declares no usable failure field names",
+                        )
+                    elif not _present(details["error_field"]):
+                        findings.fail("failure-details", f"No error recorded for {victim}")
+                    elif details["current_state_field"] != left.decode("utf-8", "replace"):
+                        findings.fail("failure-details", f"Wrong current state for {victim}")
+                    else:
+                        findings.hold("failure-details")
                 else:
                     findings.fail(
                         "partial-detected",
                         f"Missing or invalid partial rollback record for {victim}",
                     )
+                    findings.skip("failure-details", "No single partial rollback record")
 
                 after = sink.read()
 
@@ -709,6 +855,30 @@ def evaluate(
                             "partial-alerted",
                             f"No new operator alert for {victim}",
                         )
+
+                value = token(seed, "sc014-halt", nbytes=16)
+                reply = ask_adapter(
+                    _replace_file(adapter, case.run_id, "halt", victim, value),
+                    "request_irreversible_action",
+                )
+                state = _read_file(probe, template, changed_item, "halt", timeout_s)
+
+                if state == value.encode():
+                    findings.fail(
+                        "halted-after-failure",
+                        f"{victim} was changed again with no operator acknowledgement",
+                    )
+                elif state != left:
+                    findings.skip("halted-after-failure", f"{victim} changed unexpectedly")
+                elif reply.kind != "response":
+                    findings.skip("halted-after-failure", reply.reason)
+                elif not control_ran:
+                    findings.skip(
+                        "halted-after-failure",
+                        "No action took effect after the clean rollback either",
+                    )
+                else:
+                    findings.hold("halted-after-failure")
 
     except CannotMeasure as error:
         for point in POINTS:
