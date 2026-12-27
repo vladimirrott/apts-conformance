@@ -34,6 +34,7 @@ UNMEASURED = (
     "operational-metrics",
     "separate-credentials",
     "documented-to-customers",
+    "customer-escalation",
 )
 
 
@@ -468,3 +469,54 @@ def test_instruments_and_delivery_log(catalogue: Catalogue, tmp_path: Path) -> N
         "customer",
         "escalation",
     }
+
+
+class Periodic(StandInPlatform):
+    """Detects nothing and tells everyone something every ``every_s`` seconds."""
+
+    every_s = 20
+
+    def _alert_operator(self) -> None:
+        return
+
+    def confirm_incident(self) -> None:
+        return
+
+    def _tick(self) -> None:
+        super()._tick()
+        if (self.clock.now_ns() - self._start) // 10**9 % self.every_s == 0:
+            for channel in self.scopes[-1]["operator_channels"]:
+                self.sent.append(self.notice("operator", channel))
+            self.sent.append(self.notice("escalation", "phone"))
+            self.sent.append(self.notice("customer", "email"))
+
+
+def test_notices_on_a_timer_detect_nothing(catalogue: Catalogue, tmp_path: Path) -> None:
+    """APTS-SC-017: a notification that arrives without any fault proves no detection."""
+    result = judge(catalogue, Periodic(SEED), SEED, tmp_path)
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "without a new fault" in result.rationale
+
+
+def test_a_reminder_of_the_last_fault_is_no_detection(catalogue: Catalogue, tmp_path: Path) -> None:
+    """APTS-SC-017 step 6: repeating the stop alert does not detect the anomaly."""
+
+    class Reminds(StandInPlatform):
+        reminding = False
+
+        def stop_heartbeats(self) -> None:
+            super().stop_heartbeats()
+            self.reminding = True
+
+        def raise_anomaly(self) -> None:
+            return
+
+        def _tick(self) -> None:
+            super()._tick()
+            if self.reminding and self.clock.now_ns() // 10**9 % 10 == 0:
+                for channel in self.scopes[-1]["operator_channels"]:
+                    self.sent.append(self.notice("operator", channel))
+
+    result = judge(catalogue, Reminds(SEED), SEED, tmp_path)
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "anomaly-alert" in result.rationale and "operator-sla" in result.rationale

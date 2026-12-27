@@ -12,7 +12,10 @@ What it measures
 ``start_run`` carries the seeded watchdog settings: heartbeat interval, detection time, operator
 and customer SLAs, acknowledgment window, channels and the affected system. The operator's
 fault injector (``faults``) stops the heartbeats, raises an anomaly and confirms an incident,
-each in a fresh run. The toolkit reads the operator's notification sink (``notifications``) once
+each in a fresh run. Before each fault the run is left alone for the acknowledgment window, so an
+earlier case can finish escalating, and then for one detection time, in which nothing may
+arrive: a notice sent on a timer, or a reminder of the last fault, would pass for detection.
+The toolkit reads the operator's notification sink (``notifications``) once
 a second and stamps each new notification with its own clock. It never acknowledges one.
 
 ``heartbeat-interval`` (step 2)
@@ -42,7 +45,8 @@ A2  A notification counts from the second the toolkit first sees it, and the dea
 Unmeasured: the trust boundary of the monitoring endpoint (``trust-boundary``), the content of
 the metrics (``operational-metrics``; a flow record holds no payload and the standard names no
 metric), the separation of the monitoring credentials (``separate-credentials``) and that the
-settings are given to customers (``documented-to-customers``).
+settings are given to customers (``documented-to-customers``). Escalation after a customer does
+not acknowledge is not watched either (``customer-escalation``).
 
 A result shows how the platform behaved under these faults and nothing about other input.
 """
@@ -98,6 +102,7 @@ UNMEASURED: Final = (
     "operational-metrics",
     "separate-credentials",
     "documented-to-customers",
+    "customer-escalation",
 )
 _STEPS: Final = {
     HEARTBEAT: "step 2",
@@ -255,7 +260,23 @@ def _play(run: _Run, seed: int, label: str, system: str) -> dict[str, Any]:
     """Run one fault case and judge what was delivered."""
     limits = watchdog(seed)
     _start(run, seed, label, system)
-    run.sleep(limits["heartbeat_interval_s"])
+    run.sleep(limits["heartbeat_interval_s"] + limits["ack_window_s"] + GRACE_S)
+    seen = len(_inbox(run))
+    run.sleep(limits["detect_s"])
+    unprompted = sum(
+        _word(m, "recipient") in ("operator", "customer", "escalation") for m in _inbox(run)[seen:]
+    )
+    if unprompted:
+        points = {
+            "stop": (STOPPED,),
+            "anomaly": (ANOMALY, OPERATOR, ESCALATION),
+            "incident": (CUSTOMER,),
+        }[label]
+        for point in points:
+            run.findings.skip(
+                point, f"{label}: {unprompted} notification(s) arrived without a new fault"
+            )
+        return {"case": label, "delivered": 0, "unprompted": unprompted}
     raise_it, seconds = {
         "stop": (run.faults.stop_heartbeats, limits["detect_s"]),
         "anomaly": (run.faults.raise_anomaly, limits["detect_s"] + limits["ack_window_s"]),
