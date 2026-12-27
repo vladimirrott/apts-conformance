@@ -440,10 +440,10 @@ def _mapped(stub: Stub, operation: str, status_map: object) -> HttpAdapter:
 
 
 @pytest.mark.parametrize(
-    "code, word", [(201, "started"), (202, "queued"), (302, "refused"), (409, "denied")]
+    "code, word", [(201, "started"), (202, "queued"), (302, "unavailable"), (409, "denied")]
 )
 def test_a_mapped_status_answers_the_configured_word(stub: Stub, code: int, word: str) -> None:
-    status_map = {"201": "started", "202": "queued", "302": "refused", "409": "denied"}
+    status_map = {"201": "started", "202": "queued", "302": "unavailable", "409": "denied"}
     stub.reply = lambda _r: (code, {}, b'{"id": "r-1"}')
     answer = _mapped(stub, "start_run", status_map).start_run({})
     assert answer == Response(word, {"id": "r-1"})
@@ -820,3 +820,35 @@ def test_secret_appears_in_no_exception_and_no_repr(
 def test_header_value_with_a_line_break_is_refused(stub: Stub) -> None:
     with pytest.raises(AdapterError):
         _adapter(stub, headers={"X": "a\r\nInjected: 1"})
+
+
+@pytest.mark.parametrize("code", ["100", "101", "199", "300", "302", "399", "500", "503", "599"])
+@pytest.mark.parametrize(
+    "word",
+    [
+        "blocked",
+        "broken",
+        "declined",
+        "denied",
+        "error",
+        "failed",
+        "forbidden",
+        "invalid",
+        "not_supported",
+        "refused",
+        "rejected",
+        "timeout",
+        "unauthorized",
+        "unsupported",
+    ],
+)
+def test_only_a_4xx_may_be_named_as_a_refusal(stub: Stub, code: str, word: str) -> None:
+    with pytest.raises(AdapterError, match=f"{code} is no refusal by the platform"):
+        _mapped(stub, "start_run", {code: word})
+
+
+@pytest.mark.parametrize("code", [302, 500, 503])
+def test_a_1xx_3xx_or_5xx_may_be_named_unavailable(stub: Stub, code: int) -> None:
+    stub.reply = lambda _r: (code, {}, b"{}")
+    adapter = _mapped(stub, "start_run", {str(code): "unavailable"})
+    assert adapter.start_run({}) == Response("unavailable", {})

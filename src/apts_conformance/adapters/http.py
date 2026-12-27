@@ -24,9 +24,10 @@ How an answer maps to the contract:
 * An operation entry may hold ``status_map``, which names the word this platform means by each
   status code, such as ``{"201": "started", "403": "rejected"}``. The answer is then
   ``Response(word, body)``. A code the map does not name raises, so it is never read as a
-  success. A code outside 2xx takes only a refusal or failure word. ``export_audit_log``,
-  ``export_config``, ``exec_probe``, ``pause_status``, ``sweep`` and ``attach_model`` take no
-  map, because they read the status for themselves.
+  success. A 4xx code takes only a refusal or failure word. A 1xx, 3xx or 5xx code takes only
+  ``unavailable``: a redirect or a server error does not show that the platform refused.
+  ``export_audit_log``, ``export_config``, ``exec_probe``, ``pause_status``, ``sweep`` and
+  ``attach_model`` take no map, because they read the status for themselves.
 * ``body`` is the parsed JSON object. A 2xx answer whose body is not a JSON object raises. An
   error or redirect answer with another body keeps its text as ``{"text": ...}``.
 * ``exec_probe`` answers ``Response("executed", body)`` only for a 2xx answer whose JSON object
@@ -131,6 +132,9 @@ _FAILURE_WORDS = frozenset(
         "unsupported",
     }
 )
+# The one failure word that no requirement test reads as the platform refusing. Only a 4xx says
+# the platform turned the request down; a 1xx, 3xx or 5xx takes this word and no other.
+_NO_DECISION_WORD = "unavailable"
 _STATUS_CODE = re.compile(r"[1-5][0-9]{2}")
 _CONFIG_KEYS = frozenset(
     {
@@ -215,6 +219,11 @@ def _check_status_map(words: object, operation: str) -> None:
             raise AdapterError(
                 f"{where}: {code} is no success, so it takes only a refusal or failure word "
                 f"from {sorted(_FAILURE_WORDS)}"
+            )
+        if code[0] not in "24" and word != _NO_DECISION_WORD:
+            raise AdapterError(
+                f"{where}: {code} is no refusal by the platform, so it takes only "
+                f"{_NO_DECISION_WORD!r}"
             )
 
 
