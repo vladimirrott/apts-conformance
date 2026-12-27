@@ -48,7 +48,8 @@ A2  The exporter declares, in ``ExportedLog.declared_format`` (a JSON object of 
     of a verification (``hash_field``), the method of a disposal (``method_field``) and the
     authorizing party of a disposal (``authorizer_field``). It also declares the seven event
     names (``created_event``, ``transfer_event``, ``storage_event``, ``archival_event``,
-    ``retained_event``, ``disposal_event``, ``verification_event``). The gap bound
+    ``retained_event``, ``disposal_event``, ``verification_event``), which must all differ. A
+    transfer that carries its own hash is logged as two entries. The gap bound
     ``max_gap_seconds`` is supplied by the operator (whoever runs the test) and never read from
     the platform's export declaration. A missing declaration, missing key, or missing/unusable
     ``max_gap_seconds`` gives ``inconclusive``.
@@ -235,6 +236,11 @@ def _read_declaration(exporter: Any) -> _Declaration:
             + ", ".join(sorted(missing))
             + ": AR-011 needs every field name and every event name to read a custody chain"
         )
+    events = {key: declared[key].strip() for key in _EVENT_KEYS}
+    if len(set(events.values())) != len(events):
+        raise CannotMeasure(
+            "two declared events have the same name, so no record can be told apart"
+        )
     return _Declaration(
         event=declared["event_field"],
         evidence_id=declared["evidence_id_field"],
@@ -244,7 +250,7 @@ def _read_declaration(exporter: Any) -> _Declaration:
         hash=declared["hash_field"],
         method=declared["method_field"],
         authorizer=declared["authorizer_field"],
-        events={key: declared[key] for key in _EVENT_KEYS},
+        events=events,
     )
 
 

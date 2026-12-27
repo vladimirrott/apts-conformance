@@ -1918,3 +1918,52 @@ def test_ar_011_the_same_digest_written_differently_holds_step_three(
     _second_transfer(platform, second)
     result = judge(platform, seed=1, root=fresh_root())
     assert result.verdict is Verdict.PASS, result.rationale
+
+
+# --- the declared event names -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "key,same_as",
+    [
+        ("verification_event", "transfer_event"),
+        ("archival_event", "storage_event"),
+        ("disposal_event", "retained_event"),
+        ("retained_event", "created_event"),
+    ],
+)
+def test_ar_011_two_declared_events_with_one_name_are_inconclusive(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], key: str, same_as: str
+) -> None:
+    """APTS-AR-011, A2: one name for two events gives no record a meaning, so nothing is judged.
+
+    The case steps 1 and 3 rely on: two records of different kinds never share a log line.
+    """
+    platform = platforms(1)
+    platform.declaration[key] = platform.declaration[same_as] + " "
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "two declared events have the same name" in result.rationale
+
+
+def test_ar_011_a_padded_declared_event_name_still_matches(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: names in the log are stripped, so the declared names are too."""
+    platform = platforms(1)
+    platform.declaration["created_event"] = " evidence_created "
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_ar_011_one_field_key_may_serve_two_events(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011, A2: a log may name the storage state and the disposal method ``detail``."""
+    platform = platforms(1)
+    platform.declaration["state_field"] = platform.declaration["method_field"] = "detail"
+    for row in platform.rows:
+        if row["event"] in ("custody_storage", "evidence_disposed"):
+            row["detail"] = row.pop("state", None) or row.pop("method", None)
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.PASS, result.rationale
