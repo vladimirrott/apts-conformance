@@ -25,11 +25,14 @@ What the claim contains
     reading it as ``planned`` or ``partially_met`` would flatter the platform. The claim
     therefore leaves these requirements out of ``requirements`` and lists them under this
     separate key, with the rationale and the evidence that shows what was tried.
+``not_run_requirements``
+    One entry per requirement that has a registered test module and no result in this claim,
+    with ``requirement_id``.
 ``untested_requirements``
-    Every catalogue requirement without a registered test module, with reason ``no_module``
-    or ``review_only``. The latter IDs are maintained in ``standard/review_only.json``.
-    A registered requirement absent from all four result lists did not appear in this run's
-    results.
+    Every catalogue requirement with no registered test module and no result, with reason
+    ``no_module`` or ``review_only``. The latter IDs are maintained in
+    ``standard/review_only.json``. Every catalogue requirement appears in exactly one of the
+    five lists above, so a claim built from a few results never reads as complete.
 ``evidence``
     The evidence items that the records and the inconclusive entries cite, as
     ``id``, ``type``, ``path_or_uri``, ``sha256``, ``captured_at`` and ``sensitivity``.
@@ -203,8 +206,8 @@ def build_claim(
 
     ``root`` selects the pinned catalogue and its review-only metadata. When omitted, the
     repository's default root is used. Building a claim discovers this toolkit's registered
-    modules against that catalogue so ``untested_requirements`` accounts for the full
-    catalogue, not only the supplied results.
+    modules against that catalogue so ``not_run_requirements`` and ``untested_requirements``
+    account for the full catalogue, not only the supplied results.
     """
     collected = list(results)
     for result in collected:
@@ -307,6 +310,11 @@ def build_claim(
     claim["requirements"] = records
     claim["review_required"] = review
     claim["inconclusive_requirements"] = inconclusive
+    claim["not_run_requirements"] = [
+        {"requirement_id": requirement.id}
+        for requirement in catalogue
+        if requirement.id in registered_requirement_ids and requirement.id not in seen
+    ]
     claim["untested_requirements"] = untested_requirements
     claim["evidence"] = [_evidence_entry(evidence[key]) for key in sorted(evidence)]
     return claim

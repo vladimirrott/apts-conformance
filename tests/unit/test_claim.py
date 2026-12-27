@@ -569,6 +569,32 @@ def test_a_requirement_with_a_result_is_not_also_listed_as_untested(
     assert without_module not in untested
 
 
+def test_every_catalogue_requirement_appears_in_exactly_one_list(
+    results: list[Result], platform: PlatformInfo, catalogue: Catalogue
+) -> None:
+    """A registered requirement that did not run must not read as tested."""
+    claim = build_claim(
+        results,
+        platform,
+        claim_id="apts-claim-test-001",
+        assessment_date=date(2026, 12, 6),
+    )
+
+    lists = (
+        "requirements",
+        "review_required",
+        "inconclusive_requirements",
+        "not_run_requirements",
+        "untested_requirements",
+    )
+    listed = [entry["requirement_id"] for name in lists for entry in claim[name]]
+    assert sorted(listed) == sorted(requirement.id for requirement in catalogue)
+    given = {result.requirement_id for result in results}
+    assert {entry["requirement_id"] for entry in claim["not_run_requirements"]} == set(
+        discover(catalogue=catalogue)
+    ) - given
+
+
 @pytest.mark.parametrize(
     ("content", "message"),
     [

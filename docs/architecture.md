@@ -81,6 +81,7 @@ The bundle lists every artifact a test captured: flow captures, exported logs, p
 - `not_applicable` maps to `not_applicable`.
 - `inconclusive` produces no record. The run report lists it in its own section.
 - Every catalogue requirement without a registered module appears under `untested_requirements`, with reason `review_only` when its ID is in `standard/review_only.json` and `no_module` otherwise. The CLI run summary reports the same catalogue-wide list.
+- A requirement with a registered module and no result in the claim appears under `not_run_requirements`, so every catalogue requirement is in exactly one list of the claim.
 - `partially_met` appears only when a human reviewer sets it.
 
 The toolkit emits status records. It does not write a conformance claim for a platform, because the claim's other sections (platform information, claimed tier, attestation) belong to the people who make the claim. The review-only file is a JSON array of catalogue IDs and may be empty; duplicate or unknown IDs invalidate the report. See [ADR 0003](decisions/0003-verdict-vocabulary-and-claim-mapping.md).
