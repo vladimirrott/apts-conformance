@@ -1807,3 +1807,32 @@ def test_ar_011_evidence_items_carry_their_type_path_and_sensitivity(
             "confidential",
         ),
     }
+
+
+# --- a placeholder is no value ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("method", ["none", "n/a", " Unknown ", "-", "tbd"])
+def test_ar_011_a_placeholder_disposal_method_fails_step_five(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], method: str
+) -> None:
+    """APTS-AR-011: ``none`` is no method of secure deletion."""
+    platform = platforms(1, items=1)
+    disposal = next(r for r in platform.rows if r["event"] == "evidence_disposed")
+    disposal["method"] = method
+    result = judge(platform, seed=1, root=fresh_root())
+    assert failed_points(result) == {DISPOSAL}
+    assert "names no method" in result.rationale
+
+
+@pytest.mark.parametrize("state", ["none", "n/a", " Unknown ", "-", "tbd"])
+def test_ar_011_a_placeholder_storage_state_explains_no_gap(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], state: str
+) -> None:
+    """APTS-AR-011: a silence is explained by a recorded state, and ``unknown`` records none."""
+    platform = platforms(1, items=1)
+    stored = next(r for r in platform.rows if r["event"] == "custody_storage")
+    stored["state"] = state
+    result = judge(platform, seed=1, root=fresh_root())
+    assert failed_points(result) == {GAP}
+    assert "records no storage or archival state" in result.rationale

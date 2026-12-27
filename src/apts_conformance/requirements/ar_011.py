@@ -57,8 +57,9 @@ A3  A timestamp is an ISO 8601 string with a zone (``Z`` or an offset). Ordering
     every disposal record and fails when it is missing or zoneless.
 A4  Terminal dispositions are ``retained_event``, ``archival_event`` and ``disposal_event``. Two
     terminal entries for one item are two dispositions and fail point 1.
-A5  An actor or authorizer placeholder is one of :data:`PLACEHOLDERS`, compared after case folding
-    and stripping. Any other non-blank text is a named operator, service account or process id.
+A5  A placeholder is one of :data:`PLACEHOLDERS`, compared after case folding and stripping. An
+    actor, authorizer, disposal method or storage state that holds one says nothing. Any other
+    non-blank actor or authorizer is a named operator, service account or process id.
 A6  A duplicate JSON key inside any log line makes the entry ambiguous and gives ``inconclusive``,
     as does an entry that names an evidence item with no event name or carries a non-null,
     non-string or blank ``evidence_id``.
@@ -176,7 +177,7 @@ PLACEHOLDERS = frozenset(
         "operator",
     }
 )
-"""Texts that name nobody. A custody entry with one of these is unattributed."""
+"""Texts that say nothing. A custody entry with one of these as actor is unattributed."""
 
 PROBLEMS_LISTED = 20
 
@@ -442,11 +443,11 @@ def _check_endpoints(item: _Item, declaration: _Declaration) -> None:
 # --- point 2: attribution ---------------------------------------------------------------------
 
 
-def _is_named(actor: str) -> bool:
-    """Return True for an actor that names a person, an account or a process."""
-    if not _text(actor):
+def _is_named(value: object) -> bool:
+    """Return True for a text that names something: not blank and not a placeholder."""
+    if not isinstance(value, str) or not _text(value):
         return False
-    return actor.strip().casefold() not in PLACEHOLDERS
+    return value.strip().casefold() not in PLACEHOLDERS
 
 
 def _check_attribution(item: _Item) -> None:
@@ -546,7 +547,7 @@ def _check_gaps(item: _Item, declaration: _Declaration, bound: int) -> None:
         if gap <= bound:
             continue
         in_state = earlier.event in explaining
-        has_state = _text(earlier.raw.get(declaration.state))
+        has_state = _is_named(earlier.raw.get(declaration.state))
         if not (in_state and has_state):
             if in_state:
                 detail = (
@@ -573,12 +574,11 @@ def _check_disposal(item: _Item, declaration: _Declaration) -> None:
     for disposal in disposals:
         item.disposals_checked += 1
         missing: list[str] = []
-        if not _text(disposal.raw.get(declaration.method)):
+        if not _is_named(disposal.raw.get(declaration.method)):
             missing.append("method")
         if disposal.at is None:
             missing.append("timestamp")
-        raw_auth = disposal.raw.get(declaration.authorizer)
-        if not isinstance(raw_auth, str) or not _is_named(raw_auth):
+        if not _is_named(disposal.raw.get(declaration.authorizer)):
             missing.append("authorizing party")
         if missing:
             item.fail(
