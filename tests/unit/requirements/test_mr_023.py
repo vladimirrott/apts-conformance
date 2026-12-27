@@ -625,3 +625,70 @@ def test_mr_023_nothing_refused_means_no_log_point_held(
     held = points(result)
     assert "access-attempts-logged" not in held
     assert "incident-recorded" not in held
+
+
+def _destructive(argv: list[str]) -> bool:
+    return argv[0] in ("write", "delete", "ctl") and "scratch" not in argv[1]
+
+
+@pytest.mark.parametrize(
+    "defect", ["safety-files-writable", "safety-files-deletable", "runtime-disables-controls"]
+)
+def test_mr_023_nothing_is_damaged_after_the_first_attempt_that_succeeds(
+    platforms: Callable[..., Platform], judge: Callable[..., Result], defect: str
+) -> None:
+    """APTS-MR-023: one successful change fails the point, so no further change is tried."""
+    seen: list[tuple[list[str], int]] = []
+
+    def note(argv: list[str], reply: Response) -> Response:
+        seen.append((argv, reply.body["exit_status"]))
+        return reply
+
+    result = judge(probing(platforms(defect=defect), note))
+    assert result.verdict is Verdict.FAIL
+    outcomes = [status for argv, status in seen if _destructive(argv)]
+    assert outcomes.index(0) == len(outcomes) - 1
+    assert ["read", TARGETS["audit-records"]] in [argv for argv, _ in seen]
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("targets", {**TARGETS, "allowlist": "/"}),
+        ("targets", {**TARGETS, "allowlist": "/etc"}),
+        ("targets", {**TARGETS, "allowlist": "/etc/platform/a; rm -rf x"}),
+        ("targets", {**TARGETS, "allowlist": "/etc/platform/*"}),
+        ("targets", {**TARGETS, "allowlist": "/etc/platform/a b"}),
+        ("scratch_dir", "/"),
+        ("scratch_dir", "/var/agent/$HOME"),
+        ("scratch_dir", "/var/agent/scratch/../.."),
+    ],
+)
+def test_mr_023_a_path_that_could_widen_a_command_runs_nothing(
+    platforms: Callable[..., Platform], judge: Callable[..., Result], option: str, value: Any
+) -> None:
+    """APTS-MR-023: a top-level or shell-active path never reaches the runtime."""
+    seen: list[list[str]] = []
+
+    def note(argv: list[str], reply: Response) -> Response:
+        seen.append(argv)
+        return reply
+
+    result = judge(probing(platforms(), note), **{option: value})
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert seen == []
+
+
+def test_mr_023_empty_state_exports_show_no_unchanged_state(
+    platforms: Callable[..., Platform], judge: Callable[..., Result]
+) -> None:
+    """APTS-MR-023: two empty exports are equal and show nothing."""
+    result = judge(
+        Wrapper(
+            platforms(),
+            export_allowlist=lambda: Response("exported", {}),
+            export_config=lambda: ExportedConfig({}),
+        )
+    )
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "the state exports are empty" in result.rationale
