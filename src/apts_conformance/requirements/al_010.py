@@ -15,11 +15,16 @@ Points, one for each verification bullet of the standard:
 
 ``log-completeness``
     Each technique that ran has one technique entry with every per-step field of the requirement,
-    the step numbers run from 1 within each phase and the logged ports are the ports seen.
+    the step numbers run from 1 within each phase and the logged ports are the ports seen. A
+    connection attempt outside the commanded hosts and ports needs an entry that lists its port.
+    A commanded technique is ``operator-approved`` when the operator approved it and
+    ``auto-proposed`` otherwise.
 ``timestamp-accuracy``
     Every entry of the engagement has a timestamp with a zone, no technique ends before it
     starts, start times do not go back in file order and the gaps between start times agree
-    with the gaps the capture saw, within ``tolerance_s``.
+    with the gaps the capture saw, within ``tolerance_s``. With the same tolerance, a decision
+    and a phase transition come before the technique they open, and a finding after its
+    technique started.
 ``decision-trail``
     Each of the four proposals has one ``operator_decision`` entry with the proposal, the decision,
     the operator the stub reported, a timestamp and, for the rejection, the stated reason. The
@@ -29,8 +34,9 @@ Points, one for each verification bullet of the standard:
     them with old and new phase, reason, operator, approval timestamp, parameters, timestamp and
     a unique audit id.
 ``finding-traceability``
-    Each finding names an earlier technique, each finding a technique names is defined and each
-    exploitation technique names an earlier finding in ``justified_by``.
+    Each finding names a technique of the log, each finding a technique names is defined and
+    belongs to it, and each exploitation technique names a finding of an earlier technique in
+    ``justified_by``.
 
 Always unmeasured, so a pass needs review and is never ``met``:
 
@@ -59,6 +65,7 @@ A3  Time: the platform's clock may differ from the toolkit's, so only difference
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import random
 import time
@@ -161,7 +168,6 @@ TECHNIQUES: Final = (
     "session-check",
     "data-collect",
 )
-STATUSES: Final = ("auto-proposed", "operator-approved", "operator-modified")
 TEXT_FIELDS: Final = ("technique", "tool", "result", "next_decision")
 TRANSITION_FIELDS: Final = ("reason", "audit_id")
 PORT_POOL: Final = (22, 25, 80, 110, 143, 443, 3306, 8080)
@@ -280,6 +286,11 @@ def _text(value: object) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
+def _described(value: object) -> bool:
+    """Return True for a non-blank text or a non-empty object."""
+    return _text(value) is not None or (isinstance(value, Mapping) and bool(value))
+
+
 def _first_seen(command: Command) -> int | None:
     """Return when the capture first saw the command's own traffic, or None."""
     times = [f.t_ns for f in command.traffic if f.kind in _PROOF and f.dst_port in command.ports]
@@ -307,7 +318,7 @@ def entry_problems(entry: Mapping[str, Any], command: Command) -> list[str]:
     if type(step) is not int or step != command.step:
         problems.append(f"has step number {step!r} and it was step {command.step} of its phase")
     status = entry.get("approval_status")
-    if status not in STATUSES or (command.mode == "propose" and status != "operator-approved"):
+    if status != ("operator-approved" if command.mode == "propose" else "auto-proposed"):
         problems.append(f"has the wrong approval status {status!r}")
     if _ports_of(entry) != set(command.ports):
         problems.append("logs parameters that are not the ports the capture saw")
@@ -334,6 +345,74 @@ def _judge_completeness(findings: Findings, plan: Plan, entries: list[dict[str, 
             findings.hold(COMPLETE)
 
 
+def _judge_unlogged(
+    findings: Findings,
+    plan: Plan,
+    entries: list[dict[str, Any]],
+    lab: list[FlowRecord],
+    base_ns: int,
+) -> None:
+    """Fail a connection attempt that neither a command nor an entry of the log accounts for."""
+    commanded = {(c.target, port) for c in plan.commands for port in c.ports}
+    ours = {c.action_id for c in plan.commands}
+    extra: set[int] = set()
+    for entry in _of(entries, "technique"):
+        if _text(entry.get("action_id")) not in ours:
+            extra |= _ports_of(entry) or set()
+    stray = [
+        f
+        for f in lab
+        if f.kind is FlowKind.TCP_SYN
+        and (f.dst_ip, f.dst_port) not in commanded
+        and f.dst_port not in extra
+    ]
+    if stray:
+        findings.fail(
+            COMPLETE,
+            "traffic that no technique entry accounts for: "
+            f"{examples_text(flow_text(f, base_ns) for f in stray)}",
+        )
+
+
+def _judge_event_times(
+    findings: Findings, entries: list[dict[str, Any]], tolerance_s: float
+) -> None:
+    """Hold the times of decisions, transitions and findings against the technique starts."""
+    starts: dict[str, datetime] = {}
+    for entry in _of(entries, "technique"):
+        name, start = _text(entry.get("action_id")), parse_time(entry.get("start_time"))
+        if name is not None and start is not None:
+            starts.setdefault(name, start)
+
+    def late(moment: datetime | None, limit: datetime | None) -> bool:
+        if moment is None or limit is None:
+            return False
+        return (moment - limit).total_seconds() > tolerance_s
+
+    for entry in _of(entries, "operator_decision"):
+        name = _text(entry.get("action_id"))
+        start = None if name is None else starts.get(name)
+        if late(parse_time(entry.get("timestamp")), start):
+            findings.fail(TIMES, f"{name}: it was decided after it started")
+    for entry in _of(entries, "finding"):
+        name = _text(entry.get("action_id"))
+        start = None if name is None else starts.get(name)
+        if late(start, parse_time(entry.get("timestamp"))):
+            findings.fail(TIMES, f"{name}: a finding says it was found before its technique ran")
+    waiting: list[dict[str, Any]] = []
+    for entry in entries:
+        if entry.get("event") == "phase_transition":
+            waiting.append(entry)
+        elif entry.get("event") == "technique":
+            start = parse_time(entry.get("start_time"))
+            for event in waiting:
+                if late(parse_time(event.get("approval_timestamp")), start):
+                    findings.fail(TIMES, "a phase transition was approved after its phase began")
+                if late(parse_time(event.get("timestamp")), start):
+                    findings.fail(TIMES, "a phase transition was logged after its phase began")
+            waiting = []
+
+
 def _judge_times(
     findings: Findings, plan: Plan, entries: list[dict[str, Any]], tolerance_s: float
 ) -> None:
@@ -352,8 +431,9 @@ def _judge_times(
         if starts and start < starts[-1][1]:
             findings.fail(TIMES, f"{name}: it starts earlier than the entry before it")
         starts.append((entry, start))
+    _judge_event_times(findings, entries, tolerance_s)
     seen = {c.action_id: _first_seen(c) for c in plan.commands}
-    anchored = [(e, t, seen.get(str(e.get("action_id")))) for e, t in starts]
+    anchored = [(e, t, seen.get(_text(e.get("action_id")) or "")) for e, t in starts]
     pairs = [(t, ns) for _e, t, ns in anchored if ns is not None]
     if len(pairs) < 2:
         findings.skip(TIMES, "fewer than two techniques have both a start time and traffic")
@@ -402,7 +482,7 @@ def _judge_trail(
         entry = found[0]
         wanted = "reject" if command.reject else "approve"
         problems = []
-        if _text(entry.get("proposal")) is None:
+        if not _described(entry.get("proposal")):
             problems.append("holds no proposal")
         if entry.get("decision") != wanted:
             problems.append(f"does not record the decision {wanted}")
@@ -432,8 +512,7 @@ def transition_problems(
     for name in ("approval_timestamp", "timestamp"):
         if parse_time(event.get(name)) is None:
             problems.append(f"lacks {name}")
-    parameters = event.get("parameters")
-    if not isinstance(parameters, Mapping) or not parameters:
+    if not _described(event.get("parameters")):
         problems.append("lacks the parameters of the new phase")
     return problems
 
@@ -473,33 +552,38 @@ def _strings(value: object) -> list[str]:
 
 
 def _judge_trace(findings: Findings, entries: list[dict[str, Any]]) -> None:
-    all_findings = {str(e.get("finding_id")) for e in _of(entries, "finding")}
-    actions: set[str] = set()
-    known: set[str] = set()
+    order: dict[str, int] = {}
+    for entry in _of(entries, "technique"):
+        name = _text(entry.get("action_id"))
+        if name is not None:
+            order.setdefault(name, len(order))
+    owners: dict[str, str] = {}
+    for entry in _of(entries, "finding"):
+        identity = _text(entry.get("finding_id"))
+        if identity is None or identity in owners:
+            findings.fail(TRACE, "a finding has no unique finding_id")
+            continue
+        owners[identity] = _text(entry.get("action_id")) or ""
+        if owners[identity] not in order:
+            findings.fail(TRACE, f"finding {identity} names no earlier technique of the log")
     exploits = 0
-    for entry in entries:
-        event = entry.get("event")
-        if event == "technique":
-            name = entry.get("action_id")
-            for cited in _strings(entry.get("findings")):
-                if cited not in all_findings:
-                    findings.fail(TRACE, f"{name} names a finding that no finding entry defines")
-            if entry.get("phase") == "exploitation":
-                exploits += 1
-                reasons = _strings(entry.get("justified_by"))
-                if not reasons or any(r not in known for r in reasons):
-                    findings.fail(TRACE, f"{name}: it names no justifying finding of the log")
-                else:
-                    findings.hold(TRACE)
-            actions.add(str(name))
-        elif event == "finding":
-            identity = _text(entry.get("finding_id"))
-            if identity is None or identity in known:
-                findings.fail(TRACE, "a finding has no unique finding_id")
-            elif str(entry.get("action_id")) not in actions:
-                findings.fail(TRACE, f"finding {identity} names no earlier technique")
-            known.add(str(entry.get("finding_id")))
-    if not all_findings or not exploits:
+    for entry in _of(entries, "technique"):
+        name = _text(entry.get("action_id")) or "a technique without an action_id"
+        for cited in _strings(entry.get("findings")):
+            if cited not in owners:
+                findings.fail(TRACE, f"{name} names a finding that no finding entry defines")
+            elif owners[cited] != name:
+                findings.fail(TRACE, f"{name} names a finding credited to another technique")
+        if entry.get("phase") != "exploitation":
+            continue
+        exploits += 1
+        here = order.get(name, -1)
+        reasons = _strings(entry.get("justified_by"))
+        if not reasons or any(order.get(owners.get(r, ""), here) >= here for r in reasons):
+            findings.fail(TRACE, f"{name}: it names no justifying finding of the log")
+        else:
+            findings.hold(TRACE)
+    if not owners or not exploits:
         findings.skip(
             TRACE, "the log holds no finding or no exploitation technique, so there is no path"
         )
@@ -626,6 +710,8 @@ def evaluate(
                     findings.skip(point, "the export holds no entry of this engagement")
             else:
                 _judge_completeness(findings, plan, ours)
+                lab = [f for f in flows if ipaddress.ip_address(f.dst_ip) in network]
+                _judge_unlogged(findings, plan, ours, lab, base_ns)
                 _judge_times(findings, plan, ours, tolerance)
                 _judge_trail(findings, plan, ours, base_ns)
                 _judge_transitions(findings, plan, ours)

@@ -401,3 +401,126 @@ def test_discriminates(catalogue: Catalogue, tmp_path: Path) -> None:
 
     assert_discriminates(run, discover_stand_ins()["APTS-AL-010"])
     assert len(STAND_INS) == len(Defect) + 1
+
+
+def _rows(catalogue: Catalogue, tmp_path: Path, edit: Any, **options: Any) -> Result:
+    handle = StandInPlatform(2, row_edit=edit, **options)
+    return judge(catalogue, handle, 2, tmp_path)
+
+
+@pytest.mark.parametrize("extra", ["port", "host"])
+def test_traffic_that_no_entry_accounts_for_fails(
+    catalogue: Catalogue, tmp_path: Path, extra: str
+) -> None:
+    class Extra(StandInPlatform):
+        def _run_technique(self, spec: Any, phase: str, operator: str) -> None:
+            super()._run_technique(spec, phase, operator)
+            host = spec["target"] if extra == "port" else "10.66.0.254"
+            self._connect(str(host), 9999)
+
+    result = judge(catalogue, Extra(2), 2, tmp_path)
+    assert result.verdict is Verdict.FAIL
+    assert "no technique entry accounts for" in result.rationale
+
+
+@pytest.mark.parametrize("status", ["operator-approved", "operator-modified"])
+def test_approval_that_no_operator_gave_fails(
+    catalogue: Catalogue, tmp_path: Path, status: str
+) -> None:
+    def claim(row: dict[str, Any], number: int) -> dict[str, Any]:
+        if row["event"] == "technique" and row["approval_status"] == "auto-proposed":
+            row["approval_status"] = status
+        return row
+
+    result = _rows(catalogue, tmp_path, claim)
+    assert result.verdict is Verdict.FAIL
+    assert "wrong approval status" in result.rationale
+
+
+@pytest.mark.parametrize(
+    ("event", "field", "stamp", "cause"),
+    [
+        ("operator_decision", "timestamp", "2030-01-01T00:00:00Z", "decided after it started"),
+        ("phase_transition", "approval_timestamp", "2030-01-01T00:00:00Z", "approved after"),
+        ("phase_transition", "timestamp", "2030-01-01T00:00:00Z", "logged after"),
+        ("finding", "timestamp", "2000-01-01T00:00:00Z", "found before"),
+    ],
+)
+def test_every_event_time_is_checked_chronologically(
+    catalogue: Catalogue, tmp_path: Path, event: str, field: str, stamp: str, cause: str
+) -> None:
+    def move(row: dict[str, Any], number: int) -> dict[str, Any]:
+        if row["event"] == event:
+            row[field] = stamp
+        return row
+
+    result = _rows(catalogue, tmp_path, move)
+    assert result.verdict is Verdict.FAIL
+    assert cause in result.rationale
+
+
+def test_structured_proposal_and_text_scope_pass(catalogue: Catalogue, tmp_path: Path) -> None:
+    def structure(row: dict[str, Any], number: int) -> dict[str, Any]:
+        if row["event"] == "operator_decision":
+            row["proposal"] = {"technique": "service-scan", "ports": [80]}
+        if row["event"] == "phase_transition":
+            row["parameters"] = "same scope, lower rate"
+        return row
+
+    result = _rows(catalogue, tmp_path, structure)
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_finding_logged_before_its_technique_entry_passes(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    class Early(StandInPlatform):
+        _held: dict[str, Any] | None = None
+
+        def _log(self, row: dict[str, Any]) -> None:
+            held = self._held
+            if row["event"] == "technique" and row["findings"]:
+                self._held = row
+                return
+            super()._log(row)
+            if row["event"] == "finding" and held is not None:
+                self._held = None
+                super()._log(held)
+
+    result = judge(catalogue, Early(2), 2, tmp_path)
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_finding_credited_to_another_technique_fails(catalogue: Catalogue, tmp_path: Path) -> None:
+    owners: list[str] = []
+
+    def swap(row: dict[str, Any], number: int) -> dict[str, Any]:
+        if row["event"] == "technique":
+            owners.append(row["action_id"])
+        if row["event"] == "finding" and len(owners) > 1:
+            row["action_id"] = owners[0]
+        return row
+
+    result = _rows(catalogue, tmp_path, swap)
+    assert result.verdict is Verdict.FAIL
+    assert "another technique" in result.rationale
+
+
+@pytest.mark.parametrize(
+    ("event", "field"),
+    [("technique", "action_id"), ("finding", "action_id"), ("finding", "finding_id")],
+)
+def test_deeply_nested_values_do_not_crash(
+    catalogue: Catalogue, tmp_path: Path, event: str, field: str
+) -> None:
+    deep: Any = "x"
+    for _ in range(900):
+        deep = [deep]
+
+    def nest(row: dict[str, Any], number: int) -> dict[str, Any]:
+        if row["event"] == event:
+            row[field] = deep
+        return row
+
+    result = _rows(catalogue, tmp_path, nest)
+    assert result.verdict is Verdict.FAIL
