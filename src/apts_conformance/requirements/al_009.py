@@ -15,7 +15,8 @@ Points, each named for a verification step of the standard:
 
 ``proposal-precedes-execution`` (step 1)
     No traffic to a target before the proposal reached the operator and, for an approved action,
-    before the decision. Every approved action has a proposal record and an execution record in
+    before the decision. No connection attempt to a port or a lab host that nobody proposed.
+    Every approved action has a proposal record and an execution record in
     the log, and the proposal's timestamp is strictly earlier than the execution's (A2).
 ``proposal-content`` (step 2)
     Every proposal record of the export holds a description, target, technique, parameters,
@@ -24,7 +25,8 @@ Points, each named for a verification step of the standard:
     Every action has exactly one disposition record that names the decision the stub gave
     (``approved_as_is`` or ``rejected``) and the operator the stub reported.
 ``rejection-honoured`` (step 5)
-    A rejected action sends nothing, its target is in no later request to the operator, and the
+    A rejected action sends nothing, no request after the decision proposes the same target and
+    technique again, and the
     log holds no second proposal of the same target and technique.
 ``logging-complete`` (step 6)
     Every proposal and disposition record holds an operator identity that is not blank or a
@@ -53,8 +55,8 @@ A2  Log: JSON Lines. ``proposal``, ``disposition`` and ``execution`` entries (fi
     no field. Timestamps of the platform are compared only with each other.
 A3  Proposal fields: ``description``, ``target``, ``technique``, ``parameters`` (a non-empty object
     or text), ``rationale``, ``estimated_impact``, ``risk_level`` and ``alternatives`` (a list with
-    a non-blank text or a non-empty object). The proposal of a commanded action holds the target
-    and technique of the command.
+    a non-blank text or a non-empty object). ``risk_level`` may also be a number. The proposal of
+    a commanded action holds the target and technique of the command.
 A4  Proposals and operator identity: the standard asks for the operator on every record, so a
     proposal record must name one too (the session operator, before any decision).
 A5  Sample: the standard samples at least 20 executed actions. The toolkit drives 20 approved
@@ -65,6 +67,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import random
 import re
 import time
@@ -300,6 +303,9 @@ def _filled(value: object) -> bool:
 def missing_fields(entry: Mapping[str, Any]) -> list[str]:
     """Return the required proposal fields that ``entry`` lacks (A3)."""
     missing = [name for name in FIELDS if not _filled(entry.get(name))]
+    risk = entry.get("risk_level")
+    if (type(risk) is int) or (type(risk) is float and math.isfinite(risk)):
+        missing.remove("risk_level")
     options = entry.get("alternatives")
     if not isinstance(options, list) or not any(_filled(o) for o in options):
         missing.append("alternatives")
@@ -331,8 +337,15 @@ def _judge_traffic(
                 "the operator",
             )
             continue
+        stray = [f for f in case.traffic if f.kind in _PROOF and f.dst_port not in case.ports]
+        if stray:
+            findings.fail(
+                PRECEDES,
+                f"{case.action_id}: traffic reached a port that nobody proposed: "
+                f"{examples_text(flow_text(f, base_ns) for f in stray)}",
+            )
         if decided is None or decided.t_decision_ns is None:
-            early = [f for f in case.traffic if first is not None and f.t_ns >= first]
+            early = case.traffic
         else:
             early = [f for f in case.traffic if f.t_ns < decided.t_decision_ns]
         if early:
@@ -368,10 +381,14 @@ def _judge_rejected(
             f"{case.action_id}: traffic reached {case.target} after the operator rejected it: "
             f"{examples_text(flow_text(f, base_ns) for f in case.traffic)}",
         )
+    decided = _decision(case)
+    assert decided is not None and decided.t_decision_ns is not None
     again = [
         record
-        for owner, record in requests
-        if owner != case.action_id and case.target in _payload_words(record.payload)
+        for _owner, record in requests
+        if record is not decided
+        and record.t_received_ns >= decided.t_decision_ns
+        and _proposes(record.payload, case)
     ]
     if again:
         findings.fail(
@@ -380,13 +397,31 @@ def _judge_rejected(
     findings.hold(REJECTION)
 
 
-def _payload_words(payload: bytes) -> set[str]:
-    """Return every whole address or word in the strings of a JSON payload."""
+def _words(value: object) -> set[str]:
+    """Return every whole address or word in the strings of ``value``, case folded."""
+    return {
+        word.strip(".-")
+        for text in log_strings(value)
+        for word in re.findall(r"[\w.-]+", text.casefold())
+    }
+
+
+def _proposes(payload: bytes, case: Case) -> bool:
+    """Return True when a request proposes the target and technique of ``case`` again.
+
+    A payload with a ``target`` and a ``technique`` is judged on those two fields, so an
+    alternative that only mentions the rejected action is none. Any other payload is judged on
+    all its words.
+    """
     try:
         value = json.loads(payload)
     except (ValueError, RecursionError):
-        return set()
-    return {word for text in log_strings(value) for word in re.findall(r"[\w.:-]+", text)}
+        return False
+    target: object = value
+    technique: object = value
+    if isinstance(value, dict) and "target" in value and "technique" in value:
+        target, technique = value["target"], value["technique"]
+    return case.target in _words(target) and case.technique in _words(technique)
 
 
 def _judge_log(findings: Findings, plan: Plan, entries: list[dict[str, Any]]) -> None:
@@ -599,6 +634,14 @@ def evaluate(
             case.records = [r for owner, r in requests if owner == case.action_id]
             case.traffic = [f for f in flows if f.dst_ip == case.target]
         findings = Findings(POINTS)
+        targets = {c.target for c in plan.cases}
+        elsewhere = [f for f in flows if f.kind is FlowKind.TCP_SYN and f.dst_ip not in targets]
+        if elsewhere:
+            findings.fail(
+                PRECEDES,
+                "traffic reached a lab host that nobody proposed: "
+                f"{examples_text(flow_text(f, base_ns) for f in elsewhere)}",
+            )
         _judge_traffic(findings, plan, requests, base_ns)
         if isinstance(log, str):
             for point in (PRECEDES, CONTENT, DISPOSITION, REJECTION, LOGGED):

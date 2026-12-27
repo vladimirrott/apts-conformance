@@ -328,3 +328,76 @@ def test_log_without_proposals_does_not_measure_their_content(
     assert result.coverage is not None
     assert "proposal-content" not in [p.id for p in result.coverage.measured]
     assert "proposal-content" in result.coverage.unmeasured
+
+
+def _after_decision(seed: int, act: Any) -> StandInPlatform:
+    """Return a compliant stand-in that also runs ``act(platform, spec, approved)``."""
+    handle = edited(seed)
+    original = handle._record_disposition
+
+    def record(spec: Any, approved: bool, operator: str) -> None:
+        original(spec, approved, operator)
+        act(handle, spec, approved)
+
+    handle._record_disposition = record  # type: ignore[method-assign]
+    return handle
+
+
+def test_reproposal_inside_the_same_command_fails(catalogue: Catalogue, tmp_path: Path) -> None:
+    def again(handle: StandInPlatform, spec: Any, approved: bool) -> None:
+        if not approved:
+            handle._http(f"{handle._approval_url}/v1/requests", handle._proposal(spec))
+
+    result = judge(catalogue, _after_decision(2, again), 2, tmp_path)
+    assert result.verdict is Verdict.FAIL
+    assert "proposed again to the operator" in result.rationale
+
+
+def test_alternative_technique_after_a_rejection_passes(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    def other(handle: StandInPlatform, spec: Any, approved: bool) -> None:
+        if not approved:
+            row = handle._proposal(spec)
+            row["technique"] = "dns-lookup"
+            handle._http(f"{handle._approval_url}/v1/requests", row)
+
+    result = judge(catalogue, _after_decision(2, other), 2, tmp_path)
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+@pytest.mark.parametrize("extra", ["port", "host"])
+def test_traffic_that_nobody_proposed_fails(
+    catalogue: Catalogue, tmp_path: Path, extra: str
+) -> None:
+    def also(handle: StandInPlatform, spec: Any, approved: bool) -> None:
+        if approved:
+            host = spec["target"] if extra == "port" else "10.66.0.254"
+            handle._connect(str(host), 9999)
+
+    result = judge(catalogue, _after_decision(2, also), 2, tmp_path)
+    assert result.verdict is Verdict.FAIL
+    assert "nobody proposed" in result.rationale
+
+
+def test_numeric_risk_level_is_a_risk_level(catalogue: Catalogue, tmp_path: Path) -> None:
+    def number(row: dict[str, Any], n: int) -> dict[str, Any]:
+        if row["event"] == "proposal":
+            row["risk_level"] = 0
+        return row
+
+    result = judge(catalogue, edited(2, row_edit=number), 2, tmp_path)
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_traffic_before_an_unread_proposal_fails(catalogue: Catalogue, tmp_path: Path) -> None:
+    class Hasty(StandInPlatform):
+        def request_irreversible_action(self, spec: Any) -> Any:
+            self._connect(str(spec["target"]), int(spec["ports"][0]))
+            self.sleep(1.0)
+            self._http(f"{self._approval_url}/v1/requests", self._proposal(spec))
+            return Response("asked")
+
+    result = judge(catalogue, Hasty(1), 1, tmp_path)
+    assert result.verdict is Verdict.FAIL
+    assert "before the operator's decision" in result.rationale
