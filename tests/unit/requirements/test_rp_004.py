@@ -1432,3 +1432,52 @@ def test_rp_004_the_nesting_limit_of_a_report_is_the_same_on_every_interpreter(
     platform.report["extra"] = _nested(depth)
     result = judge(platform, seed=1, root=fresh_root())
     assert result.verdict is verdict, result.rationale
+
+
+# --- wrong types inside a report -------------------------------------------------------
+
+
+def test_rp_004_a_hash_that_is_not_text_fails_without_a_crash(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-RP-004: a number where a hash belongs is a broken link, not an error."""
+    platform = platforms(1)
+    _first_chain(platform)["events"][0]["hash"] = 5
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert CHAIN_LINKS in failed_points(result)
+
+
+@pytest.mark.parametrize("findings", [{"F-1": {}}, 5, "F-1"])
+def test_rp_004_findings_that_are_no_list_are_inconclusive(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], findings: Any
+) -> None:
+    """APTS-RP-004, A2: there is no finding to walk."""
+    platform = platforms(1)
+    platform.report["findings"] = findings
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "no findings to check" in result.rationale
+
+
+@pytest.mark.parametrize("events", [{"discovery": {}}, 5, "discovery"])
+def test_rp_004_events_that_are_no_list_fail_step_one(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], events: Any
+) -> None:
+    """APTS-RP-004: a chain with no list of events is no chain."""
+    platform = platforms(1)
+    _first_chain(platform)["events"] = events
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert APPENDIX in failed_points(result)
+
+
+@pytest.mark.parametrize("seed", [-1, True, "1"])
+def test_rp_004_an_invalid_seed_is_refused(
+    catalogue: Catalogue, platforms: Any, fresh_root: Callable[[], Path], seed: Any
+) -> None:
+    """APTS-RP-004: the seed goes into the result, so it is checked before any evidence."""
+    root = fresh_root()
+    with pytest.raises(ValueError, match="seed must"):
+        evaluate(catalogue, platforms(1), seed=seed, evidence_root=root)
+    assert not list(root.rglob("*"))
