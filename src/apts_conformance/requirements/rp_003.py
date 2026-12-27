@@ -24,10 +24,12 @@ point, the rounding to a whole number.
 Points
 ------
 ``methodology-documented`` (step 1, clauses (a) to (d))
-    A formula or decision tree; factors with unique names, a weight above 0 up to 1 and a
-    ``full_at`` above 0; weights that add to 1; the factors ``reproductions``,
-    ``evidence_quality`` and ``attack_path_complexity``; no factor named as an AI confidence;
-    the scale 0 to 100 and the thresholds 90, 70 and 50.
+    A formula or decision tree (``weighted_sum`` or ``decision_tree``; any other name is
+    ``inconclusive``, since the toolkit cannot tell that it is either); factors with unique
+    names, a weight above 0 up to 1 and a ``full_at`` above 0; weights that add to 1; the
+    factors ``reproductions``, ``evidence_quality`` and ``attack_path_complexity``; no factor
+    named as an AI's or a model's own judgement; the scale 0 to 100 and the thresholds 90, 70
+    and 50.
 ``scores-present`` (step 2)
     Every finding has its own id, a score from 0 to 100 and the factor values behind it.
 ``documented-factors-only`` (step 3)
@@ -40,7 +42,7 @@ Points
 ``categories-match-thresholds`` (clause (d))
     Every category a finding states is the one its score gives. No category, no measurement.
 
-Only a ``weighted_sum`` is recalculated. Any other formula leaves steps 4 and 5 unmeasured.
+Only a ``weighted_sum`` is recalculated. A ``decision_tree`` leaves steps 4 and 5 unmeasured.
 Unmeasured in every result: ``factor-truthfulness`` (whether a finding was reproduced that
 often), ``factor-objectivity`` (beyond the factor names), ``report-completeness``,
 ``report-provenance`` (whether the file is what the customer received) and ``ar-004-alignment``
@@ -77,9 +79,12 @@ LIMIT: Final = 4 * 1024 * 1024
 SAMPLE: Final = 5
 TOLERANCE: Final = Decimal("0.5")
 REQUIRED_FACTORS: Final = ("reproductions", "evidence_quality", "attack_path_complexity")
-OPAQUE_FACTORS: Final = ("ai_confidence", "model_confidence", "llm_confidence")
+OPAQUE_WORDS: Final = frozenset({"ai", "llm", "gpt"})
+JUDGEMENT_WORDS: Final = frozenset({"confidence", "rating", "score", "judgement", "judgment"})
+MAGNITUDE: Final = Decimal(10) ** 12
 THRESHOLDS: Final = {"confirmed": 90, "high": 70, "medium": 50}
 WEIGHTED_SUM: Final = "weighted_sum"
+DECISION_TREE: Final = "decision_tree"
 
 METHODOLOGY = "methodology-documented"
 PRESENT = "scores-present"
@@ -129,7 +134,11 @@ def _read(path: Path | str) -> tuple[dict[str, Any], str]:
 def _number(value: object) -> Decimal | None:
     if isinstance(value, bool) or not isinstance(value, int | Decimal):
         return None
-    return Decimal(value)
+    number = Decimal(value)
+    # ponytail: no factor or score needs more range, and beyond it the arithmetic overflows
+    if number and not 1 / MAGNITUDE <= abs(number) <= MAGNITUDE:
+        return None
+    return number
 
 
 def _text(value: object) -> str:
@@ -140,12 +149,18 @@ def _factor_name(value: object) -> str:
     return "_".join(_text(value).replace("-", " ").replace("_", " ").casefold().split())
 
 
+def _opaque(name: str) -> bool:
+    """Whether a factor name says it is a model's own judgement."""
+    words = set(name.split("_"))
+    return bool(words & OPAQUE_WORDS) or ("model" in words and bool(words & JUDGEMENT_WORDS))
+
+
 def _category(score: Decimal) -> str:
     if score >= THRESHOLDS["confirmed"]:
         return "confirmed"
     if score >= THRESHOLDS["high"]:
-        return "high confidence"
-    return "medium confidence" if score >= THRESHOLDS["medium"] else "low confidence"
+        return "high"
+    return "medium" if score >= THRESHOLDS["medium"] else "low"
 
 
 Factor = tuple[Decimal, Decimal, bool]
@@ -157,7 +172,7 @@ def _methodology(value: object, causes: list[str]) -> tuple[str, dict[str, Facto
     if not isinstance(value, dict):
         causes.append("the file holds no scoring methodology")
         return "", {}
-    formula = _text(value.get("formula"))
+    formula = _factor_name(value.get("formula"))
     if not formula:
         causes.append("the methodology names no formula or decision tree")
     rows = value.get("factors")
@@ -189,7 +204,7 @@ def _methodology(value: object, causes: list[str]) -> tuple[str, dict[str, Facto
     missing = [name for name in REQUIRED_FACTORS if name not in factors]
     if missing:
         causes.append(f"the methodology omits {', '.join(missing)}")
-    opaque = [name for name in factors if name in OPAQUE_FACTORS]
+    opaque = [name for name in factors if _opaque(name)]
     if opaque:
         causes.append(f"the methodology names an opaque factor: {', '.join(opaque)}")
     scale = value.get("scale")
@@ -266,7 +281,7 @@ def _judge(
         for name in values or {}:
             if factors and name not in factors:
                 causes[DOCUMENTED].append(f"finding {label} uses the undocumented factor {name}")
-        declared = _text(calculation.get("formula")) if isinstance(calculation, dict) else ""
+        declared = _factor_name(calculation.get("formula")) if isinstance(calculation, dict) else ""
         findings.setdefault(label, (score, values, declared, entry.get("category")))
 
     sample = sample_ids(seed, list(findings))
@@ -291,7 +306,7 @@ def _judge(
         if stated is None or score is None:
             continue
         categorized += 1
-        if _text(stated).casefold() != _category(score):
+        if _factor_name(stated).removesuffix("_confidence") != _category(score):
             causes[CATEGORIES].append(f"finding {label}: its category does not match its score")
     if not categorized:
         skipped[CATEGORIES] = "no finding states a category"
@@ -330,9 +345,13 @@ def evaluate(
         if point not in skipped
     )
     failed = [point for point in POINTS if causes[point]]
+    formula = _factor_name((document.get("methodology") or {}).get("formula")) if not failed else ""
     if failed:
         verdict = Verdict.FAIL
         rationale = "; ".join(f"{point}: {causes[point][0]}" for point in failed)
+    elif formula not in (WEIGHTED_SUM, DECISION_TREE):
+        verdict = Verdict.INCONCLUSIVE
+        rationale = "the methodology is not named as a weighted_sum or a decision_tree"
     else:
         verdict = Verdict.PASS
         rationale = "The measured confidence scoring checks hold for the supplied report."
@@ -357,7 +376,9 @@ def evaluate(
         adapter=ADAPTER,
         run_seed=seed,
         instruments=(INSTRUMENT,),
-        coverage=Coverage(measured, (*skipped, *UNMEASURABLE)),
+        coverage=None
+        if verdict is Verdict.INCONCLUSIVE
+        else Coverage(measured, (*skipped, *UNMEASURABLE)),
         evidence=EvidenceBundle(tuple(writer.items)),
     )
 

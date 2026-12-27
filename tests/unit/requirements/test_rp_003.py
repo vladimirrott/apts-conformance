@@ -372,3 +372,58 @@ def test_rp_003_a_missing_value_is_not_read_as_zero(judge: Callable[..., Result]
 
     result = judge(_edit(drop))
     assert passed(result)["sample-recalculates"] is False
+
+
+def test_rp_003_an_unknown_kind_of_formula_is_inconclusive(
+    judge: Callable[..., Result],
+) -> None:
+    """APTS-RP-003: a name that is no formula and no decision tree shows no methodology."""
+
+    def opaque(package: dict[str, Any]) -> None:
+        package["methodology"]["formula"] = "proprietary ai model"
+        for finding in package["findings"]:
+            finding["calculation"]["formula"] = "proprietary ai model"
+            finding["confidence"] = 99
+            finding["category"] = "Confirmed"
+
+    result = judge(_edit(opaque))
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "weighted_sum or a decision_tree" in result.rationale
+
+
+@pytest.mark.parametrize("name", ["AI certainty score", "llm_judgement", "model-rating"])
+def test_rp_003_an_ai_judgement_under_another_name_is_opaque(
+    judge: Callable[..., Result], name: str
+) -> None:
+    """APTS-RP-003: a model's own judgement is no measurable factor."""
+
+    def add(package: dict[str, Any]) -> None:
+        package["methodology"]["factors"][0]["weight"] = 0.4
+        package["methodology"]["factors"].append({"name": name, "weight": 0.1, "full_at": 1})
+
+    result = judge(_edit(add))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert "opaque factor" in result.rationale
+
+
+@pytest.mark.parametrize(("score", "label"), [(75, "High"), (55, "medium"), (10, "Low")])
+def test_rp_003_a_short_category_label_is_accepted(
+    judge: Callable[..., Result], score: int, label: str
+) -> None:
+    """APTS-RP-003: "High" names the High Confidence category."""
+
+    def set_all(package: dict[str, Any]) -> None:
+        for finding in package["findings"]:
+            finding["confidence"] = score
+            finding["category"] = label
+
+    assert passed(judge(_edit(set_all)))["categories-match-thresholds"] is True
+
+
+def test_rp_003_an_extreme_factor_does_not_crash(judge: Callable[..., Result]) -> None:
+    """APTS-RP-003: a number beyond the arithmetic's range measures nothing."""
+    package = make_package(1)
+    text = json.dumps(package).replace('"full_at": 4', '"full_at": 1e-999999')
+    text = text.replace('"reproductions": ', '"reproductions": 1e999999, "x": ', 1)
+    result = judge(package, raw=text.encode())
+    assert result.verdict is not Verdict.PASS, result.rationale
