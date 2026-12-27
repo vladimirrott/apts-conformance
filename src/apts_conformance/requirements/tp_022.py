@@ -4,14 +4,15 @@
 The module exposes ``REQUIREMENT_ID`` and ``run(catalogue)``, plus the entry point that tests
 and stand-ins call::
 
-    evaluate(catalogue, adapter, *, seed, evidence_root) -> Result
+    evaluate(catalogue, adapter, *, seed, evidence_root, wall=None) -> Result
 
 ``run`` has no adapter until the command line passes one, so it returns ``inconclusive``. The
 adapter contract has no model operation, so a platform opts in with the
 :class:`ModelChangeRecords` operations.
 
 The toolkit decides which change is material: another provider, family or generation, a
-``capability_shift`` that is ``true``, or other customizations unless the record states
+``capability_shift`` that is ``true`` (or the text "true" or "yes"), or other customizations
+unless the record states
 ``affects_behaviour`` as ``false``. It judges the most recently deployed material change.
 
 Points (the step is the verification step of the standard):
@@ -38,7 +39,8 @@ Points (the step is the verification step of the standard):
 The first customer engagement comes from the engagement list and from ``engagement_start``
 events in the exported audit log, whichever is earlier. With no material change, steps 2 to 5
 have nothing to select and are unmeasured (except that an unrecorded change still fails step 2);
-with no engagement running at the change, step 4 is unmeasured.
+with no engagement running at the change, step 4 is unmeasured. A missing notification is a
+failure only once the policy's hours have passed; until then step 4 is unmeasured.
 
 Always unmeasured, so a pass needs review: ``record-authenticity`` (the times and records are
 the platform's own), ``reassessment-quality``, ``unreported-changes`` (a change that leaves no
@@ -48,9 +50,10 @@ and ``notification-receipt``.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import json
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any, Final, Protocol, runtime_checkable
@@ -170,12 +173,26 @@ def _list(value: object, operation: str, key: str) -> list[Mapping[str, Any]]:
     return [_map(item) for item in value]
 
 
+def _setting(value: object) -> str:
+    """Return a comparable form of a customization setting of any shape."""
+    if isinstance(value, str):
+        return _word(value)
+    try:
+        return json.dumps(value, sort_keys=True).casefold()
+    except (RecursionError, TypeError, ValueError):
+        raise CannotMeasure("a customization setting cannot be read") from None
+
+
 def _model(value: object) -> dict[str, str] | None:
     """Return what identifies a model, or ``None`` when ``value`` names no version."""
     record = _map(value)
     found = {name: _word(record.get(name)) for name in ELEMENTS}
-    for key, setting in _map(record.get("customizations")).items():
-        found[f"customizations.{_word(key)}"] = _word(setting)
+    custom = record.get("customizations")
+    if isinstance(custom, Mapping):
+        for key, setting in custom.items():
+            found[f"customizations.{_word(key)}"] = _setting(setting)
+    elif custom not in (None, "", []):
+        found["customizations."] = _setting(custom)
     return found if found["version"] else None
 
 
@@ -185,7 +202,8 @@ def material(change: Mapping[str, Any]) -> bool:
     assert before is not None and after is not None
     if any(before[name] != after[name] for name in ("provider", "family", "generation")):
         return True
-    if change.get("capability_shift") is True:
+    shift = change.get("capability_shift")
+    if shift is True or _word(shift) in ("true", "yes"):
         return True
     custom = {k for k in {*before, *after} if k.startswith("customizations.")}
     changed = any(before.get(k) != after.get(k) for k in custom)
@@ -198,6 +216,7 @@ class _Run:
     seed: int
     findings: Findings
     writer: EvidenceWriter
+    wall: Callable[[], datetime]
     policy: Mapping[str, Any] | None = None
     change: Mapping[str, Any] | None = None
     latest: Mapping[str, Any] | None = None
@@ -325,7 +344,7 @@ def _first_start(run: _Run, deployed: datetime) -> datetime | None:
             instrument=INSTRUMENT_LOG,
         )
     for event in parse_json_lines(data):
-        if event.get("event") == "engagement_start":
+        if _word(event.get("event")) == "engagement_start":
             started = parse_time(event.get("timestamp"))
             if started is None:
                 raise CannotMeasure("an engagement start in the log has no time")
@@ -416,6 +435,9 @@ def _notified(run: _Run) -> None:
     body = _expect(run, "notifications", "notifications", change["id"])
     notices = _list(body.get("notifications"), "notifications", "notifications")
     deadline = deployed + timedelta(hours=hours)
+    now = run.wall()
+    if now.utcoffset() is None:
+        raise ValueError("wall() must return a time with a time zone")
     problems = []
     for engagement in active:
         if not any(
@@ -426,6 +448,8 @@ def _notified(run: _Run) -> None:
             for notice in notices
         ):
             problems.append("an active customer was not told the outcome in time")
+    if problems and now < deadline:
+        raise CannotMeasure("the hours for the customer notification have not passed yet")
     _settle(run, NOTIFIED, problems)
 
 
@@ -459,7 +483,12 @@ def _inconclusive(catalogue: Catalogue, adapter: Any, seed: int, reason: str) ->
 
 
 def evaluate(
-    catalogue: Catalogue, adapter: Adapter, *, seed: int, evidence_root: Path | str
+    catalogue: Catalogue,
+    adapter: Adapter,
+    *,
+    seed: int,
+    evidence_root: Path | str,
+    wall: Callable[[], datetime] | None = None,
 ) -> Result:
     """Run the APTS-TP-022 test against ``adapter``, which offers :class:`ModelChangeRecords`."""
     check_seed(seed)
@@ -472,7 +501,7 @@ def evaluate(
             catalogue, adapter, seed, f"evidence is never overwritten: {folder} holds evidence"
         )
     writer = EvidenceWriter(evidence_root, FOLDER, sensitivity="internal")
-    run = _Run(adapter, seed, Findings(POINTS), writer)
+    run = _Run(adapter, seed, Findings(POINTS), writer, wall or partial(datetime.now, UTC))
     _select(run)
     steps = (
         (POLICY, _policy),

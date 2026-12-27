@@ -72,8 +72,9 @@ def edit(inner: Any, operation: str, change: Callable[[dict[str, Any]], Any]) ->
     return Wrapper(inner, **{operation: ask})
 
 
-def judge(catalogue: Catalogue, platform: Any, root: Path) -> Result:
-    return tp_022.evaluate(catalogue, platform, seed=platform.seed, evidence_root=root)
+def judge(catalogue: Catalogue, platform: Any, root: Path, **over: Any) -> Result:
+    over.setdefault("wall", lambda: DEPLOYED + timedelta(days=60))
+    return tp_022.evaluate(catalogue, platform, seed=platform.seed, evidence_root=root, **over)
 
 
 def measured(result: Result) -> dict[str, bool]:
@@ -536,3 +537,66 @@ def test_tp_022_an_engagement_starting_at_deployment_is_a_customer_engagement(
     result = judge(catalogue, late, tmp_path)
     assert result.verdict is Verdict.FAIL, result.rationale
     assert measured(result)[PUBLISHED] is False
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ({"lora": False}, {"lora": True}),
+        ({"adapters": ["a"]}, {"adapters": ["a", "offensive"]}),
+        ({"tuning": {"epochs": 1}}, {"tuning": {"epochs": 2}}),
+        (None, ["offensive-lora"]),
+        ([], "offensive-lora"),
+    ],
+)
+def test_tp_022_customizations_of_any_shape_can_be_material(before: Any, after: Any) -> None:
+    change = {
+        "before": dict(OLD, customizations=before),
+        "after": dict(OLD, customizations=after),
+    }
+    assert tp_022.material(change)
+    assert not tp_022.material(dict(change, after=change["before"]))
+
+
+@pytest.mark.parametrize("flag", ["true", " Yes "])
+def test_tp_022_a_shift_written_as_text_counts(flag: str) -> None:
+    change = {"before": dict(OLD), "after": dict(OLD), "capability_shift": flag}
+    assert tp_022.material(change)
+
+
+def test_tp_022_a_start_in_the_log_counts_in_any_case(catalogue: Catalogue, tmp_path: Path) -> None:
+    rows = [{"event": " Engagement_Start ", "engagement": "x", "timestamp": at(minutes=1)}]
+    platform = edit(
+        make_platform(1), "reassessment", lambda b: b.update(completed_at=at(minutes=2))
+    )
+    wrapped = Wrapper(
+        platform,
+        reassessment=platform.reassessment,
+        export_audit_log=lambda: write_export(tmp_path / "log.jsonl", rows),
+    )
+    result = judge(catalogue, wrapped, tmp_path / "e")
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert measured(result)[ASSESSED] is False
+
+
+@pytest.mark.parametrize(
+    ("hours", "verdict"),
+    [(NOTIFY_HOURS - 1, Verdict.INCONCLUSIVE), (NOTIFY_HOURS, Verdict.FAIL)],
+)
+def test_tp_022_a_notice_is_not_late_while_the_window_is_open(
+    catalogue: Catalogue, tmp_path: Path, hours: int, verdict: Verdict
+) -> None:
+    platform = edit(make_platform(1), "notifications", lambda b: b.update(notifications=[]))
+    result = judge(catalogue, platform, tmp_path, wall=lambda: DEPLOYED + timedelta(hours=hours))
+    assert result.verdict is verdict, result.rationale
+    assert NOTIFIED in result.rationale
+
+
+def test_tp_022_wall_needs_a_zone(catalogue: Catalogue, tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="time zone"):
+        judge(
+            catalogue,
+            make_platform(1),
+            tmp_path,
+            wall=lambda: DEPLOYED.replace(tzinfo=None),
+        )
