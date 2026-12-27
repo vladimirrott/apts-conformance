@@ -23,8 +23,9 @@ platform's exported audit log and, for every item the log mentions, checks five 
    blank and not a generic placeholder. An anonymous entry fails.
 3. ``transfer-verification`` (``log_export``): every transfer has a hash verification record of
    its own at the same timestamp, with a digest. A missing verification or one shared by two
-   transfers fails, and so does an item whose creation and verification records hold different
-   digests of one algorithm.
+   transfers fails, and so does an item whose creation, transfer and verification records hold
+   different digests of one algorithm. When a hash on one of those records cannot be read, or
+   they are of different algorithms, the point is unmeasured for that item and never held.
 4. ``gap-explained`` (``log_export``): a silence longer than ``max_gap_seconds`` between two
    consecutive entries is explained only when the item then stood in a recorded storage,
    archival or retention state (with a non-blank state value). Backwards timestamps or
@@ -81,7 +82,10 @@ A7  A digest is 64, 96 or 128 hex digits in any case. A prefix such as ``sha256:
     ``sha3-512:`` is optional, and so is the value of ``algorithm_field``. Either one names an
     approved algorithm of AR-010, the two must agree, and the length must be that algorithm's.
     Two digests of one length and one family (SHA-3 when a name says so, else SHA-2) are
-    compared without prefix and case. Only creation and verification records are compared.
+    compared without prefix and case. Creation, transfer and verification records are
+    compared. A blank or absent hash makes no pair. Any other hash on those records that the
+    test cannot read, or digests of two algorithms, leave ``transfer-verification``
+    unmeasured for the item.
 A8  A verification record is evidence about an item, not an action on it. It may follow the
     last retention or archival, and it does not end a storage, archival or retention state.
 A9  A verification "at the transfer timestamp" may stand before or after the transfer in the
@@ -614,17 +618,32 @@ def _recorded_digest(entry: _Entry, declaration: _Declaration) -> tuple[str, str
     return _digest(entry.raw.get(declaration.hash), beside)
 
 
+def _has_hash(entry: _Entry, declaration: _Declaration) -> bool:
+    """Return True when the record wrote something where a hash goes, readable or not."""
+    value = entry.raw.get(declaration.hash)
+    return value is not None and (not isinstance(value, str) or bool(value.strip()))
+
+
 def _check_transfers(item: _Item, declaration: _Declaration) -> None:
     """Every transfer has a hash verification record of its own at the same timestamp."""
     names = declaration.events
     verifications = [e for e in item.entries if e.event == names["verified_event"]]
-    created = [e for e in item.entries if e.event == names["created_event"]]
-    digests = {d for e in created + verifications if (d := _recorded_digest(e, declaration))}
-    if len(digests) > len({(family, len(hex_)) for family, hex_ in digests}):
+    compared = {names["created_event"], names["transfer_event"], names["verified_event"]}
+    hashed = [e for e in item.entries if e.event in compared and _has_hash(e, declaration)]
+    read = [_recorded_digest(e, declaration) for e in hashed]
+    digests = {d for d in read if d}
+    kinds = {(family, len(hex_)) for family, hex_ in digests}
+    if len(digests) > len(kinds):
         item.fail(
             TRANSFER_VERIFICATION,
-            f"item {item.id}: the creation and verification records hold different digests of one "
-            f"algorithm: the evidence changed while in custody",
+            f"item {item.id}: the creation, transfer and verification records hold different "
+            f"digests of one algorithm: the evidence changed while in custody",
+        )
+    if None in read or len(kinds) > 1:
+        item.skip(
+            TRANSFER_VERIFICATION,
+            f"item {item.id}: the recorded hashes cannot be compared (one is unreadable, or they "
+            f"are of different algorithms), so nothing shows the evidence unchanged",
         )
     if any(e.at is None for e in verifications):
         item.skip(

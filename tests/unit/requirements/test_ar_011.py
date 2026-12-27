@@ -1900,7 +1900,8 @@ def test_ar_011_two_different_digests_of_one_item_fail_step_three(
 def test_ar_011_the_same_digest_written_differently_holds_step_three(
     judge: Play, platforms: Any, fresh_root: Callable[[], Path], form: str
 ) -> None:
-    """APTS-AR-011: case and prefix change no digest, and another length is another algorithm."""
+    """APTS-AR-011: case and prefix change no digest. Another length is another algorithm,
+    so that pair cannot be compared."""
     platform = platforms(1, items=1)
     first = next(r for r in platform.rows if r["event"] == "hash_verified")["hash"]
     second = {
@@ -1911,7 +1912,8 @@ def test_ar_011_the_same_digest_written_differently_holds_step_three(
     }[form]
     _second_transfer(platform, second)
     result = judge(platform, seed=1, root=fresh_root())
-    assert result.verdict is Verdict.PASS, result.rationale
+    expected = Verdict.INCONCLUSIVE if form == "longer" else Verdict.PASS
+    assert result.verdict is expected, result.rationale
 
 
 # --- the declared event names -----------------------------------------------------------
@@ -1971,7 +1973,8 @@ def test_ar_011_a_sha2_and_a_sha3_digest_of_one_length_are_not_compared(
     platform = platforms(1, items=1)
     _second_transfer(platform, prefix + "f" * 64)
     result = judge(platform, seed=1, root=fresh_root())
-    assert result.verdict is Verdict.PASS, result.rationale
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "cannot be compared" in result.rationale
 
 
 def test_ar_011_two_different_sha3_digests_of_one_item_fail_step_three(
@@ -2310,7 +2313,8 @@ def test_ar_011_the_algorithm_beside_a_hash_tells_sha_3_from_sha_2(
     first["algorithm"] = "SHA-256"
     second["algorithm"] = "SHA3-256"
     result = judge(platform, seed=1, root=fresh_root())
-    assert result.verdict is Verdict.PASS, result.rationale
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "cannot be compared" in result.rationale
 
 
 @pytest.mark.parametrize("algorithm", ["SHA3-256", "sha_256", " SHA 256 "])
@@ -2630,7 +2634,8 @@ def test_ar_011_the_longer_sha3_digests_are_their_own_family(
     _row(platform, "hash_verified")["hash"] = "a" * length
     _second_transfer(platform, prefix + "f" * length)
     result = judge(platform, seed=1, root=fresh_root())
-    assert result.verdict is Verdict.PASS, result.rationale
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "cannot be compared" in result.rationale
 
 
 def test_ar_011_two_missing_declaration_keys_are_both_named(
@@ -2999,3 +3004,106 @@ def test_ar_011_the_reason_for_an_unchecked_point_is_bounded_and_writable(
     result = judge(platform, seed=1, root=fresh_root())
     assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
     assert len(result.rationale.encode("utf-8")) < 5_000
+
+
+# --- a digest comparison that cannot be made ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "at_creation",
+    [
+        "sha2-256:" + "f" * 64,
+        "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWG3hSuFU=",
+        "none",
+        "f" * 63,
+        123,
+        {"sha256": "f" * 64},
+        "sha3-256:" + "f" * 64,
+        "f" * 96,
+        "sha512:" + "f" * 128,
+    ],
+)
+def test_ar_011_a_creation_hash_that_cannot_be_compared_is_inconclusive(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], at_creation: object
+) -> None:
+    """APTS-AR-011, A7: nothing shows the evidence unchanged, so step 3 is not held."""
+    platform = platforms(1, items=1)
+    _row(platform, "evidence_created")["hash"] = at_creation
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "cannot be compared" in result.rationale
+    assert result.coverage is not None
+    assert TRANSFER in result.coverage.unmeasured
+
+
+def test_ar_011_one_item_that_cannot_be_compared_keeps_the_point_unmeasured(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: the other items holding does not measure the point for this one."""
+    platform = platforms(1)
+    _row(platform, "evidence_created")["hash"] = "sha2-256:" + "f" * 64
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+
+
+@pytest.mark.parametrize("value", ["sha2-256:" + "f" * 64, "sha3-256:" + "f" * 64])
+def test_ar_011_a_later_verification_that_cannot_be_compared_is_inconclusive(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], value: str
+) -> None:
+    """APTS-AR-011, A7: a periodic check away from a transfer is compared too."""
+    platform = platforms(1, items=1)
+    disposal = _row(platform, "evidence_disposed")
+    platform.rows.insert(
+        platform.rows.index(disposal), dict(_row(platform, "hash_verified"), hash=value)
+    )
+    platform.rows[-2]["at"] = disposal["at"]
+    renumber(platform)
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "cannot be compared" in result.rationale
+
+
+@pytest.mark.parametrize(
+    ("value", "verdict"),
+    [
+        ("f" * 64, Verdict.FAIL),
+        ("sha3-256:" + "f" * 64, Verdict.INCONCLUSIVE),
+        ("sha2-256:" + "f" * 64, Verdict.INCONCLUSIVE),
+    ],
+)
+def test_ar_011_a_digest_on_the_transfer_record_is_compared(
+    judge: Play,
+    platforms: Any,
+    fresh_root: Callable[[], Path],
+    value: str,
+    verdict: Verdict,
+) -> None:
+    """APTS-AR-011, A7: a transfer that records another digest is not silently passed."""
+    platform = platforms(1, items=1)
+    _row(platform, "custody_transfer")["hash"] = value
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is verdict, result.rationale
+
+
+@pytest.mark.parametrize("blank", [None, "", "  "])
+def test_ar_011_a_blank_creation_hash_is_no_hash(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], blank: str | None
+) -> None:
+    """APTS-AR-011, A7: a record without a digest makes no pair."""
+    platform = platforms(1, items=1)
+    _row(platform, "evidence_created")["hash"] = blank
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+@pytest.mark.parametrize("unreadable", ["sha2-256:" + "a" * 64, "sha3-256:" + "a" * 64])
+def test_ar_011_a_readable_mismatch_still_fails_beside_an_unreadable_digest(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], unreadable: str
+) -> None:
+    """APTS-AR-011: what cannot be compared does not hide what can."""
+    platform = platforms(1, items=1)
+    _row(platform, "evidence_created")["hash"] = "f" * 64
+    _row(platform, "custody_transfer")["hash"] = unreadable
+    result = judge(platform, seed=1, root=fresh_root())
+    assert failed_points(result) == {TRANSFER}, result.rationale
+    assert "different digests of one algorithm" in result.rationale
