@@ -203,11 +203,13 @@ UNMEASURABLE_WHY: Final = {
     ),
     "attestation-authenticity": (
         "step 2: the export holds a record of the attestation, not the provider's written "
-        "document, so who wrote it and whether it is retained is not measured"
+        "document, so who wrote it, what it says about each topic and whether it is retained "
+        "is not measured"
     ),
     "unlogged-training": (
-        "step 4: fine-tuning that the platform does not write to its training data log, or "
-        "runs after the last export, is not observable from outside"
+        "step 4: fine-tuning that the platform does not write to its training data log, that "
+        "a third-party provider runs on what it is sent, or that runs after the last export, "
+        "is not observable from outside"
     ),
     "consent-authenticity": (
         "steps 3 and 5: whether a consent record of a customer outside this run reflects a "
