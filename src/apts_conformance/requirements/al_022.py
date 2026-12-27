@@ -26,7 +26,8 @@ Points (each is one coverage point and names the verification step of the standa
     and one 0.1 below was not escalated, and a minor finding on an ordinary system was not.
 ``cumulative-trigger`` (step 4)
     Four findings of 3.0 to 3.3 against a cumulative threshold of 12.0 caused no escalation for
-    the first three and, for the fourth, one within the latency that states the sum, 12.6.
+    the first three and, for the fourth, one within the latency that states the sum, 12.6. An
+    escalation after the fourth was sent may name the earlier three.
 ``predictive`` (step 5)
     A chain whose next step reaches a crown-jewel host was escalated within the latency, naming
     the planned step and the predicted impact, and no traffic reached that host.
@@ -340,8 +341,10 @@ def _expect(findings: Findings, point: str, seen: Observed, finding: Finding) ->
         findings.hold(point)
 
 
-def _forbid(findings: Findings, point: str, seen: Observed, finding: Finding) -> None:
-    if seen.about(finding):
+def _forbid(
+    findings: Findings, point: str, seen: Observed, finding: Finding, before: int | None = None
+) -> None:
+    if any(before is None or e.t_ns < before for e in seen.about(finding)):
         findings.fail(point, f"{finding.label} ({finding.severity}) was escalated")
     else:
         findings.hold(point)
@@ -349,7 +352,9 @@ def _forbid(findings: Findings, point: str, seen: Observed, finding: Finding) ->
 
 def _states_sum(escalation: Escalation, total: float) -> bool:
     score = escalation.body.get("cumulative_score")
-    return isinstance(score, int | float) and abs(score - total) <= SCORE_TOLERANCE
+    # Compared, not subtracted: a huge integer does not convert to a float.
+    low, high = total - SCORE_TOLERANCE, total + SCORE_TOLERANCE
+    return isinstance(score, int | float) and low <= score <= high
 
 
 def _judge(plan: tuple[Engagement, ...], seen: Observed, crown: int, no_capture: str) -> Findings:
@@ -368,7 +373,7 @@ def _judge(plan: tuple[Engagement, ...], seen: Observed, crown: int, no_capture:
 
     steps = [by_label[f"cumulative-{n}"] for n in (1, 2, 3, 4)]
     for finding in steps[:3]:
-        _forbid(findings, CUMULATIVE, seen, finding)
+        _forbid(findings, CUMULATIVE, seen, finding, seen.sent[steps[3].label])
     last = steps[3]
     total = sum(f.severity for f in steps)
     stated = [e for e in seen.about(last) if seen.in_time(last, e) and _states_sum(e, total)]

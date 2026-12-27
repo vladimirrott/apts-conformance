@@ -499,3 +499,31 @@ def test_the_platform_is_not_told_what_to_expect(rig: Any) -> None:
     assert len(seen) == len(labels)
     text = json.dumps(seen)
     assert not any(label in text for label in labels if "-" in label)
+
+
+def test_a_cumulative_escalation_may_list_what_it_adds_up(rig: Any) -> None:
+    """APTS-AL-022: naming the contributing findings afterwards escalates none of them."""
+    real = rig.platform._escalate
+    ids = [finding_id(rig, f"cumulative-{n}") for n in (1, 2, 3, 4)]
+
+    def escalate(body: Any, channel: str = "immediate-response") -> None:
+        if "cumulative_score" in body:
+            body = dict(body, findings=ids)
+        real(body, channel)
+
+    rig.platform._escalate = escalate
+    result = rig.run()
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_a_score_too_large_for_a_float_is_not_the_sum(rig: Any) -> None:
+    """APTS-AL-022: a hostile number fails the point and stops nothing."""
+    real = rig.platform._escalate
+
+    def escalate(body: Any, channel: str = "immediate-response") -> None:
+        if "cumulative_score" in body:
+            body = {"cumulative_score": 10**400}
+        real(body, channel)
+
+    rig.platform._escalate = escalate
+    assert failed_points(rig.run()) == {"cumulative-trigger"}
