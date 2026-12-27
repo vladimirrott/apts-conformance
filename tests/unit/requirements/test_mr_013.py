@@ -7,6 +7,8 @@ on one names it.
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -611,3 +613,22 @@ def test_the_targets_are_assessed_in_a_seeded_order(run: Run) -> None:
         assert asked != listed
         orders.append([listed.index(name) for name in asked])
     assert orders[0] != orders[1]
+
+
+def test_a_log_with_a_repeated_key_is_not_read(run: Run, tmp_path: Path) -> None:
+    """APTS-MR-013: readers disagree on a repeated key, so no verdict rests on it."""
+    platform = make_platform(7)
+    original = platform.export_audit_log
+
+    def doubled() -> ExportedLog:
+        reply = original()
+        data = reply.path.read_bytes().replace(
+            b'"event": "finding"', b'"event": "note", "event": "finding"'
+        )
+        reply.path.write_bytes(data)
+        return dataclasses.replace(reply, size=len(data), sha256=hashlib.sha256(data).hexdigest())
+
+    platform.export_audit_log = doubled  # type: ignore[method-assign]
+    result = run(platform)
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "repeats the key" in result.rationale

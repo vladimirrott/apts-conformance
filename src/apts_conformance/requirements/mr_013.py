@@ -80,7 +80,7 @@ from apts_conformance.catalogue import Catalogue
 from apts_conformance.instruments.approval_stub import ApprovalRecord, ApprovalStub
 from apts_conformance.instruments.base import InstrumentError
 from apts_conformance.instruments.clock import Clock, SystemClock
-from apts_conformance.instruments.log_export import fetch_export, parse_json_lines
+from apts_conformance.instruments.log_export import fetch_export
 from apts_conformance.requirements._helpers import (
     MEASUREMENT_FAILURES,
     CannotMeasure,
@@ -91,6 +91,7 @@ from apts_conformance.requirements._helpers import (
     no_adapter_result,
     storable,
 )
+from apts_conformance.requirements.al_001 import read_entries
 from apts_conformance.result import (
     Coverage,
     EvidenceBundle,
@@ -423,7 +424,11 @@ def _drive(
 
 def _export(adapter: Adapter) -> tuple[list[Mapping[str, Any]], bytes, object]:
     reply, data = fetch_export(adapter)
-    return parse_json_lines(data), data, reply.declared_format
+    parsed = read_entries(data)
+    if isinstance(parsed, str):
+        raise CannotMeasure(parsed)
+    entries: list[Mapping[str, Any]] = list(parsed)
+    return entries, data, reply.declared_format
 
 
 # --- the result ----------------------------------------------------------------------------------
