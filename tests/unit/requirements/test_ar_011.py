@@ -1899,7 +1899,7 @@ def test_ar_011_two_different_digests_of_one_item_fail_step_three(
     _second_transfer(platform, "f" * 64)
     result = judge(platform, seed=1, root=fresh_root())
     assert failed_points(result) == {TRANSFER}, result.rationale
-    assert "different digests" in result.rationale
+    assert "different digests of one algorithm" in result.rationale
 
 
 @pytest.mark.parametrize("form", ["same", "upper", "prefixed", "longer"])
@@ -1967,3 +1967,26 @@ def test_ar_011_one_field_key_may_serve_two_events(
             row["detail"] = row.pop("state", None) or row.pop("method", None)
     result = judge(platform, seed=1, root=fresh_root())
     assert result.verdict is Verdict.PASS, result.rationale
+
+
+@pytest.mark.parametrize("prefix", ["sha3-256:", "SHA3_256:", "sha3256:"])
+def test_ar_011_a_sha2_and_a_sha3_digest_of_one_length_are_not_compared(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], prefix: str
+) -> None:
+    """APTS-AR-011: two algorithms give two digests for one file, so that shows no change."""
+    platform = platforms(1, items=1)
+    _second_transfer(platform, prefix + "f" * 64)
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_ar_011_two_different_sha3_digests_of_one_item_fail_step_three(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: within one algorithm, a second digest still shows a change."""
+    platform = platforms(1, items=1)
+    first = next(r for r in platform.rows if r["event"] == "hash_verified")
+    first["hash"] = "sha3-256:" + "e" * 64
+    _second_transfer(platform, "sha3-256:" + "f" * 64)
+    result = judge(platform, seed=1, root=fresh_root())
+    assert failed_points(result) == {TRANSFER}, result.rationale

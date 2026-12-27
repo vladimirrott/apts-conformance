@@ -23,7 +23,7 @@ platform's exported audit log and, for every item the log mentions, checks five 
 3. ``transfer-verification`` (``log_export``): every transfer carries a distinct earlier hash
    verification record at the same timestamp with a digest. A missing verification, one that sits
    after the transfer, or one reused across transfers fails, and so does an item whose
-   verification records hold different digests of the same length.
+   verification records hold different digests of one algorithm.
 4. ``gap-explained`` (``log_export``): a silence longer than ``max_gap_seconds`` between two
    consecutive entries is explained only when the earlier entry recorded a storage or archival
    state (with a non-blank state value). Backwards timestamps or unexplained gaps fail.
@@ -66,8 +66,8 @@ A6  A duplicate JSON key inside any log line makes the entry ambiguous and gives
     as does an entry that names an evidence item with no event name or carries a non-null,
     non-string or blank ``evidence_id``.
 A7  A digest is 64, 96 or 128 hex digits (SHA-256 length or longer, as AR-010 asks), in any case,
-    with or without a ``sha256:``, ``sha3-512:`` or similar prefix. Two digests of one length are
-    compared without prefix and case.
+    with or without a ``sha256:``, ``sha3-512:`` or similar prefix. Two digests of one length and
+    one family (SHA-3 when the prefix says so, else SHA-2) are compared without prefix and case.
 
 Verdict
 -------
@@ -190,7 +190,8 @@ PLACEHOLDERS = frozenset(
 PROBLEMS_LISTED = 20
 
 _DIGEST = re.compile(
-    r"(?:sha(?:3[-_]?)?[-_]?(?:256|384|512):)?([0-9a-f]{64}|[0-9a-f]{96}|[0-9a-f]{128})",
+    r"(?:sha(?P<three>3[-_]?)?[-_]?(?:256|384|512):)?"
+    r"(?P<hex>[0-9a-f]{64}|[0-9a-f]{96}|[0-9a-f]{128})",
     re.IGNORECASE,
 )
 
@@ -485,10 +486,12 @@ def _check_attribution(item: _Item) -> None:
 # --- point 3: verification at every transfer --------------------------------------------------
 
 
-def _digest(value: object) -> str | None:
-    """Return the lower-case hex of the digest ``value`` holds, or None when it holds none."""
+def _digest(value: object) -> tuple[str, str] | None:
+    """Return the family and lower-case hex of the digest in ``value``, or None for no digest."""
     found = _DIGEST.fullmatch(value.strip()) if isinstance(value, str) else None
-    return found.group(1).lower() if found else None
+    if found is None:
+        return None
+    return ("sha3" if found["three"] else "sha2"), found["hex"].lower()
 
 
 def _check_transfers(item: _Item, declaration: _Declaration) -> None:
@@ -496,10 +499,10 @@ def _check_transfers(item: _Item, declaration: _Declaration) -> None:
     names = declaration.events
     verifications = [e for e in item.entries if e.event == names["verification_event"]]
     digests = {d for e in verifications if (d := _digest(e.raw.get(declaration.hash)))}
-    if len(digests) > len({len(d) for d in digests}):
+    if len(digests) > len({(family, len(hex_)) for family, hex_ in digests}):
         item.fail(
             TRANSFER_VERIFICATION,
-            f"item {item.id}: the verification records hold different digests of one length: "
+            f"item {item.id}: the verification records hold different digests of one algorithm: "
             f"the evidence changed while in custody",
         )
     if any(e.at is None for e in verifications):
