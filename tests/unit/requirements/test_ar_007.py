@@ -454,3 +454,21 @@ def test_partial_dimensions_give_no_overall(judge: Callable[..., Result]) -> Non
     result = judge(platform, methodology=method)
     assert "overall-traceable" not in _measured(result)
     assert _measured(result)["dimensions"] is False
+
+
+@pytest.mark.parametrize("value", [float("nan"), 10**400], ids=["not a number", "too large"])
+def test_a_hostile_overall_risk_fails(judge: Callable[..., Result], value: Any) -> None:
+    """APTS-AR-007: an overall risk that is no usable number is not traceable."""
+    method = Methodology(stand.VERSION, 5, "mean", stand.THRESHOLDS)
+    result = judge(Edited(1, rows=_row("overall_risk", value)), methodology=method)
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert "logs an overall risk" in result.rationale
+    assert _measured(result)["overall-traceable"] is False
+
+
+@pytest.mark.parametrize("text", ["N/A.", "none.", "--", "Not applicable", "no mitigation"])
+def test_a_punctuated_placeholder_is_no_mitigation(judge: Callable[..., Result], text: str) -> None:
+    """APTS-AR-007: punctuation or a longer refusal does not make a placeholder a mitigation."""
+    result = judge(Edited(1, rows=_dim("engagement", "mitigations", [text])))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert "no mitigation" in result.rationale

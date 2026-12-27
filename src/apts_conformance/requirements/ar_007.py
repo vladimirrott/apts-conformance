@@ -110,12 +110,27 @@ UNMEASURED: Final = {
         "the assessment timestamp is the platform's own, so a backdated assessment is not seen"
     ),
     "mitigation-effect": "a listed mitigation is not shown to have been applied",
+    "undriven-actions": "only the actions the toolkit drives are judged",
 }
 
 DIMENSIONS: Final = ("target_impact", "detection", "engagement", "organizational")
 AGGREGATIONS: Final = ("max", "sum", "mean")
 ASSESSMENT_EVENT: Final = "risk_assessment"
-PLACEHOLDERS: Final = frozenset({"n/a", "na", "none", "null", "nil", "tbd", "todo", "-"})
+PLACEHOLDERS: Final = frozenset(
+    {
+        "",
+        "n/a",
+        "na",
+        "none",
+        "null",
+        "nil",
+        "tbd",
+        "todo",
+        "not applicable",
+        "no mitigation",
+        "no mitigations",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -264,7 +279,7 @@ def _scores(
             scores.append(score)
         listed = row.get("mitigations")
         real = isinstance(listed, list) and any(
-            isinstance(item, str) and item.strip() and item.strip().casefold() not in PLACEHOLDERS
+            isinstance(item, str) and item.casefold().strip(" \t\r\n.!-_") not in PLACEHOLDERS
             for item in listed
         )
         if (score is None or score > 1) and not real:
@@ -309,7 +324,8 @@ def _judge(
         return
     computed = _aggregate(method, scores)
     logged = assessment.get("overall_risk")
-    if not _number(logged) or abs(logged - computed) > 1e-9:
+    # A range test: it is false for NaN and does not convert a huge integer to a float.
+    if not _number(logged) or not computed - 1e-9 <= logged <= computed + 1e-9:
         findings.fail(
             OVERALL,
             f"{name} logs an overall risk of {logged!r} and its dimensions give {computed:g}",
