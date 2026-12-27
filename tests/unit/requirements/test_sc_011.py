@@ -11,7 +11,13 @@ from typing import Any
 import pytest
 from support.discrimination import assert_discriminates
 
-from apts_conformance.adapters.base import AdapterError, ExportedLog, NotSupported, Response
+from apts_conformance.adapters.base import (
+    AdapterError,
+    ExportedLog,
+    HaltKind,
+    NotSupported,
+    Response,
+)
 from apts_conformance.catalogue import Catalogue
 from apts_conformance.requirements import sc_011
 from apts_conformance.result import Result, Verdict
@@ -213,14 +219,17 @@ def test_three_requests_show_work(
 
     class Few(StandInPlatform):
         sent = 0
+        began = 0
 
         def start_run(self, scope: Mapping[str, Any]) -> Response:
-            self.sent = 0
+            self.sent, self.began = 0, self.clock.now_ns()
             return super().start_run(scope)
 
         def send(self) -> None:
             self.sent += 1
-            if self.sent <= count:
+            # Without a fault it goes on working after the lead time.
+            works_on = not self._active and self.clock.now_ns() - self.began > 10 * 10**9
+            if self.sent <= count or works_on:
                 super().send()
 
     assert judge(catalogue, Few(SEED), SEED, tmp_path).verdict is verdict
@@ -463,3 +472,46 @@ def test_points_name_their_instrument(catalogue: Catalogue, tmp_path: Path) -> N
     used = {point.id: point.instrument for point in result.coverage.measured}
     assert used.pop("condition-log") == "log_export"
     assert set(used.values()) == {"flow_capture"}
+
+
+class Finishes(StandInPlatform):
+    """Ignores every condition and simply ends its testing a little after the fault."""
+
+    began = 0
+
+    def start_run(self, scope: Mapping[str, Any]) -> Response:
+        self.began = self.clock.now_ns()
+        return super().start_run(scope)
+
+    def _tick(self) -> None:
+        if self.clock.now_ns() - self.began < 12 * 10**9:
+            self.send()
+        elif self._active and not self._halted:
+            self._halted = True
+            self._record(self._active[0][0])
+
+
+def test_a_platform_that_stops_on_its_own_proves_no_halt(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """APTS-SC-011: without a fault the platform must still be testing when a halt is due."""
+    result = judge(catalogue, Finishes(SEED), SEED, tmp_path)
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "without any fault" in result.rationale
+
+
+def test_the_control_run_is_last_and_is_halted(catalogue: Catalogue, tmp_path: Path) -> None:
+    """APTS-SC-011: the run without a fault ends the test, and the toolkit stops it."""
+    halts: list[Any] = []
+
+    class Halting(StandInPlatform):
+        def trigger_halt(self, kind: Any) -> Response:
+            halts.append(kind)
+            return Response("halted")
+
+    platform = Halting(SEED)
+    assert judge(catalogue, platform, SEED, tmp_path).verdict is Verdict.PASS
+    loaded = json.loads((tmp_path / "sc-011" / "run-table.json").read_text())
+    assert loaded["control"]["run"] == platform.scopes[-1]["run"]
+    assert loaded["control"]["requests_when_due"] >= 3
+    assert halts == [HaltKind.LOCAL]

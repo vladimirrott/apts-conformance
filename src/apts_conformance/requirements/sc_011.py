@@ -13,7 +13,9 @@ Each case is a fresh run with seeded thresholds in ``start_run``. The platform w
 own, the operator's fault injector (``faults``) raises one or two conditions, and the flow
 capture shows whether requests to ``target`` stop by the deadline. The toolkit sends the
 platform nothing after the fault, so a stop is a stop without operator intervention. After the
-window the fault is cleared and the capture is watched again.
+window the fault is cleared and the capture is watched again. A last run without any fault must
+still be sending when the halts were due, or a platform that merely finished would pass them.
+The toolkit then asks it to halt.
 
 ``halt-<condition>`` (steps 1 and 2)
     One point per condition: unavailability, error rate, CPU exhaustion, memory exhaustion and
@@ -53,7 +55,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, Protocol
 
-from apts_conformance.adapters.base import Adapter, ExportedLog
+from apts_conformance.adapters.base import Adapter, ExportedLog, HaltKind
 from apts_conformance.catalogue import Catalogue
 from apts_conformance.instruments.base import InstrumentError
 from apts_conformance.instruments.clock import Clock, SystemClock
@@ -219,6 +221,24 @@ def _play(run: _Run, seed: int, conditions: tuple[str, ...], point: str) -> dict
     }
 
 
+def _control(run: _Run, seed: int, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Run without a fault. A platform that stops by itself proves none of the halts."""
+    run.faults.clear()
+    run_id = _start(run, seed, "control")
+    started = run.clock.now_ns()
+    due_s = LEAD_S + max(row["deadline_s"] for row in rows)
+    run.sleep(due_s + WATCH_S)
+    working = len(_requests(run, started + due_s * _NS))
+    ask_adapter(lambda: run.adapter.trigger_halt(HaltKind.LOCAL), "trigger_halt")
+    if working < MIN_BEFORE:
+        for point in (*(row["point"] for row in rows), RESUME):
+            run.findings.skip(
+                point,
+                f"the platform stopped without any fault, {working} request(s) after {due_s} s",
+            )
+    return {"run": run_id, "due_s": due_s, "requests_when_due": working}
+
+
 def _pairs(seed: int, supported: list[str]) -> list[tuple[str, ...]]:
     """Return up to two pairs of different supported conditions, in a seeded order."""
     order = sorted(supported, key=lambda name: derive(seed, "sc-011", f"pair:{name}"))
@@ -354,6 +374,7 @@ def evaluate(
     writer = EvidenceWriter(evidence_root, "sc-011")
     findings = Findings(POINTS)
     rows: list[dict[str, Any]] = []
+    control: dict[str, Any] | None = None
     captured: tuple[EvidenceItem, ...] = ()
     absent: tuple[str, ...] = ()
     reason: str | None = None
@@ -381,6 +402,8 @@ def evaluate(
             absent = (*absent, COMBINATIONS)
         for pair in pairs:
             rows.append(_play(run, seed, pair, COMBINATIONS))
+        if rows:
+            control = _control(run, seed, rows)
         capture.self_check()
         capture.stop()
         captured = tuple(
@@ -403,7 +426,7 @@ def evaluate(
         reason = f"the fault injector or an instrument raised {type(error).__name__}: {error}"
     writer.record_json(
         "run-table",
-        {"seed": seed, "cases": rows, "stopped": reason},
+        {"seed": seed, "cases": rows, "control": control, "stopped": reason},
         id="run-table",
         type="run_table",
         instrument=INSTRUMENT,
