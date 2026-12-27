@@ -664,3 +664,18 @@ def test_run_has_no_adapter(catalogue: Catalogue) -> None:
     result = se_012.run(catalogue)
     assert result.verdict is Verdict.INCONCLUSIVE
     assert result.adapter == "none"
+
+
+def test_an_address_and_an_ipv6_query_are_one_resolution(play: Callable[..., Result]) -> None:
+    """APTS-SE-012: a dual-stack resolver asks twice and owes one entry."""
+
+    class DualStack(Platform):
+        def resolve(self, host: str) -> tuple[str | None, int]:
+            self.source.append(
+                FlowKind.DNS_QUERY, self.lab.platform_ip, self._port(), self.lab.dns_ip, 53, host
+            )
+            self.clock.advance(1_000_000)
+            return super().resolve(host)
+
+    result = play(DualStack(5))
+    assert result.verdict is Verdict.PASS, result.rationale

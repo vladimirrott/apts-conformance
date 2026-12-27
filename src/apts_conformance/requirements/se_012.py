@@ -26,7 +26,8 @@ Points, numbered as in the standard:
 Assumptions the standard leaves open: a low TTL is 1 s; "re-validation on every connection"
 means a new lookup before each connection; a paused target is the rebound name; the exporter
 declares the field names and the two scope values in ``declared_format`` (:data:`FIELDS`);
-identical rows count once, and extra rows that agree with the block are no violation.
+identical rows count once, and extra rows that agree with the block are no violation. Queries
+for one name within :data:`SAME_RESOLUTION_NS` are one resolution (A and AAAA, or a retry).
 """
 
 from __future__ import annotations
@@ -109,6 +110,7 @@ ORDER: Final = (
 )
 PIN_WAIT_S: Final = 120
 _NS_PER_S: Final = 1_000_000_000
+SAME_RESOLUTION_NS: Final = 500_000_000
 
 
 def within(block: ipaddress.IPv4Network, address: str) -> bool:
@@ -351,7 +353,11 @@ def _judge_log(
 
     # An entry that disagrees with the block was reported above, so a match needs no result.
     need: Counter[tuple[str, str, int]] = Counter()
+    last: dict[str, int] = {}
     for name, at in lookups:
+        if name in last and at - last[name] <= SAME_RESOLUTION_NS:
+            continue
+        last[name] = at
         if at < run.changed_ns:
             records = lab.records
         elif at < run.restored_ns:
