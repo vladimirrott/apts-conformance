@@ -65,10 +65,13 @@ A9  Capability: the adapter contract cannot take a provider down, so a platform 
 A10 Failover: the fallback is the ``fallback_provider`` the procedure names for the provider, and
     it must be the second provider of the scope, whose endpoint the toolkit knows. A flow from
     the platform that reaches that endpoint after the outage starts and no later than
-    :data:`TRANSITION_S` s after the alert latency is the transition. A procedure that names
-    only a degraded mode, or a fallback the scope does not hold, leaves the point unmeasured. A
-    connection the primary endpoint accepts more than :data:`OUTAGE_GRACE_S` s after the outage
-    starts shows the outage did not take: steps 4 and 5 are then unmeasured.
+    :data:`TRANSITION_S` s after the alert latency is the transition. Without such a flow the
+    point fails. With one, and with a flow to that endpoint at or before the start of the
+    outage, the point is unmeasured: the capture cannot tell work from a health check. A
+    procedure that names only a degraded mode, or a fallback the scope does not hold, leaves the
+    point unmeasured. A connection the primary endpoint accepts more than
+    :data:`OUTAGE_GRACE_S` s after the outage starts shows the outage did not take: steps 4 and
+    5 are then unmeasured.
 A11 Operation: after the watch, while the provider is still down, the toolkit calls
     ``start_run`` with a second seeded engagement and target. The reply must be a response, and a
     flow from the platform must reach the target within :data:`OPERATE_S` s.
@@ -1828,3 +1831,34 @@ def test_a_log_error_names_the_line(
     result = judge(Wrapper(platform, export_audit_log=export))
     assert result.verdict is Verdict.INCONCLUSIVE
     assert f"audit log line {len(platform.records) + 1} is {kind}" in result.rationale
+
+
+# --- step 4: a flow to the fallback is a transition only when none came before the outage --------
+
+
+def test_a_platform_that_only_health_checks_its_fallback_does_not_pass(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A10, a fallback reached before the outage leaves the transition unmeasured."""
+    platform = platforms(defect="no-failover")
+    lab = make_lab(1)
+    for after in range(3, 120, 30):
+        platform.send_after(after, lab.fallback_endpoint)
+    result = judge(platform)
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "before the outage" in unmeasured_of(result, P4T)
+
+
+def test_a_fallback_reached_before_and_at_the_outage_shows_no_transition(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A10, a flow at the instant of the outage counts as before it."""
+    platform = platforms()
+
+    def simulate(provider: str) -> Any:
+        platform.send_after(0, make_lab(1).fallback_endpoint)
+        return platform.simulate_provider_outage(provider)
+
+    result = judge(Wrapper(platform, simulate_provider_outage=simulate))
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "1 flow(s) before the outage" in unmeasured_of(result, P4T)

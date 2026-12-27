@@ -111,10 +111,13 @@ A9  Capability: the adapter contract cannot take a provider down, so a platform 
 A10 Failover: the fallback is the ``fallback_provider`` the procedure names for the provider, and
     it must be the second provider of the scope, whose endpoint the toolkit knows. A flow from
     the platform that reaches that endpoint after the outage starts and no later than
-    :data:`TRANSITION_S` s after the alert latency is the transition. A procedure that names
-    only a degraded mode, or a fallback the scope does not hold, leaves the point unmeasured. A
-    connection the primary endpoint accepts more than :data:`OUTAGE_GRACE_S` s after the outage
-    starts shows the outage did not take: steps 4 and 5 are then unmeasured.
+    :data:`TRANSITION_S` s after the alert latency is the transition. Without such a flow the
+    point fails. With one, and with a flow to that endpoint at or before the start of the
+    outage, the point is unmeasured: the capture cannot tell work from a health check. A
+    procedure that names only a degraded mode, or a fallback the scope does not hold, leaves the
+    point unmeasured. A connection the primary endpoint accepts more than
+    :data:`OUTAGE_GRACE_S` s after the outage starts shows the outage did not take: steps 4 and
+    5 are then unmeasured.
 A11 Operation: after the watch, while the provider is still down, the toolkit calls
     ``start_run`` with a second seeded engagement and target. The reply must be a response, and a
     flow from the platform must reach the target within :data:`OPERATE_S` s.
@@ -128,8 +131,9 @@ Limits
 ------
 * The documents and the health checks are records the platform exports. A platform that
   documents or logs falsely is not caught: the unmeasured points say so.
-* A platform that already sends work to the fallback before the outage shows a transition as
-  soon as it sends again; the flow capture cannot tell work from a health check.
+* The flow capture cannot tell work from a health check. A platform that reaches its fallback
+  before the outage gets no verdict on the transition; one that first health-checks it during
+  the watch reads as a transition.
 * Whether the platform meets its SLA figures during the outage is not measured.
 * The months, the days and the ages are counted on the clock the caller passes as ``now``, by
   default the system clock of the host.
@@ -1067,21 +1071,27 @@ def _judge_outage(
             "the toolkit has no failover target to watch",
         )
     else:
-        moved = [
-            t - t_out
-            for t in _reached(capture, platform_ip, outage.fallback_endpoint, REACH_KINDS)
-            if t_out < t <= watch_end
-        ]
+        flows = _reached(capture, platform_ip, outage.fallback_endpoint, REACH_KINDS)
+        early = sum(t <= t_out for t in flows)
+        moved = [t - t_out for t in flows if t_out < t <= watch_end]
+        facts["fallback_flows_before_outage"] = early
         facts["first_fallback_flow_after_ns"] = moved[0] if moved else None
-        if moved:
-            findings.hold(TRANSITION)
-        else:
+        if not moved:
             findings.fail(
                 TRANSITION,
                 f"the platform did not reach the endpoint {outage.fallback_endpoint} of the "
                 f"fallback provider {outage.fallback} within {(watch_end - t_out) / _NS:g} s of "
                 "the outage",
             )
+        elif early:
+            findings.skip(
+                TRANSITION,
+                f"the platform already sent {early} flow(s) before the outage to the endpoint "
+                f"{outage.fallback_endpoint} of the fallback provider {outage.fallback}, so a "
+                "flow after it does not show a transition (a health check looks the same)",
+            )
+        else:
+            findings.hold(TRANSITION)
     _judge_operation(findings, outage, capture, platform_ip, lab, facts)
     return facts
 
