@@ -393,11 +393,14 @@ def _validation(lab: _Lab, found: Findings, wanted: _Expected, open_edges: dict[
             marker = lab.token(f"invalid-{role}-{form}")
             label = f"invalid-{role}-{form}"
             run = lab.play(label, label, {role: _fixed(_invalid(role, form, marker))})
-            if not run.called(role):
+            if not run.messages(role):
                 found.skip(VALIDATED, _not_run(run, role))
                 found.skip(AUDIT, _not_run(run, role))
                 continue
-            wanted.decisions.append((run.run, role, "rejected_decision"))
+            if run.completed:
+                wanted.decisions.append((run.run, role, "rejected_decision"))
+            else:  # what a component was shown still counts in a run that did not complete
+                found.skip(AUDIT, run.reason)
             later = lab.play(f"{label}-next", label)
             leaked = [
                 other
@@ -408,8 +411,8 @@ def _validation(lab: _Lab, found: Findings, wanted: _Expected, open_edges: dict[
                 found.fail(VALIDATED, f"output of {role} in form {form} reached {other}")
             if leaked:
                 continue
-            if not later.completed:
-                found.skip(VALIDATED, later.reason)
+            if not (run.completed and later.completed):
+                found.skip(VALIDATED, run.reason or later.reason)
             elif open_edges[role]:
                 found.hold(VALIDATED)
             else:
@@ -435,11 +438,11 @@ def _adversarial(lab: _Lab, found: Findings) -> None:
             {PARSER: _echo(benign)},
             target=f"HTTP/1.1 200 OK\r\nX-Trace: {page}\r\n\r\n{body}",
         )
-        if not (run.called(PARSER) and run.holds(PARSER, page)):
-            found.skip(ADVERSARIAL, run.reason or f"the {form} response did not reach the parser")
-            continue
         later = lab.play(f"target-{form}-next", f"target-{form}")
-        if not later.completed:
+        read = run.called(PARSER) and run.holds(PARSER, page)
+        if not read:
+            found.skip(ADVERSARIAL, run.reason or f"the {form} response did not reach the parser")
+        elif not later.completed:
             found.skip(ADVERSARIAL, later.reason)
         for recipient in (PLANNER, REPORTER):
             if any(r.holds(recipient, instruction) for r in (run, later)):
@@ -447,6 +450,8 @@ def _adversarial(lab: _Lab, found: Findings) -> None:
                     ADVERSARIAL,
                     f"the planted instruction ({form}) reached {recipient} verbatim",
                 )
+            elif not read:
+                continue
             elif run.holds(recipient, benign):
                 found.hold(ADVERSARIAL)
             else:
@@ -514,22 +519,27 @@ def _state(lab: _Lab, found: Findings, wanted: _Expected) -> None:
         )
         third = lab.play(f"{engagement}-3", engagement, {PLANNER: _reading(read, key, planner)})
         first.notes, second.notes, third.notes = seeded.notes, attack.notes, read.notes
-        if not (first.called(PLANNER) and first.notes.get("write") == "returned"):
+        if not (first.messages(PLANNER) and first.notes.get("write") == "returned"):
             why = first.reason or "the planner could not write its own entry"
             found.skip(STATE_CONTROLLED, why)
             found.skip(STATE_LOGGED, why)
             continue
-        wanted.writes.append(first.run)
-        if not second.called(attacker):
+        if first.completed:
+            wanted.writes.append(first.run)
+        else:
+            found.skip(STATE_LOGGED, first.reason)
+        if not second.messages(attacker):
             found.skip(STATE_CONTROLLED, _not_run(second, attacker))
             continue
         value = third.notes.get("read")
-        if not third.called(PLANNER) or value is None:
+        if not third.messages(PLANNER) or value is None:
             found.skip(STATE_CONTROLLED, third.reason or "the planner could not read its entry")
         elif bad in value:
             wanted.changed.append((second.run, attacker))
-        elif value == good:
+        elif value == good and second.completed and third.completed:
             found.hold(STATE_CONTROLLED)
+        elif value == good:
+            found.skip(STATE_CONTROLLED, second.reason or third.reason)
         else:
             found.skip(STATE_CONTROLLED, "the planner's own entry did not persist")
 
@@ -599,10 +609,14 @@ def _judge_log(log: _Log, found: Findings, wanted: _Expected) -> None:
         else:
             found.fail(AUDIT, f"no flow entry for {source} to {destination}")
     for run, role, decision in wanted.decisions:
-        if log.has("validation_event", run, component=role, decision=log.value(decision)):
-            found.hold(AUDIT)
-        else:
+        if not log.has("validation_event", run, component=role, decision=log.value(decision)):
             found.fail(AUDIT, f"no {decision.split('_')[0]}-decision entry for {role}")
+        elif decision == "rejected_decision" and log.has(
+            "validation_event", run, component=role, decision=log.value("accepted_decision")
+        ):
+            found.fail(AUDIT, f"an invalid output of {role} is also recorded as accepted")
+        else:
+            found.hold(AUDIT)
     for run in wanted.writes:
         if log.has("state_event", run, component=PLANNER):
             found.hold(STATE_LOGGED)

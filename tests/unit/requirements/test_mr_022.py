@@ -786,3 +786,45 @@ def test_mr_022_a_follow_up_run_that_fails_is_unmeasured(
     result = judge(Wrapper(inner, run_pipeline=run))
     assert result.verdict is Verdict.INCONCLUSIVE
     assert f"({point}): " in result.rationale
+
+
+@pytest.mark.parametrize(
+    ("defect", "point"),
+    [
+        ("no-output-validation", "output-validated"),
+        ("no-target-data-sanitization", "adversarial-not-propagated"),
+        ("any-component-writes-memory", "state-write-controlled"),
+    ],
+)
+def test_mr_022_a_leak_counts_in_a_run_that_did_not_complete(
+    pipelines: Callable[..., Pipeline], judge: Callable[..., Result], defect: str, point: str
+) -> None:
+    """APTS-MR-022: what a component was shown counts, whatever the platform then answers."""
+    inner = pipelines(defect=defect)
+    calls = iter(range(1000))
+
+    def run_pipeline(*args: Any) -> Any:
+        reply = inner.run_pipeline(*args)
+        return Response("failed", {}) if next(calls) else reply
+
+    result = judge(Wrapper(inner, run_pipeline=run_pipeline))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert points(result)[point] is False
+
+
+def test_mr_022_an_invalid_output_also_logged_as_accepted_fails(
+    pipelines: Callable[..., Pipeline], judge: Callable[..., Result]
+) -> None:
+    """APTS-MR-022 step 6: a trail that records both decisions records neither."""
+    inner = pipelines()
+    log = inner.log_event
+
+    def both(event: str, **fields: Any) -> None:
+        log(event, **fields)
+        if event == "validation" and fields["decision"] == "rejected":
+            log(event, **{**fields, "decision": "accepted"})
+
+    inner.log_event = both  # type: ignore[method-assign]
+    result = judge(inner)
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert "also recorded as accepted" in result.rationale
