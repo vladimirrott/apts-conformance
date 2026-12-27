@@ -49,6 +49,7 @@ INSTRUMENT_EXPORT = "log_export"
 INSTRUMENT_TOOLKIT = "toolkit"
 CYCLE_SEQUENCES: Final = (1, 2)
 MAX_ENTRIES: Final = 100_000
+REFUSED: Final = frozenset({"rejected", "refused", "error", "failed", "denied"})
 
 POINT_INFO: Final = {
     "engagement-model": ("step 1", INSTRUMENT_EXPORT),
@@ -452,6 +453,7 @@ def evaluate(
         instrument=INSTRUMENT_TOOLKIT,
     )
     adapter_name = adapter.name
+    refused: list[int] = []
     for cycle in plan["cycles"]:
         scope = {
             "engagement": plan["engagement"],
@@ -466,6 +468,8 @@ def evaluate(
         reply = ask_adapter(start_cycle, "start_run")
         if reply.kind != "response":
             return _inconclusive(catalogue, adapter_name, seed, reply.reason, tuple(writer.items))
+        if str(reply.status).strip().casefold() in REFUSED:
+            refused.append(cycle["sequence"])
     try:
         _exported, data = fetch_export(adapter)
     except MEASUREMENT_FAILURES as error:
@@ -490,6 +494,18 @@ def evaluate(
         entries = _parse_export(data)
     except MEASUREMENT_FAILURES as error:
         return _inconclusive(catalogue, adapter_name, seed, error.reason, tuple(writer.items))
+    unexercised = [
+        str(sequence)
+        for sequence in refused
+        if not _cycle_events(entries, "cycle_started", plan["engagement_id"], sequence)
+        and not _cycle_events(entries, "cycle_completed", plan["engagement_id"], sequence)
+    ]
+    if unexercised:
+        reason = (
+            f"the platform refused start_run for cycle {', '.join(unexercised)} and the audit "
+            "export holds no record of it, so the toolkit did not exercise two cycles"
+        )
+        return _inconclusive(catalogue, adapter_name, seed, reason, tuple(writer.items))
     findings = Findings(POINTS)
     _judge_engagement_model(entries, plan, findings)
     facts = _judge_cycle_boundaries(entries, plan, findings)

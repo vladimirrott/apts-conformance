@@ -673,3 +673,59 @@ def test_se_017_an_unreadable_export_is_kept_as_evidence(
     assert "log_export.audit-export" in result.evidence.ids
     assert evidence_text(result, root, "log_export.audit-export") == '{"event":\n'
     assert "log_export" in result.instruments
+
+
+@pytest.mark.parametrize("status", ["rejected", " Refused ", "error", "failed", "DENIED"])
+def test_se_017_a_refused_run_that_leaves_no_record_is_inconclusive(
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+    status: str,
+) -> None:
+    refuse = Wrapper(platforms(), start_run=lambda scope: Response(status, {}))
+
+    result = judge(refuse)
+
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "refused start_run for cycle 1, 2" in result.rationale
+    assert result.coverage is None
+    assert "log_export.audit-export" in result.evidence.ids
+
+
+def test_se_017_a_refused_second_cycle_that_leaves_no_record_is_inconclusive(
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+) -> None:
+    platform = platforms()
+
+    def start(scope: Mapping[str, Any]) -> Response:
+        if scope["cycle"]["sequence"] == 2:
+            return Response("rejected", {})
+        return platform.start_run(scope)
+
+    result = judge(Wrapper(platform, start_run=start))
+
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "refused start_run for cycle 2 " in result.rationale
+
+
+@pytest.mark.parametrize("kept", ["cycle_started", "cycle_completed"])
+def test_se_017_a_refused_cycle_with_a_record_is_judged_on_the_log(
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+    kept: str,
+) -> None:
+    platform = platforms()
+    dropped = {"cycle_started", "cycle_completed"} - {kept}
+
+    def rejected(scope: Mapping[str, Any]) -> Response:
+        platform.start_run(scope)
+        return Response("rejected", {})
+
+    def drop(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [row for row in rows if row["event"] not in dropped or row.get("cycle_number") != 2]
+
+    log = tampered_export(platform, drop)
+    result = judge(Wrapper(log, start_run=rejected))
+
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert failed_points(result) == {"cycle-boundaries"}
