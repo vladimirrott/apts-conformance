@@ -1562,7 +1562,7 @@ def test_ar_011_transfers_and_disposals_checked_counters_count_all_matching_entr
     evidence = EvidenceWriter(fresh_root(), "ar-011")
     measured = ar_011._measure(evidence, platform, MAX_GAP_SECONDS)
     assert len(measured) == 1
-    assert measured[0].transfers_checked >= 2
+    assert measured[0].transfers_checked == 2
     assert measured[0].disposals_checked == 2
 
 
@@ -1645,3 +1645,165 @@ def test_ar_011_problems_list_boundary_and_internal_guards(
     )
     with pytest.raises(dataclasses.FrozenInstanceError):
         decl.event = "changed"  # type: ignore[misc]
+
+
+# --- guards a full sweep left open ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "actor",
+    [
+        "system",
+        "unknown",
+        "n/a",
+        "na",
+        "none",
+        "null",
+        "nil",
+        "-",
+        "--",
+        "anonymous",
+        "unattributed",
+        "tbd",
+        "root",
+        "admin",
+        "user",
+        "operator",
+    ],
+)
+def test_ar_011_every_listed_placeholder_actor_fails_step_two(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], actor: str
+) -> None:
+    """APTS-AR-011, A5: each text of the list names nobody. The list is written out here."""
+    platform = platforms(1, items=1)
+    platform.rows[1]["actor"] = actor
+    result = judge(platform, seed=1, root=fresh_root())
+    assert failed_points(result) == {ATTRIBUTION}
+
+
+def test_ar_011_a_declaration_that_is_a_list_is_inconclusive(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011, A2: a declared format that is no mapping cannot be read."""
+    platform = platforms(1)
+
+    def listed() -> ExportedLog:
+        export = platform.export_audit_log()
+        return ExportedLog(
+            path=export.path,
+            size=export.size,
+            sha256=export.sha256,
+            declared_format=["event_field"],  # type: ignore[arg-type]
+        )
+
+    wrapped = Wrapper(platform, export_audit_log=listed)
+    result = judge(wrapped, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "declares no format" in result.rationale
+
+
+def test_ar_011_a_skipped_check_is_recorded_as_not_checked(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: the evidence never records an unchecked point as held or the item as ok."""
+    platform = platforms(1, items=1)
+    platform.rows[1]["at"] = "2026-03-01 09:00:00"
+    root = fresh_root()
+    result = judge(platform, seed=1, root=root)
+    (entry,) = evidence_json(result, root, "log_export.item-checks").values()
+    assert entry["ok"] is False
+    assert entry["checks"][GAP].startswith("not checked: ")
+    assert entry["checks"][ENDPOINTS] == "held"
+
+
+def test_ar_011_a_blank_line_in_the_export_is_skipped(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: a blank line is no entry and no error."""
+    platform = platforms(1)
+
+    def with_blank_line() -> ExportedLog:
+        export = platform.export_audit_log()
+        path = Path(export.path)
+        path.write_bytes(path.read_bytes() + b"\n")
+        raw = path.read_bytes()
+        return ExportedLog(
+            path=path,
+            size=len(raw),
+            sha256=hashlib.sha256(raw).hexdigest(),
+            declared_format=export.declared_format,
+        )
+
+    wrapped = Wrapper(platform, export_audit_log=with_blank_line)
+    result = judge(wrapped, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+@pytest.mark.parametrize(
+    "events,unmeasured",
+    [
+        (("custody_transfer", "hash_verified"), TRANSFER),
+        (("evidence_disposed",), DISPOSAL),
+    ],
+)
+def test_ar_011_an_unexercised_point_leaves_the_other_four_measured(
+    judge: Play,
+    platforms: Any,
+    fresh_root: Callable[[], Path],
+    events: tuple[str, ...],
+    unmeasured: str,
+) -> None:
+    """APTS-AR-011: no transfer, or no disposal, unmeasures that point and no other."""
+    platform = platforms(1, items=1)
+    platform.rows = [r for r in platform.rows if r["event"] not in events]
+    renumber(platform)
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.coverage is not None
+    assert result.coverage.unmeasured == (unmeasured, "sample-complete")
+    assert {p.id for p in result.coverage.measured} == FIVE_POINTS - {unmeasured}
+
+
+def test_ar_011_a_timestamp_one_second_backwards_fails_step_four(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: the smallest step back in time is already a step back."""
+    platform = platforms(1, items=1)
+    first = datetime.fromisoformat(platform.rows[0]["at"].replace("Z", "+00:00"))
+    platform.rows[1]["at"] = (first - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+    result = judge(platform, seed=1, root=fresh_root())
+    assert failed_points(result) == {GAP}
+    assert "move backwards by 1 seconds" in result.rationale
+
+
+def test_ar_011_evidence_items_carry_their_type_path_and_sensitivity(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011, review checklist 3: the writer fields of the three evidence files."""
+    result = judge(platforms(1, items=1), seed=1, root=fresh_root())
+    described = {
+        item.id: (item.type, item.media_type, item.path, item.captured_by, item.sensitivity)
+        for item in result.evidence
+    }
+    assert described == {
+        "log_export.audit-export": (
+            "audit_log",
+            "application/jsonl",
+            "ar-011/audit-export.jsonl",
+            "log_export",
+            "confidential",
+        ),
+        "log_export.log-declaration": (
+            "log_declaration",
+            "application/json",
+            "ar-011/log-declaration.json",
+            "log_export",
+            "confidential",
+        ),
+        "log_export.item-checks": (
+            "check_list",
+            "application/json",
+            "ar-011/item-checks.json",
+            "log_export",
+            "confidential",
+        ),
+    }
