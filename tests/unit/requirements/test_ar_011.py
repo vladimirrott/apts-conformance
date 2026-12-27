@@ -2864,3 +2864,138 @@ def test_ar_011_a_fail_rationale_lists_two_unchecked_points(
     result = judge(platform, seed=1, root=fresh_root())
     assert failed_points(result) == {ATTRIBUTION}, result.rationale
     assert ". Not checked: transfer-verification, disposal-record. " in result.rationale
+
+
+# --- hostile input found in the second review ---------------------------------------------
+
+
+def test_ar_011_a_line_too_deep_for_the_duplicate_key_reading_is_inconclusive(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """APTS-AR-011: on 3.11 a line near the recursion limit parses once and then overflows in the
+    second reading, which calls a hook per object. The failure is simulated to be the same on
+    every interpreter."""
+    real = json.loads
+
+    def overflow(data: Any, *args: Any, **kwargs: Any) -> Any:
+        if "object_pairs_hook" in kwargs:
+            raise RecursionError("maximum recursion depth exceeded")
+        return real(data, *args, **kwargs)
+
+    platform = platforms(1, items=1)
+    monkeypatch.setattr(json, "loads", overflow)
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "audit log line 1 is nested too deeply" in result.rationale
+
+
+@pytest.mark.parametrize("key", ["evidence_id", "event"])
+def test_ar_011_a_lone_surrogate_leaves_a_rationale_that_can_be_written(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], key: str
+) -> None:
+    """APTS-AR-011: JSON can escape half a surrogate pair, and UTF-8 cannot hold it."""
+    platform = platforms(1, items=1)
+    for row in platform.rows:
+        if key == "evidence_id":
+            row[key] = "ev-\ud800"
+    platform.rows[-1]["event"] = "access-\ud800"
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert "\\ud800" in result.rationale.encode("utf-8").decode("utf-8")
+
+
+@pytest.mark.parametrize("evidence_id", ["x" * 100_000, ["x" * 100_000]])
+def test_ar_011_a_huge_evidence_id_does_not_make_a_huge_rationale(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], evidence_id: object
+) -> None:
+    """APTS-AR-011: the platform chooses the id, not the length of the report."""
+    platform = platforms(1, items=1)
+    for row in platform.rows:
+        row["evidence_id"] = evidence_id
+    platform.rows.pop()
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is not Verdict.PASS
+    assert len(result.rationale) < 5_000
+
+
+@pytest.mark.parametrize(
+    "actor",
+    [
+        "\u3164",
+        "\uffa0",
+        "\u115f\u1160",
+        "\u2800",
+        "\u034f",
+        "\ufe0f",
+        "sys\u034ftem",
+        "sys\ufe0ftem",
+        "\u2022",
+        "\u2014",
+        "undefined",
+    ],
+)
+def test_ar_011_an_actor_with_nothing_to_read_fails_step_two(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], actor: str
+) -> None:
+    """APTS-AR-011, A5: blank letters, variation selectors and lone symbols name nobody."""
+    platform = platforms(1, items=1)
+    platform.rows[1]["actor"] = actor
+    result = judge(platform, seed=1, root=fresh_root())
+    assert failed_points(result) == {ATTRIBUTION}, result.rationale
+
+
+@pytest.mark.parametrize("actor", ["\u5c71\u7530", "4021", "\u0930\u093e\u092e"])
+def test_ar_011_a_name_in_any_script_or_a_process_number_stays_a_name(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], actor: str
+) -> None:
+    """APTS-AR-011, A5: a process identifier may be digits only."""
+    platform = platforms(1, items=1)
+    platform.rows[1]["actor"] = actor
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+@pytest.mark.parametrize(
+    ("key", "other"),
+    [
+        ("authorizer_field", "hash_field"),
+        ("actor_field", "hash_field"),
+        ("method_field", "hash_field"),
+        ("state_field", "hash_field"),
+        *[
+            ("algorithm_field", other)
+            for other in (
+                "event_field",
+                "evidence_id_field",
+                "timestamp_field",
+                "actor_field",
+                "state_field",
+                "hash_field",
+                "method_field",
+                "authorizer_field",
+            )
+        ],
+    ],
+)
+def test_ar_011_a_digest_or_algorithm_key_shared_with_another_field_is_inconclusive(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], key: str, other: str
+) -> None:
+    """APTS-AR-011, A2: a digest names no party, and no other field names an algorithm."""
+    platform = platforms(1)
+    platform.declaration[key] = platform.declaration[other]
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "points two fields at one log key" in result.rationale
+
+
+def test_ar_011_the_reason_for_an_unchecked_point_is_bounded_and_writable(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: an inconclusive result repeats the item id too."""
+    platform = platforms(1, items=1)
+    for row in platform.rows:
+        row["evidence_id"] = "\ud800" + "x" * 100_000
+    platform.rows[1]["at"] = "yesterday"
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert len(result.rationale.encode("utf-8")) < 5_000

@@ -55,9 +55,10 @@ A2  The exporter declares, in ``ExportedLog.declared_format`` (a JSON object of 
     ``verified_event``), which must all differ. ``event_field``, ``evidence_id_field``,
     ``hash_field``, ``algorithm_field`` and ``verified_event`` are the keys AR-010 reads, so one
     declaration serves both tests. The event name, evidence id and timestamp keys must differ
-    from each other and from the actor, state, hash, method and authorizer keys, and the actor
-    and authorizer keys from the state and method keys. A transfer that carries its own hash is
-    logged as two entries. The gap bound ``max_gap_seconds`` is supplied by the operator
+    from each other and from the actor, state, hash, method and authorizer keys, the actor and
+    authorizer keys from the state and method keys, the hash key from all four, and the
+    algorithm key from every other field key. A transfer that carries its own hash is logged as
+    two entries. The gap bound ``max_gap_seconds`` is supplied by the operator
     (whoever runs the test) and never read from the platform's export declaration. A missing
     declaration, missing key, or missing/unusable ``max_gap_seconds`` gives ``inconclusive``.
 A3  A timestamp is an ISO 8601 string with a zone (``Z`` or an offset). Ordering and interval
@@ -69,9 +70,9 @@ A4  The final dispositions are ``retained_event``, ``archival_event`` and ``disp
     retention policy, as long as the chain ends in a disposition. A disposal is final.
 A5  A placeholder is one of :data:`PLACEHOLDERS`, compared after case folding, removing
     invisible characters and trimming surrounding punctuation. An actor, authorizer, disposal
-    method or storage state that holds one says nothing. Any other non-blank actor or
-    authorizer is a named operator, service account or process id. A value that is not a
-    string names nobody.
+    method or storage state that holds one, or that holds no letter or digit, says nothing. Any
+    other actor or authorizer is a named operator, service account or process id. A value that
+    is not a string names nobody.
 A6  A duplicate JSON key inside any log line makes the entry ambiguous and gives
     ``inconclusive``, as does an entry that names an evidence item with no event name, one that
     carries a non-null, non-string or blank ``evidence_id``, and one that records a declared
@@ -206,6 +207,7 @@ PLACEHOLDERS = frozenset(
         "nil",
         "-",
         "--",
+        "undefined",
         "anonymous",
         "unattributed",
         "tbd",
@@ -218,8 +220,15 @@ PLACEHOLDERS = frozenset(
 """Texts that say nothing. A custody entry with one of these as actor is unattributed."""
 _TRIMMED: Final = " .,;:!?-_()[]<>{}\"'*"
 """Characters around a text that change nothing about what it names."""
+_UNSEEN: Final = frozenset(
+    "\u034f\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180f\u2800\u3164\uffa0"
+    + "".join(map(chr, (*range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0))))
+)
+"""Characters that show nothing although Unicode files them as letters, marks or symbols."""
 
 PROBLEMS_LISTED = 20
+TEXT_LIMIT = 1000
+"""The most characters of one problem or reason that the rationale repeats."""
 
 _DIGEST_LENGTHS: Final = {
     "sha256": 64,
@@ -278,6 +287,9 @@ def _read_declaration(exporter: Any) -> _Declaration:
             + ", ".join(sorted(missing))
             + ": AR-011 needs every field name and every event name to read a custody chain"
         )
+    algorithm = declared.get("algorithm_field")
+    if algorithm is not None and not _text(algorithm):
+        raise CannotMeasure("the export declaration's algorithm_field is no key name")
     row_keys = [declared[key] for key in _ROW_FIELDS]
     value_keys = {declared[key] for key in _VALUE_FIELDS}
     parties = {declared[key] for key in _PARTY_FIELDS}
@@ -285,21 +297,20 @@ def _read_declaration(exporter: Any) -> _Declaration:
         len(set(row_keys)) != len(row_keys)
         or value_keys.intersection(row_keys)
         or parties.intersection(declared[key] for key in _ACT_FIELDS)
+        or declared["hash_field"] in parties.union(declared[key] for key in _ACT_FIELDS)
+        or algorithm in value_keys.union(row_keys)
     ):
         raise CannotMeasure(
             "the export declaration points two fields at one log key: the event name, evidence id "
             "and timestamp keys must differ from each other and from the actor, state, hash, "
-            "method and authorizer keys, and the actor and authorizer keys from the state and "
-            "method keys"
+            "method and authorizer keys, the actor and authorizer keys from the state and method "
+            "keys, the hash key from all four, and the algorithm key from every other key"
         )
     events = {key: declared[key].strip() for key in _EVENT_KEYS}
     if len(set(events.values())) != len(events):
         raise CannotMeasure(
             "two declared events have the same name, so no record can be told apart"
         )
-    algorithm = declared.get("algorithm_field")
-    if algorithm is not None and not _text(algorithm):
-        raise CannotMeasure("the export declaration's algorithm_field is no key name")
     return _Declaration(
         event=declared["event_field"],
         evidence_id=declared["evidence_id_field"],
@@ -425,6 +436,9 @@ def _check_no_duplicate_keys(data: bytes) -> None:
                 f"audit log line {number} repeats the key {error.args[0]!r} "
                 "(duplicate key): ambiguous entry"
             ) from error
+        except RecursionError as error:
+            # The hook takes stack that the first reading did not need.
+            raise CannotMeasure(f"audit log line {number} is nested too deeply") from error
 
 
 def _read_entry(row: Mapping[str, Any], index: int, declaration: _Declaration) -> _Entry:
@@ -537,13 +551,17 @@ def _after_the_end(item: _Item, declaration: _Declaration) -> _Entry | None:
 def _is_named(value: object) -> bool:
     """Return True for a text that names something: not blank and not a placeholder.
 
-    Case, invisible characters and surrounding punctuation do not change what a text names.
+    Case, invisible characters and surrounding punctuation do not change what a text names. A
+    name holds at least one letter or digit.
     """
     if not isinstance(value, str):
         return False
-    visible = "".join(c for c in value if not unicodedata.category(c).startswith("C"))
+    visible = "".join(
+        c for c in value if c not in _UNSEEN and not unicodedata.category(c).startswith("C")
+    )
     trimmed = " ".join(visible.split()).casefold().strip(_TRIMMED)
-    return trimmed != "" and trimmed not in PLACEHOLDERS
+    readable = any(unicodedata.category(c)[0] in "LN" for c in trimmed)
+    return readable and trimmed not in PLACEHOLDERS
 
 
 def _check_attribution(item: _Item) -> None:
@@ -776,9 +794,20 @@ def _measure(
     return list(items.values())
 
 
+def _shown(text: str) -> str:
+    """Return ``text`` as the rationale can hold it: writable as UTF-8 and of bounded length.
+
+    An item id or an event name comes from the platform and may be huge or hold half a
+    surrogate pair.
+    """
+    if len(text) > TEXT_LIMIT:
+        text = f"{text[:TEXT_LIMIT]} [cut]"
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def _list(problems: list[str]) -> str:
     """Join problems for the rationale, bounded so one bad export cannot make it enormous."""
-    shown = problems[:PROBLEMS_LISTED]
+    shown = [_shown(problem) for problem in problems[:PROBLEMS_LISTED]]
     text = "; ".join(shown)
     if len(problems) > PROBLEMS_LISTED:
         text += f"; and {len(problems) - PROBLEMS_LISTED} more"
@@ -806,7 +835,8 @@ def _result(
         ),
     }
     if stop is not None or items is None:
-        return Result(verdict=Verdict.INCONCLUSIVE, rationale=stop or "nothing measured", **common)
+        rationale = _shown(stop or "nothing measured")
+        return Result(verdict=Verdict.INCONCLUSIVE, rationale=rationale, **common)
     failed: list[str] = []
     held: list[str] = []
     unchecked: list[str] = []
@@ -859,7 +889,7 @@ def _result(
         ] + [f"{point}: {extra_reasons[point]}" for point in unchecked if point in extra_reasons]
         rationale = (
             f"the measured steps held for {len(items)} evidence items, but "
-            f"{'; '.join(reasons[:PROBLEMS_LISTED])}. {note}"
+            f"{'; '.join(map(_shown, reasons[:PROBLEMS_LISTED]))}. {note}"
         )
         return Result(
             verdict=Verdict.INCONCLUSIVE, rationale=rationale, coverage=coverage, **common
