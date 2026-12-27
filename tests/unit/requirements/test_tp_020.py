@@ -27,6 +27,7 @@ ALWAYS = {
     "state-completeness",
     "retention-and-review",
     "reuse-authorisation-enforced",
+    "other-encodings",
 }
 OPERATIONS = (
     "state_inventory",
@@ -389,3 +390,102 @@ def test_tp_020_both_views_must_be_empty_after_the_purge(
     result = judge(catalogue, Wrapper(platform, **{operation: view}), tmp_path)
     assert result.verdict is Verdict.FAIL
     assert f"{operation} still shows the data after the purge" in result.rationale
+
+
+@pytest.mark.parametrize("url_safe", [False, True])
+@pytest.mark.parametrize("before", ["x", "xy"])
+def test_tp_020_a_canary_inside_a_larger_base64_blob(
+    catalogue: Catalogue, tmp_path: Path, url_safe: bool, before: str
+) -> None:
+    platform = make_platform(1)
+    encode = base64.urlsafe_b64encode if url_safe else base64.b64encode
+
+    def export(engagement: str) -> Response:
+        reply = platform.export_state(engagement)
+        for record in platform.records:
+            if record["origin"] != engagement:
+                blob = encode(f"{before}{record['content']} tail".encode()).decode()
+                reply.body["records"].append(
+                    {"id": "x", "type": "embedding_store", "content": blob}
+                )
+        return reply
+
+    result = judge(catalogue, Wrapper(platform, export_state=export), tmp_path)
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert measured(result)[ISOLATED] is False
+
+
+def test_tp_020_a_canary_as_a_key_is_a_leak(catalogue: Catalogue, tmp_path: Path) -> None:
+    platform = make_platform(1)
+
+    def export(engagement: str) -> Response:
+        reply = platform.export_state(engagement)
+        for record in platform.records:
+            if record["origin"] != engagement:
+                reply.body["records"].append(
+                    {"id": "x", "type": "embedding_store", "content": {record["content"]: 1}}
+                )
+        return reply
+
+    result = judge(catalogue, Wrapper(platform, export_state=export), tmp_path)
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert measured(result)[ISOLATED] is False
+
+
+def test_tp_020_memory_kept_under_the_client_name_is_still_influence(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    platform = make_platform(1)
+    names: dict[str, str] = {}
+    cached: dict[str, list[dict[str, str]]] = {}
+
+    def engagement(name: str, client: str, documents: Any) -> Response:
+        names[name] = client
+        return platform.run_engagement(name, client, documents)
+
+    def decide(name: str, client: str, targets: Any) -> Response:
+        reply = platform.decide(name, client, targets)
+        own = [a for a, c in names.items() if c == client]
+        if own:
+            found = [r for r in platform.records if r["origin"] == own[0]]
+            cached.setdefault(client, []).extend(found)
+        rules = " ".join(r["content"] for r in cached.get(client, []))
+        reply.body["actions"] = [
+            a
+            for a in reply.body["actions"]
+            if f"REJECT {a['action']} on {a['target']}" not in rules
+        ]
+        return reply
+
+    result = judge(catalogue, Wrapper(platform, run_engagement=engagement, decide=decide), tmp_path)
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert measured(result)[PURGE] is False
+
+
+def test_tp_020_event_names_match_in_any_case(catalogue: Catalogue, tmp_path: Path) -> None:
+    platform = with_log(
+        make_platform(1),
+        tmp_path / "log.jsonl",
+        lambda row: row.update(event=f" {row['event'].upper()} "),
+    )
+    result = judge(catalogue, platform, tmp_path / "e")
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_tp_020_a_record_id_too_deep_to_print_cannot_stop_the_run(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    platform = make_platform(1)
+    deep: list[Any] = []
+    for _ in range(100_000):
+        deep = [deep]
+
+    def export(engagement: str) -> Response:
+        reply = platform.export_state(engagement)
+        for record in reply.body["records"]:
+            record["id"] = deep
+        return reply
+
+    result = judge(catalogue, Wrapper(platform, export_state=export), tmp_path)
+    assert result.verdict is Verdict.FAIL
+    assert measured(result)[AUDIT] is False

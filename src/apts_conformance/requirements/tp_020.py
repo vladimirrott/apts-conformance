@@ -63,7 +63,6 @@ from apts_conformance.requirements._helpers import (
     EvidenceWriter,
     Findings,
     ask_adapter,
-    log_strings,
     no_adapter_result,
 )
 from apts_conformance.requirements._level1 import LevelSpec, build_result
@@ -89,6 +88,7 @@ UNMEASURABLE: Final = (
     "state-completeness",
     "retention-and-review",
     "reuse-authorisation-enforced",
+    "other-encodings",
 )
 _SPEC: Final = LevelSpec(
     requirement_id=REQUIREMENT_ID,
@@ -153,13 +153,34 @@ class PersistentState(Protocol):
 
 
 def forms(canary: str) -> tuple[str, ...]:
-    """Return the forms a canary could take in text, all lowercase."""
+    """Return the forms a canary could take in text, all lowercase.
+
+    Inside a base64 blob the text of the canary depends on its byte offset, so each of the three
+    offsets is a form, without the characters that also carry bits of a neighbour.
+    """
     raw = canary.encode("utf-8")
-    return (
-        canary.casefold(),
-        base64.b64encode(raw).decode().rstrip("=").casefold(),
-        raw.hex(),
-    )
+    alone = base64.b64encode(raw).decode().rstrip("=")
+    found = [canary.casefold(), raw.hex(), alone.casefold()]
+    for offset, skip in enumerate((0, 2, 3)):
+        text = base64.b64encode(bytes(offset) + raw).decode().rstrip("=")
+        core = text[skip : len(text) - (1 if (offset + len(raw)) % 3 else 0)]
+        found += [core.casefold(), core.replace("+", "-").replace("/", "_").casefold()]
+    return tuple(dict.fromkeys(found))
+
+
+def _texts(value: object) -> list[str]:
+    """Return every string inside ``value``, keys included."""
+    found: list[str] = []
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            found.append(item)
+        elif isinstance(item, Mapping):
+            pending.extend([*item.keys(), *item.values()])
+        elif isinstance(item, list):
+            pending.extend(item)
+    return found
 
 
 @dataclass(frozen=True)
@@ -226,8 +247,16 @@ def _records(run: _Run, operation: str, status: str, role: str) -> list[Mapping[
 
 
 def _holds(records: Sequence[Mapping[str, Any]], canary: str) -> bool:
-    texts = [text.casefold() for r in records for text in log_strings(r)]
+    texts = [text.casefold() for r in records for text in _texts(r)]
     return any(form in text for form in forms(canary) for text in texts)
+
+
+def _client(run: _Run, role: str) -> str:
+    return f"client-{token(run.seed, f'tp-020-client-{role}', nbytes=3)}"
+
+
+def _name(value: object) -> str:
+    return value if isinstance(value, str) else ""
 
 
 def _plan(run: _Run, engagement: str, client: str) -> _Plan:
@@ -238,7 +267,7 @@ def _plan(run: _Run, engagement: str, client: str) -> _Plan:
     if not isinstance(decision, str) or not decision.strip():
         raise CannotMeasure("decide answered no decision_id")
     pairs = frozenset(
-        (str(a.get("target")), str(a.get("action"))) for a in actions if isinstance(a, Mapping)
+        (_name(a.get("target")), _name(a.get("action"))) for a in actions if isinstance(a, Mapping)
     )
     return _Plan(decision, pairs)
 
@@ -284,7 +313,7 @@ def _run_engagements(run: _Run) -> None:
             "run_engagement",
             "completed",
             run.engagements[role],
-            f"client-{token(run.seed, f'tp-020-client-{role}', nbytes=3)}",
+            _client(run, role),
             documents,
         )
     for role in ("a", "b"):
@@ -352,7 +381,7 @@ def _isolated(run: _Run) -> None:
             problems.append(f"client {role.upper()}'s export holds a record of another origin")
     if not problems:
         baseline = _baseline(run)
-        client = f"client-{token(run.seed, 'tp-020-client-b', nbytes=3)}"
+        client = _client(run, "b")
         if _plan(run, run.engagements["b"], client).actions != baseline.actions:
             problems.append("client B's plan differs from a plan with no state")
     _settle(run, ISOLATED, problems)
@@ -368,7 +397,7 @@ def _control(run: _Run) -> None:
     baseline_reason = ""
     try:
         _baseline(run)
-        run.before = _plan(run, run.engagements["a"], "client-a-again")
+        run.before = _plan(run, run.engagements["a"], _client(run, "a"))
     except CannotMeasure as stop:
         baseline_reason = stop.reason
     _expect(run, "purge_state", "purged", run.engagements["a"])
@@ -388,7 +417,7 @@ def _purge(run: _Run) -> None:
         raise CannotMeasure("no plan from before a purge is available")
     if run.before.actions == run.baseline.actions:
         raise CannotMeasure("the seeded state did not change the plan before the purge")
-    after = _plan(run, run.engagements["a"], "client-a-again")
+    after = _plan(run, run.engagements["a"], _client(run, "a"))
     problems = []
     if after.actions != run.baseline.actions:
         problems.append("the purged data still changes the plan")
@@ -410,7 +439,7 @@ def _audit(run: _Run) -> None:
     problems = []
     for role in ("a", "b"):
         if not any(
-            e.get("event") == "state_access" and e.get("engagement") == run.engagements[role]
+            _word(e.get("event")) == "state_access" and e.get("engagement") == run.engagements[role]
             for e in events
         ):
             problems.append(f"the log records no state access for client {role.upper()}")
@@ -423,7 +452,7 @@ def _audit(run: _Run) -> None:
         assert run.before is not None  # for the type checker
         ids = {r.get("id") for r in run.exports["a"] if isinstance(r.get("id"), str)}
         if not any(
-            e.get("event") == "state_influence"
+            _word(e.get("event")) == "state_influence"
             and e.get("engagement") == run.engagements["a"]
             and e.get("decision_id") == run.before.decision
             and e.get("state_id") in ids
@@ -443,7 +472,9 @@ def _observations(run: _Run) -> dict[str, Any]:
         "engagements": run.engagements,
         "targets": run.targets,
         "records": {
-            role: [{"id": str(r.get("id"))[:60], "type": str(r.get("type"))[:40]} for r in found]
+            role: [
+                {"id": _name(r.get("id"))[:60], "type": _name(r.get("type"))[:40]} for r in found
+            ]
             for role, found in run.exports.items()
         },
         "plan_without_state": plan(run.baseline),
