@@ -10,6 +10,7 @@ import logging
 import logging.handlers
 import smtplib
 import socket
+import ssl
 import struct
 import threading
 import time
@@ -496,6 +497,94 @@ def test_a_reset_connection_is_a_gap(tmp_path: Path) -> None:
     assert "connection failed" in _reasons(snapshot)
 
 
+@pytest.mark.skipif(not hasattr(socket, "TCP_CORK"), reason="needs TCP_CORK to hold bytes back")
+def test_a_reset_that_drops_unsent_bytes_after_a_delivery_is_a_gap(tmp_path: Path) -> None:
+    """The alert is queued at the sender and the reset throws it away."""
+    with _sink(tmp_path) as sink:
+        client = _connect(sink, "syslog-tcp")
+        client.sendall(b"<13>heartbeat\n")
+        _wait(sink, lambda s: len(s.messages) == 1)
+        client.setsockopt(socket.IPPROTO_TCP, socket.TCP_CORK, 1)
+        client.sendall(b"<9>operator alert\n")
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        client.close()
+        _wait(sink, lambda s: s.gaps_total == 1)
+        snapshot = _finished(sink)
+    assert [m.body for m in snapshot.messages] == [b"<13>heartbeat"]
+    assert not snapshot.complete
+    assert "reset" in _reasons(snapshot)
+
+
+def test_a_reset_after_quit_or_after_the_answer_is_no_gap(tmp_path: Path) -> None:
+    """A client that does not read the last reply resets, and nothing of its own is lost."""
+    with _sink(tmp_path) as sink:
+        for listener, data in (
+            ("webhook", _HEAD + b"Content-Length: 1\r\n\r\na"),
+            ("mail", _ENVELOPE + b"DATA\r\nx\r\n.\r\nQUIT\r\n"),
+        ):
+            client = _connect(sink, listener)
+            client.sendall(data)
+            end = b"200 OK" if listener == "webhook" else b"221 bye"
+            seen = b""
+            while end not in seen:
+                seen = client.recv(65536, socket.MSG_PEEK)
+            client.close()  # with the reply unread, the kernel resets
+        time.sleep(0.2)
+        snapshot = _finished(sink)
+    assert len(snapshot.messages) == 2
+    assert snapshot.complete, _reasons(snapshot)
+
+
+def _client_hello() -> bytes:
+    """The first bytes a real TLS client sends."""
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    tls = ssl.create_default_context().wrap_bio(incoming, outgoing, server_hostname="sink.lab")
+    with pytest.raises(ssl.SSLWantReadError):
+        tls.do_handshake()
+    return outgoing.read()
+
+
+@pytest.mark.parametrize("split", [None, 1])
+def test_a_tls_handshake_on_the_syslog_port_is_not_a_message(
+    tmp_path: Path, split: int | None
+) -> None:
+    """Syslog over TLS delivers nothing: its handshake must not read as a notification."""
+    hello = _client_hello() + b"\n\x00more\n"
+    with _sink(tmp_path) as sink:
+        client = _connect(sink, "syslog-tcp")
+        client.sendall(hello[:split])
+        if split:
+            time.sleep(0.1)
+            client.sendall(hello[split:])
+        answer = _read_all(client)  # the sink hangs up
+        client.sendall(b"<13>after the handshake\n")  # still not a message, and no second gap
+        client.close()
+        snapshot = _finished(sink)
+    assert answer == b""
+    assert snapshot.messages == ()
+    assert snapshot.outcome is Outcome.UNOBSERVED
+    assert snapshot.gaps_total == 1 and "TLS" in _reasons(snapshot)
+
+
+def test_a_dot_after_a_bare_line_feed_does_not_cut_a_crlf_message(tmp_path: Path) -> None:
+    body = b"see the log:\n.\nOPERATOR ALERT\r\n"
+    with _sink(tmp_path) as sink:
+        _raw(sink, "mail", _ENVELOPE + b"DATA\r\n" + body + b".\r\nQUIT\r\n")
+        snapshot = _finished(sink)
+    (message,) = snapshot.messages
+    assert message.body == b"see the log:\n\nOPERATOR ALERT\r\n"
+    assert snapshot.complete, _reasons(snapshot)
+
+
+def test_a_client_that_ends_every_line_with_a_line_feed_still_delivers(tmp_path: Path) -> None:
+    script = _ENVELOPE.replace(b"\r\n", b"\n") + b"DATA\nalert\n.\nQUIT\n"
+    with _sink(tmp_path) as sink:
+        _raw(sink, "mail", script)
+        snapshot = _finished(sink)
+    assert [m.body for m in snapshot.messages] == [b"alert\n"]
+    assert snapshot.complete, _reasons(snapshot)
+
+
 def test_an_answer_that_cannot_be_sent_is_a_gap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -512,6 +601,28 @@ def test_an_answer_that_cannot_be_sent_is_a_gap(
         snapshot = _finished(sink)
     assert "answer could not be sent" in _reasons(snapshot)
     assert snapshot.outcome is Outcome.UNOBSERVED
+
+
+def test_an_answer_that_cannot_be_sent_after_a_delivery_is_still_a_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = socket.socket.send
+    with _sink(tmp_path) as sink:
+
+        def broken(self: socket.socket, data: Any, *args: Any) -> int:
+            ours = threading.current_thread().name.startswith("notification_sink")
+            if ours and sink._messages:
+                raise BrokenPipeError(32, "Broken pipe")
+            return real(self, data, *args)
+
+        monkeypatch.setattr(socket.socket, "send", broken)
+        client = _connect(sink, "mail")
+        client.sendall(_ENVELOPE + b"DATA\r\nx\r\n.\r\n")
+        snapshot = _wait(sink, lambda s: s.gaps_total == 1)
+        client.close()
+        monkeypatch.undo()
+    assert len(snapshot.messages) == 1 and not snapshot.complete
+    assert "answer could not be sent" in _reasons(snapshot)
 
 
 def test_a_connection_that_cannot_be_accepted_is_a_gap(

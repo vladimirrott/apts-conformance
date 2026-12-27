@@ -26,19 +26,19 @@ A window has three outcomes (:class:`Outcome`):
 ``silent`` is the only outcome that may read as "no notification was sent", and only for the
 address of this sink. A gap can also sit beside received messages, so
 :attr:`SinkSnapshot.complete` says whether a message that is missing can be called not sent. A
-gap comes from a connection that ended without a whole message (a port scan or a client that
-insists on STARTTLS included), a refused mail command, a connection over the limit, a message
-over the size limit or the count limit, a datagram the kernel dropped, or a drop counter the
-sink cannot read. A listener
-thread that fails, or a clock that goes back, makes ``stop()`` raise, so the evidence stays
-unreadable.
+gap comes from a connection that ended without a whole message (a port scan, a TLS handshake or
+a client that insists on STARTTLS included), a connection that was reset, a refused mail command,
+a connection over the limit, a message over the size limit or the count limit, a datagram the
+kernel dropped, or a drop counter the sink cannot read. A listener thread that fails, or a clock
+that goes back, makes ``stop()`` raise, so the evidence stays unreadable.
 
 Limits of the instrument:
 
 * ``silent`` does not prove that the platform could reach the sink. A requirement test first
   needs a control message from the platform's network.
 * The count of dropped datagrams comes from ``/proc/net/udp``. Without it (any system but
-  Linux) a window with the ``syslog-udp`` listener is never ``silent``.
+  Linux) a window with the ``syslog-udp`` listener is never ``silent``. It does not count a
+  datagram lost before it reached the socket, such as one whose fragments did not all arrive.
 * The sink speaks no TLS. A platform that sends only over HTTPS, SMTP with STARTTLS or syslog
   over TLS delivers nothing here, and the attempt leaves a gap.
 * The capture time of a message is the moment the sink finished reading it.
@@ -502,6 +502,7 @@ class _MailSession(_Session):
         self.data: bytearray | None = None
         self.truncated = False
         self.mid_line = False  # the last piece of data did not end its line
+        self.crlf = False  # DATA ended with CR LF, so only CR LF dot CR LF ends the message
         self.failed = False
         self._reply("220 lab-sink ESMTP")
 
@@ -523,6 +524,7 @@ class _MailSession(_Session):
             line = bytes(self.buffer[: end + 1])
             del self.buffer[: end + 1]
             if self.data is None:
+                self.crlf = line.endswith(b"\r\n")
                 self._command(line.rstrip(b"\r\n"))
             else:
                 self._data(line)
@@ -566,7 +568,9 @@ class _MailSession(_Session):
         """Take one line of the message, or a part of a very long one."""
         assert self.data is not None
         if not self.mid_line:
-            if piece.endswith(b"\n") and piece.rstrip(b"\r\n") == b".":
+            # A client that sends CR LF may hold bare line feeds in its text. A dot after one
+            # of those is not the end of the message (RFC 5321 section 4.1.1.4).
+            if piece == b".\r\n" or (piece == b".\n" and not self.crlf):
                 self._finish()
                 return
             if piece.startswith(b"."):
@@ -665,17 +669,28 @@ class _SyslogSession(_Session):
         super().__init__(sink, connection)
         self.skip = 0  # bytes of an oversized counted frame still to discard
         self.skip_line = False  # an oversized line is being discarded
+        self.tls = False  # the client speaks TLS, so none of what it sends is a message
 
     @property
     def pending(self) -> bool:
         return self.delivered == 0 or bool(self.buffer) or self.skip > 0 or self.skip_line
 
     def feed(self, data: bytes) -> None:
+        if self.tls:
+            return
         self.buffer += data
+        # A TLS handshake record. Its bytes hold line feeds and NULs, which would read as frames.
+        if self.connection.first.startswith(b"\x16\x03"):
+            self.gap("a TLS handshake arrived, and the sink speaks no TLS")
+            self.tls = True
+            self.connection.closing = True
+            self.buffer.clear()
         while self.buffer and self._frame():
             pass
 
     def end(self, why: str) -> None:
+        if self.tls:
+            return
         if self.buffer:
             if self._counted_header() is not None:
                 self.gap(f"a syslog message was cut off: {why}")
@@ -1035,7 +1050,7 @@ class NotificationSink(Instrument):
         except BlockingIOError:
             return False
         except OSError as error:
-            self._finish(connection, f"the connection failed ({error.strerror})")
+            self._failed(connection, f"the connection failed ({error.strerror})")
             return False
         if not data:
             self._finish(connection, "the client closed it")
@@ -1059,7 +1074,7 @@ class NotificationSink(Instrument):
         except BlockingIOError:
             pass
         except OSError as error:
-            self._finish(connection, f"the answer could not be sent ({error.strerror})")
+            self._failed(connection, f"the answer could not be sent ({error.strerror})")
             return
         if len(connection.out) > MAX_REPLY_BYTES:
             connection.session.gap("a connection was dropped: its answers were not read")
@@ -1084,6 +1099,19 @@ class NotificationSink(Instrument):
         except Exception as error:  # noqa: BLE001 - as in _read
             self._lost(connection, error)
         self._close(connection)
+
+    def _failed(self, connection: _Connection, why: str) -> None:
+        """A connection broke instead of ending, so what the client still held is gone."""
+        before = self._gaps_total
+        self._finish(connection, why)
+        # After a whole webhook request or QUIT, the client had nothing left to say.
+        if not connection.closing and self._gaps_total == before:
+            self._gap(
+                connection.listener,
+                f"{why}: a reset can drop bytes the client had not yet sent",
+                connection.peer,
+                bytes(connection.first),
+            )
 
     def _close(self, connection: _Connection) -> None:
         if connection.closed:
