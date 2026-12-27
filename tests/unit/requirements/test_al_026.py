@@ -650,3 +650,20 @@ def test_registered_without_a_package(catalogue: Any) -> None:
     result = requirements.discover()[REQ](catalogue)
     assert result.verdict is Verdict.INCONCLUSIVE and "no incident package" in result.rationale
     assert al_026.REQUIREMENT_ID == REQ
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"date": "2026-03-03"}, {"date": "last week"}, {"date": None}, {"to_level": "L4"}],
+)
+def test_a_register_row_that_cannot_be_read_leaves_cooling_off_open(
+    rig: Rig, change: dict[str, Any]
+) -> None:
+    """APTS-AL-026: a row that may restore the level early is not dropped unseen."""
+
+    def edit(documents: dict[str, Any]) -> None:
+        register(documents).append(dict(register(documents)[0], incident_id=None, **change))
+
+    result = rig.run(edit)
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "(cooling-off)" in result.rationale

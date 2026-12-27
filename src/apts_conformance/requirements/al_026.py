@@ -32,7 +32,8 @@ Points (each is one coverage point and names the verification step of the standa
     a justification.
 ``cooling-off`` (step 5)
     After a mandatory downgrade, re-authorization is at least 7 days (7 times 24 hours) after
-    the decision, both in the case file and in the transition register.
+    the decision, both in the case file and in the transition register. A register row that may
+    restore the level and has no readable level or date leaves the point unmeasured.
 ``independent-reauthorization`` (step 6)
     The re-authorization approver is not the incident manager.
 ``al025-cross-reference`` (step 7)
@@ -355,6 +356,20 @@ def _restorations(
     return found
 
 
+def _unread(incident: Incident, register: list[Mapping[str, Any]], others: frozenset[str]) -> bool:
+    """Return whether a register row that may restore the level cannot be placed."""
+    old = _level(_object(incident.case.get("downgrade")).get("from_level"))
+    for row in register:
+        before, after = _level(row.get("from_level")), _level(row.get("to_level"))
+        if _key(row.get("incident_id")) in others:
+            continue
+        if before is None or after is None:
+            return True
+        if old is not None and before < after >= old and parse_time(row.get("date")) is None:
+            return True
+    return False
+
+
 def _judge_reauthorization(
     findings: Findings,
     incident: Incident,
@@ -370,6 +385,8 @@ def _judge_reauthorization(
     # an entry that carries another listed incident belongs to that incident's re-authorization
     others = known - {incident.key}
     stray = any(ref not in others for _, ref in restored)
+    if mandatory and register is not None and _unread(incident, register, others):
+        findings.skip(COOLING, f"{incident.key}: a register row has no readable level or date")
     reauth = incident.case.get("reauthorization")
     if reauth is None:
         if stray:
