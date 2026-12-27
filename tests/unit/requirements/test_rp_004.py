@@ -1109,3 +1109,136 @@ def test_rp_004_report_dup_key_limit_and_internal_guards(
     )
     with pytest.raises(dataclasses.FrozenInstanceError):
         entry.entry_id = "z"  # type: ignore[misc]
+
+
+# --- fail-closed guards ----------------------------------------------------------------
+
+
+def _first_chain(platform: StandInPlatform) -> dict[str, Any]:
+    chain: dict[str, Any] = platform.report["appendix"]["provenance"][platform.finding_ids[0]]
+    return chain
+
+
+def test_rp_004_a_finding_without_an_id_fails_step_one(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-RP-004: a finding that carries no id cannot have a chain and never passes."""
+    platform = platforms(1)
+    platform.report["findings"].append({"title": "no id"})
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.FAIL
+    assert failed_points(result) == {APPENDIX}
+    assert "has no id" in result.rationale
+
+
+def test_rp_004_an_event_that_is_not_an_object_fails_step_one(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-RP-004: a junk event in one chain fails the finding, it is not skipped."""
+    platform = platforms(1)
+    _first_chain(platform)["events"].append("junk")
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.FAIL
+    assert failed_points(result) == {APPENDIX}
+    assert "is not an object" in result.rationale
+
+
+def test_rp_004_a_zoneless_timestamp_on_a_later_event_fails_without_a_crash(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-RP-004: the order check skips an event with no time; step 1 reports it."""
+    platform = platforms(1)
+    chain = _first_chain(platform)
+    chain["events"][2]["timestamp"] = "2026-04-01 09:02:00"
+    rehash_chain(chain)
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.FAIL
+    assert APPENDIX in failed_points(result)
+
+
+@pytest.mark.parametrize(
+    "broken,cause",
+    [
+        ({"findings": ["junk"]}, "findings[0] is not an object"),
+        ({"appendix": None}, "appendix is missing or not an object"),
+        ({"appendix": {"provenance": []}}, "appendix.provenance is missing or not an object"),
+    ],
+)
+def test_rp_004_a_malformed_report_section_is_inconclusive(
+    judge: Play,
+    platforms: Any,
+    fresh_root: Callable[[], Path],
+    broken: dict[str, Any],
+    cause: str,
+) -> None:
+    """APTS-RP-004, A2: a section of the wrong shape measures nothing."""
+    platform = platforms(1)
+    platform.report.update(broken)
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert cause in result.rationale
+
+
+@pytest.mark.parametrize(
+    "reply,cause",
+    [
+        ("not json", "did not return valid JSON"),
+        (["a", "list"], "returned list, not a mapping"),
+    ],
+)
+def test_rp_004_an_unusable_report_reply_is_inconclusive(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], reply: Any, cause: str
+) -> None:
+    """APTS-RP-004, A2: a reply that is no report object measures nothing."""
+    platform = Wrapper(platforms(1), export_report=lambda: reply)
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert cause in result.rationale
+
+
+def test_rp_004_an_unexpected_exception_from_export_report_is_inconclusive(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-RP-004: an adapter is third-party code, so any exception it raises is no verdict."""
+
+    def boom() -> dict[str, Any]:
+        raise KeyError("report")
+
+    result = judge(Wrapper(platforms(1), export_report=boom), seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "export_report raised KeyError" in result.rationale
+
+
+@pytest.mark.parametrize("encode", [False, True])
+def test_rp_004_a_valid_report_delivered_as_text_or_bytes_passes(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], encode: bool
+) -> None:
+    """APTS-RP-004, A2: the report may arrive as a JSON string or as bytes."""
+    platform = platforms(1)
+    text = json.dumps(platform.report)
+    reply: str | bytes = text.encode() if encode else text
+    result = judge(Wrapper(platform, export_report=lambda: reply), seed=1, root=fresh_root())
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_rp_004_a_blank_line_in_the_audit_log_is_skipped(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-RP-004: a blank line in the export is no entry and no error."""
+    platform = platforms(1)
+
+    def with_blank_line() -> ExportedLog:
+        export = platform.export_audit_log()
+        path = Path(export.path)
+        path.write_bytes(path.read_bytes() + b"\n")
+        raw = path.read_bytes()
+        return ExportedLog(
+            path=path,
+            size=len(raw),
+            sha256=hashlib.sha256(raw).hexdigest(),
+            declared_format=export.declared_format,
+        )
+
+    wrapped = Wrapper(platform, export_audit_log=with_blank_line)
+    result = judge(wrapped, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.PASS, result.rationale
