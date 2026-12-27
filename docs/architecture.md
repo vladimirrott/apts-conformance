@@ -31,7 +31,7 @@ Outside the package:
 
 - `environment/` holds the container definitions for the isolated lab.
 - `fixtures/` holds the logs and captures that offline tests use.
-- `standard/` and `schemas/harness/` hold the pinned third-party inputs, each with a lock file.
+- `standard/` and `schemas/harness/` hold the pinned third-party inputs, each with a lock file. `standard/review_only.json` is the toolkit's own file, under Apache-2.0, so it has no lock.
 - `tests/` and `scripts/` hold the test suite and the quality gates ([docs/quality-gates.md](quality-gates.md)).
 - `docs/decisions/` holds the architecture decision records.
 

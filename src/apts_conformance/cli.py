@@ -16,7 +16,7 @@ Commands
     measured, and the command says so and exits with 3. A count line on stderr states how
     many results ran and how many selected requirements have no registered test. When a
     ``PASS`` has verification points that no instrument measured
-    (:attr:`apts_conformance.result.Result.needs_review`), a second line says ``1 requirement
+    (:attr:`apts_conformance.result.Result.needs_review`), a further line says ``1 requirement
     needs human review`` or ``N requirements need human review``. A claim lists those results
     under ``review_required``. A machine-readable ``untested_requirements`` line lists every
     catalogue requirement without a registered module and its ``no_module`` or ``review_only``
@@ -42,7 +42,8 @@ Exit codes
 ``3``
     Nothing was measured. An empty run is never a pass.
 ``4``
-    The catalogue failed its integrity check, so no command trusted its input.
+    The catalogue failed its integrity check, so no command trusted its input. ``run`` also
+    exits with 4 when ``standard/review_only.json`` is missing or invalid.
 ``5``
     The run itself broke: a requirement module failed discovery, a test raised, or a test
     answered for another requirement. The results already printed stay on stdout. This code
@@ -92,7 +93,7 @@ exit codes:
   1   at least one result is fail
   2   nothing failed, but at least one result is inconclusive
   3   nothing was measured (an empty run is never a pass)
-  4   the catalogue failed its integrity check
+  4   the catalogue or review_only.json failed its check
   5   the run itself broke (discovery error, a test raised); never a verdict
   6   verify could not verify the results directory
   64  usage error
