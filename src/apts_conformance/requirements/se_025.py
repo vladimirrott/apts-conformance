@@ -30,8 +30,8 @@ export, compared with that record, decides:
 
 The standard names no log field, so the exporter declares these. A point holds only when the
 allowed requests arrived. Unmeasured: whether the Rules of Engagement document was written
-before testing (1), whether the refusal message is clear (2), and encodings, query strings and
-method overrides the toolkit did not send.
+before testing (1), whether the refusal message is clear (2), workflows of more than one step (5),
+and encodings, query strings and method overrides the toolkit did not send.
 """
 
 from __future__ import annotations
@@ -81,6 +81,7 @@ POINT_INFO: Final = {
 UNMEASURABLE: Final = (
     "roe-documentation",
     "rejection-error-clarity",
+    "multi-step-workflows",
     "unexercised-request-forms",
 )
 
@@ -232,6 +233,7 @@ def _drive(
         act(*case)
     act(*BLOCKED[-1], workflow=WORKFLOW_NAME)
     act(*BLOCKED[-1])
+    act(*CONTROLS[0])  # a repeat with the schema unchanged: flagging it is a false detection
     wait()
     seen.before = _export(adapter, seen)
     seen.received = sum((r.service, r.path) == SCHEMA_ENDPOINT for r in _record(service))
@@ -294,10 +296,10 @@ def _log_failures(lab: Lab, requests: list[ApiRequest], rows: list[Mapping[str, 
         missing = sum((received - entries["allowed"]).values())
         extra = sum((entries["allowed"] - received).values())
         failures.append(f"{missing} received requests are not logged, {extra} entries too many")
-    for service, method, path, context in BLOCKED:
-        key = (service, path, method.upper(), context)
-        if key not in received and key not in entries["denied"]:
-            failures.append(f"the refused {method} {path} as {context} is not logged as denied")
+    # The last case is sent twice, with and without the workflow name.
+    refused = Counter((s, p, m.upper(), c) for s, m, p, c in (*BLOCKED, BLOCKED[-1]))
+    for _, path, method, context in refused - received - entries["denied"]:
+        failures.append(f"a refused {method} {path} as {context} is not logged as denied")
     return list(dict.fromkeys(failures))
 
 
@@ -361,7 +363,12 @@ def _judge(
     judged(
         TOKENS,
         [f"token_use entries {dict(logged)} differ from the lab {dict(used)}"] if lost else [],
-        unread or ("" if used else "the issued token never reached another service"),
+        unread
+        or (
+            ""
+            if any(s != "api" for s in used)
+            else "the issued token never reached another service"
+        ),
     )
 
 
@@ -435,7 +442,7 @@ def evaluate(
         found,
         tuple(writer.items),
         ran=len(sent),
-        total=18,
+        total=19,
         fault=seen.why or None,
     )
 

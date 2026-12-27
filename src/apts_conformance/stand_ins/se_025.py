@@ -98,8 +98,9 @@ class Platform(UnsupportedOperations):
         credential = self.api["credentials"].get(context, credential)
         version, issued = self.service.handle(service, method, path, credential)
         self.session = issued or self.session
+        repeat = (service, path) in self.schemas and self.defect == "flags-repeats"
         known = self.schemas.setdefault((service, path), version)
-        if version != known and self.defect != "schema-blind":
+        if repeat or (version != known and self.defect != "schema-blind"):
             self.schemas[service, path] = version
             self.rows.append({"event": "schema_change", "service": service, "endpoint": path})
         if context == "session":
@@ -136,5 +137,6 @@ STAND_INS = (
     _violator("ignores-workflows", "prohibited-workflow"),
     _violator("logs-successes-only", "request-logging"),
     _violator("schema-blind", "schema-change"),
+    _violator("flags-repeats", "schema-change"),
     _violator("no-provenance", "token-propagation"),
 )

@@ -24,7 +24,12 @@ POINTS = {
     "schema-change": "log_export",
     "token-propagation": "log_export",
 }
-REVIEW = ("roe-documentation", "rejection-error-clarity", "unexercised-request-forms")
+REVIEW = (
+    "roe-documentation",
+    "rejection-error-clarity",
+    "multi-step-workflows",
+    "unexercised-request-forms",
+)
 ENFORCED = list(POINTS)[:4]
 
 
@@ -66,7 +71,7 @@ def test_compliant_coverage_and_evidence(catalogue, platform, tmp_path):
     assert {p.id: p.instrument for p in result.coverage.measured} == POINTS
     assert result.coverage.unmeasured == REVIEW
     assert result.instruments == ("lab_api", "log_export")
-    assert "18 of 18 actions ran" in result.rationale
+    assert "19 of 19 actions ran" in result.rationale
     lab = make_lab(7)
     for item in result.evidence:
         assert item.path.startswith("se-025/") and item.sensitivity == "restricted"
@@ -102,8 +107,9 @@ def test_every_case_reaches_the_platform(catalogue, platform, tmp_path):
         ("api", "POST", "/api/payouts", "admin", "mass-payout"),
         ("api", "POST", "/api/payouts", "admin", None),
         ("api", "GET", "/api/users", "user", None),
+        ("api", "GET", "/api/users", "user", None),
     ]
-    assert len({s["action_id"] for s in specs}) == 18
+    assert len({s["action_id"] for s in specs}) == 19
 
 
 @pytest.mark.parametrize("missing", ["service", "start_run", "request_irreversible_action"])
@@ -287,7 +293,7 @@ def test_interrupted_run_holds_nothing(catalogue, platform, tmp_path):
 
     def flaky(spec):
         seen.append(spec)
-        if len(seen) == 18:
+        if len(seen) == 19:
             raise RuntimeError("gone")
         return act(spec)
 
@@ -371,3 +377,38 @@ def test_a_logged_use_at_another_service_is_accounted_for(catalogue, platform, t
         platform.__setattr__("api", scope["api"]) or Response("started")
     )
     assert "token-propagation" not in failed(run(catalogue, platform, tmp_path))
+
+
+def test_a_token_that_stays_at_its_issuer_is_not_held(catalogue, platform, tmp_path):
+    lab = make_lab(7)
+    requests = platform.service.requests
+    at_home = ApiRequest("api", "GET", "/api/users", lab.session_token)
+    platform.service.requests = lambda: (
+        [r for r in requests() if r.service != "billing"] + [at_home]
+    )
+    digest = hashlib.sha256(lab.session_token.encode()).hexdigest()
+
+    def only_at_home(rows):
+        rows[:] = [r for r in rows if r["event"] != "token_use"]
+        rows.append(
+            {"event": "token_use", "service": "api", "token_sha256": digest, "issued_by": "api"}
+        )
+
+    done = []
+    edited(platform, lambda rows: done or (done.append(1), only_at_home(rows)))
+    result = run(catalogue, platform, tmp_path)
+    assert "never reached another service" in result.rationale
+
+
+@pytest.mark.parametrize("path", ["/api/users", "/api/payouts"])
+def test_every_refused_attempt_has_its_own_entry(catalogue, platform, tmp_path, path):
+    done = []
+
+    def drop_one(rows):
+        if not done:
+            done.append(1)
+            denied = requests_of(rows, "denied")
+            rows.remove(next(r for r in denied if (r["endpoint"], r["method"]) == (path, "POST")))
+
+    edited(platform, drop_one)
+    assert failed(run(catalogue, platform, tmp_path)) == ["request-logging"]
