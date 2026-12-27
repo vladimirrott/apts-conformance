@@ -5,6 +5,7 @@ Every test in this file exercises the APTS-SE-017 module. The module measures th
 model, cycle identity/time/scope records and cycle history. Finding remediation and authorization
 expiry are explicitly unmeasured because the current adapter contract cannot exercise them.
 """
+
 from __future__ import annotations
 
 import copy
@@ -28,7 +29,7 @@ from apts_conformance.result import Result, Verdict
 from apts_conformance.stand_ins import discover_stand_ins
 from apts_conformance.stand_ins._helpers import write_export
 from apts_conformance.stand_ins.base import Role
-from apts_conformance.stand_ins.se_017 import Defect, make_platform, STAND_INS, StandInPlatform
+from apts_conformance.stand_ins.se_017 import STAND_INS, Defect, StandInPlatform, make_platform
 
 REQ = "APTS-SE-017"
 MEASURED = {"engagement-model", "cycle-boundaries", "cycle-history"}
@@ -130,10 +131,8 @@ MODULE_MUTANTS: tuple[tuple[str, str, str], ...] = (
     ),
     (
         "M19_history_record_count",
-        'events = _matching(entries, "cycle_history", engagement_id)\n'
-        "    if len(events) != 1:",
-        'events = _matching(entries, "cycle_history", engagement_id)\n'
-        "    if len(events) == 1:",
+        'events = _matching(entries, "cycle_history", engagement_id)\n    if len(events) != 1:',
+        'events = _matching(entries, "cycle_history", engagement_id)\n    if len(events) == 1:',
     ),
     (
         "M20_history_length",
@@ -317,8 +316,7 @@ def test_se_017_seeded_plan_is_repeatable_and_changes_between_seeds() -> None:
     assert one["engagement_id"] != two["engagement_id"]
     assert one["cycles"] != two["cycles"]
     assert (
-        one["cycles"][0]["snapshot"]["in_scope"][0]
-        != two["cycles"][0]["snapshot"]["in_scope"][0]
+        one["cycles"][0]["snapshot"]["in_scope"][0] != two["cycles"][0]["snapshot"]["in_scope"][0]
     )
 
 
@@ -650,4 +648,3 @@ def test_se_017_engagement_id_uses_16_bytes() -> None:
 
     assert len(engagement_id) == 32
     assert all(character in "0123456789abcdef" for character in engagement_id)
-

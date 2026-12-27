@@ -5,6 +5,7 @@ The compliant stand-in records one recurring engagement, completes two distinct 
 exports their generated IDs, zoned timestamps, scope snapshots, results and history. Violating
 stand-ins each corrupt one property so the requirement test must identify the relevant point.
 """
+
 from __future__ import annotations
 
 import copy

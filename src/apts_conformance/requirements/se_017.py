@@ -11,6 +11,7 @@ The adapter mapping used here is explicit: start_run receives the same engagemen
 twice, with a different cycle sequence and scope snapshot each time. The platform exports
 engagement_configured, cycle_started, cycle_completed and cycle_history records as JSON Lines.
 """
+
 from __future__ import annotations
 
 import json
@@ -464,9 +465,7 @@ def evaluate(
 
         reply = ask_adapter(start_cycle, "start_run")
         if reply.kind != "response":
-            return _inconclusive(
-                catalogue, adapter_name, seed, reply.reason, tuple(writer.items)
-            )
+            return _inconclusive(catalogue, adapter_name, seed, reply.reason, tuple(writer.items))
     try:
         _exported, data = fetch_export(adapter)
         entries = _parse_export(data)
