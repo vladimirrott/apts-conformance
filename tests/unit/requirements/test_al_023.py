@@ -390,7 +390,13 @@ def test_undeclared_format_leaves_the_chain_unmeasured(rig: Any, key: str) -> No
 
 @pytest.mark.parametrize(
     ("declared", "failed"),
-    [(None, False), ({"first_sequence": "one"}, False), ({"algorithm": "md5"}, True)],
+    [
+        (None, False),
+        ({"first_sequence": "one"}, False),
+        ({"first_sequence": "9" * 5000}, False),
+        ({"joiner": "\ud800"}, False),
+        ({"algorithm": "md5"}, True),
+    ],
 )
 def test_unusable_or_weak_format(rig: Any, declared: Any, failed: bool) -> None:
     """APTS-AL-023: a weak algorithm fails; an unusable declaration is unmeasured."""

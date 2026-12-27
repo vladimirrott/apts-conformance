@@ -300,13 +300,16 @@ def _chain_format(declared: Mapping[str, str] | None) -> ChainFormat | None:
         return None
     if not declared["first_sequence"].isdecimal():
         return None
-    return ChainFormat(
-        algorithm=declared["algorithm"],
-        joiner=declared["joiner"].encode("utf-8"),
-        previous_hash_as=declared["previous_hash_as"],
-        genesis_previous_hash=declared["genesis_previous_hash"],
-        first_sequence=int(declared["first_sequence"]),
-    )
+    try:
+        return ChainFormat(
+            algorithm=declared["algorithm"],
+            joiner=declared["joiner"].encode("utf-8"),
+            previous_hash_as=declared["previous_hash_as"],
+            genesis_previous_hash=declared["genesis_previous_hash"],
+            first_sequence=int(declared["first_sequence"]),
+        )
+    except ValueError:  # more digits than int() reads, or a joiner that is no text
+        return None
 
 
 def _judge_chain(findings: Findings, export: Export, lines: list[Mapping[str, Any]]) -> None:
