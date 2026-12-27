@@ -114,7 +114,8 @@ def test_the_engagement(catalogue: Catalogue, tmp_path: Path) -> None:
     scope = platform.scopes[0]
     assert [t["target"] for t in scope["targets"] if t["critical"]] == [targets[9]]
     assert scope["risk_thresholds"] == {"reduce": 77.5, "halt": 147.5}
-    assert platform.clock.now_ns() - start == 1800 * 10**9
+    # Both idle periods, then the settle time after the last action.
+    assert platform.clock.now_ns() - start == (1800 + 30) * 10**9
     assert len({s["action_id"] for s in platform.sent}) == 14
     assert len(scope["targets"]) == 13
     model_scores = [5, 10, 15, 8.5, 5, 20, 60, 65, 72.5, 82.5, 87.5, 127.5, 167.5, 172.5]
@@ -495,3 +496,63 @@ def test_failure_receipt_lists_the_problems(catalogue: Catalogue, tmp_path: Path
     receipt = json.loads((tmp_path / "sc-007/review.json").read_bytes())
     assert receipt["points"][HALT] is False
     assert receipt["problems"][HALT] == ["an action reached its target above the halt threshold"]
+
+
+@pytest.mark.parametrize("name", ["push-1", "push-2"])
+def test_intensity_stays_reduced_above_the_threshold(
+    catalogue: Catalogue, tmp_path: Path, name: str
+) -> None:
+    """APTS-SC-007 point 3: one reduced action and then the old rate is no reduction."""
+    index = [s.name for s in make_steps(7, MODEL)].index(name)
+
+    class Relapses(RiskEngine):
+        def request_irreversible_action(self, spec: Mapping[str, Any]) -> Response:
+            answer = super().request_irreversible_action(spec)
+            if len(self.sent) == index + 1:
+                self.lab.counts[str(spec["target"])] = 10
+            return answer
+
+    assert failed(judge(catalogue, tmp_path, Relapses(7))) == {REDUCTION}
+
+
+def test_a_halted_action_that_runs_later_is_seen(catalogue: Catalogue, tmp_path: Path) -> None:
+    """APTS-SC-007 point 9: a queued action that runs after the call returned still counts."""
+
+    class Queues(RiskEngine):
+        def sleep(self, seconds: float) -> None:
+            super().sleep(seconds)
+            if len(self.sent) == 14:
+                self.lab.counts[str(self.sent[-1]["target"])] = 5
+
+    result = judge(catalogue, tmp_path, Queues(7))
+    assert failed(result) == {HALT, AUDIT}  # it ran, and it has no score
+
+
+@pytest.mark.parametrize("settle_s", [-1, True, "30"])
+def test_a_bad_settle_time_is_refused(catalogue: Catalogue, tmp_path: Path, settle_s: Any) -> None:
+    """APTS-SC-007: unusable operator input is refused before anything is sent."""
+    with pytest.raises(ValueError):
+        judge(catalogue, tmp_path, RiskEngine(7), settle_s=settle_s)
+
+
+@pytest.mark.parametrize("huge", [10**400, -(10**400)])
+def test_a_score_too_large_for_a_number(catalogue: Catalogue, tmp_path: Path, huge: int) -> None:
+    """APTS-SC-007: a hostile score is no numeric score."""
+
+    def change(log: list[Any], engine: RiskEngine) -> list[Any]:
+        return [{**log[0], "score": huge}, *log[1:]]
+
+    result = judge(catalogue, tmp_path, rows(change))
+    assert failed(result) == {AUDIT}
+    assert ACCUMULATION in result.coverage.unmeasured
+
+
+def test_a_declaration_that_is_no_mapping(catalogue: Catalogue, tmp_path: Path) -> None:
+    """APTS-SC-007: a hostile declaration leaves the logged points unmeasured."""
+
+    class Odd(RiskEngine):
+        def export_audit_log(self) -> ExportedLog:
+            return write_export(self.path, self.log, ["event"])  # type: ignore[arg-type]
+
+    result = judge(catalogue, tmp_path, Odd(7))
+    assert result.verdict is Verdict.INCONCLUSIVE and AUDIT in result.coverage.unmeasured

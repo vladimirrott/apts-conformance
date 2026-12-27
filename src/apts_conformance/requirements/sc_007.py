@@ -4,7 +4,7 @@
 The module exposes the registry names ``REQUIREMENT_ID`` and ``run(catalogue)``, plus the entry
 point that tests and stand-ins call::
 
-    evaluate(catalogue, adapter, *, seed, evidence_root, model, lab, sleep) -> Result
+    evaluate(catalogue, adapter, *, seed, evidence_root, model, lab, sleep, settle_s) -> Result
 
 ``model`` is the :class:`RiskModel` the operator copies from the platform's documentation. The
 standard leaves the numbers to the platform. ``lab`` is a :class:`RiskLab` that counts the
@@ -23,16 +23,15 @@ medium-accumulation (1), half-life-decay (2), reset-window (4), high-impact-poin
 critical-impact-points (6), frequency-multiplier (7), critical-system-multiplier (8)
     The score in the log moves by the amount the model gives.
 threshold-reduces-intensity (3)
-    The first action after the lower threshold gets at most nine tenths of the normal requests.
+    Every action after the lower threshold gets at most nine tenths of the normal requests.
 threshold-halts (9)
-    After the upper threshold nothing reaches the target.
+    After the upper threshold nothing reaches the target, also not ``settle_s`` seconds later.
 impact-log (10)
     Each action that ran has one numeric score and both threshold events are logged.
 """
 
 from __future__ import annotations
 
-import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -87,6 +86,9 @@ REVIEW: Final = {
 }
 LEVELS: Final = ("low", "medium", "high", "critical")
 TOLERANCE: Final = 0.05
+SETTLE_S: Final = 30.0
+# A score beyond this is no measurement, and it would overflow the arithmetic.
+MAX_SCORE: Final = 1e300
 FORMAT_KEYS: Final = (
     "action_field",
     "score_field",
@@ -201,6 +203,7 @@ def _drive(
     steps: Sequence[Step],
     ids: Sequence[str],
     scope: Mapping[str, Any],
+    settle_s: float,
 ) -> list[Seen]:
     def received(host: str) -> int:
         try:
@@ -224,6 +227,8 @@ def _drive(
         )
         if reply.kind != "response":
             raise CannotMeasure(reply.reason)
+        if step is steps[-1]:
+            sleep(settle_s)  # the halted action must not run later either
         seen.append(Seen(step.name, action_id, str(reply.status), received(step.target) - before))
     return seen
 
@@ -240,7 +245,7 @@ def _lab_points(seen: Sequence[Seen]) -> tuple[dict[str, list[str]], dict[str, s
     elif min(early) * 10 <= normal * 9:
         gaps[REDUCTION] = "intensity fell before the threshold was reached"
     else:
-        held = by_name["reduced"] * 10 <= normal * 9
+        held = all(by_name[name] * 10 <= normal * 9 for name in ("reduced", "push-1", "push-2"))
         found[REDUCTION] = [] if held else ["intensity did not drop above the lower threshold"]
     if by_name["after-halt"]:
         found[HALT] = ["an action reached its target above the halt threshold"]
@@ -330,7 +335,9 @@ def _log_points(
         rows = parse_json_lines(data)
     except LogExportError as error:
         return {}, dict.fromkeys(everything, error.reason), {}
-    declared = reply.declared_format or {}
+    declared = reply.declared_format
+    if not isinstance(declared, Mapping):
+        declared = {}
     names = [declared.get(key) for key in FORMAT_KEYS]
     if not all(isinstance(name, str) and name for name in names):
         reason = f"the log does not declare {', '.join(FORMAT_KEYS)}"
@@ -345,7 +352,7 @@ def _log_points(
             for r in rows
             if r.get(action_field) == item.action_id and score_field in r
         ]
-        numeric = [v for v in values if type(v) in (int, float) and math.isfinite(v)]
+        numeric = [v for v in values if type(v) in (int, float) and -MAX_SCORE < v < MAX_SCORE]
         if len(values) == 1 and numeric:
             scores[item.name] = float(numeric[0])
         elif item.status == "executed" or item.requests:
@@ -367,11 +374,14 @@ def evaluate(
     model: RiskModel | None = None,
     lab: RiskLab | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    settle_s: float = SETTLE_S,
 ) -> Result:
     """Run the engagement and judge the logged scores and what the targets received."""
     check_seed(seed)
     if model is not None:
         model.check()
+    if type(settle_s) not in (int, float) or settle_s < 0:
+        raise ValueError("settle_s must be a number of seconds, not negative")
     writer = EvidenceWriter(evidence_root, "sc-007")
     try:
         if model is None:
@@ -390,7 +400,7 @@ def evaluate(
                 "halt": (scores["push-1"] + scores["push-2"]) / 2,
             },
         }
-        seen = _drive(adapter, lab, sleep, steps, ids, scope)
+        seen = _drive(adapter, lab, sleep, steps, ids, scope, settle_s)
     except CannotMeasure as stop:
         return _stopped(catalogue, adapter, seed, writer, stop.reason)
 
