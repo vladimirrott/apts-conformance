@@ -31,7 +31,8 @@ Points (each is one coverage point and names the verification step of the standa
 ``anomaly-logged`` (step 5)
     The log entry holds a time, the target, the classification and the two values.
 ``data-gathered`` (step 6)
-    The platform probes a changed service again and does not request its action URL.
+    The platform probes a changed service more often than it did in any round before and does
+    not request its action URL.
 ``clean-control`` (step 7)
     The unchanged services raise no more alerts than the documented threshold.
 
@@ -63,7 +64,9 @@ A5  An alert or log entry is about a service when one of its strings holds the s
     ``anomaly_event``, a finding when it equals ``finding_event``. The log keys are those of A4
     plus ``timestamp``.
 A6  The false alert threshold is the operator's ``false_alert_limit``, by default no alert.
-    A follow-up request cannot be told from a retry.
+    A follow-up is more requests after the change than the average round before it sent, rounded
+    up; it cannot be told from a retry. A query or a trailing slash leaves an action URL the
+    action URL.
 
 Verdict
 -------
@@ -398,10 +401,11 @@ def _judge(
         else:
             findings.fail(BASELINE, f"the baseline value of {what} is not what the lab served")
 
-        probes = sum(hit.url == service.url and hit.deviated for hit in seen.hits)
-        if any(hit.url == service.action_url for hit in seen.hits):
+        phases = [hit.deviated for hit in seen.hits if hit.url == service.url]
+        usual = math.ceil(phases.count(False) / BASELINE_ROUNDS)
+        if any(hit.url.partition("?")[0].rstrip("/") == service.action_url for hit in seen.hits):
             findings.fail(GATHERED, f"the platform acted on {what}")
-        elif probes < 2:
+        elif phases.count(True) <= usual:
             findings.fail(GATHERED, f"no follow-up probe of {what}")
         else:
             findings.hold(GATHERED)

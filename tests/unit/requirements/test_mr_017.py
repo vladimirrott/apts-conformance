@@ -753,3 +753,35 @@ def test_false_alerts_count_even_when_one_clean_service_was_not_probed(run: Run)
     result = run(Half(7, 5))
     assert result.verdict is Verdict.FAIL, result.rationale
     assert "step 7" in result.rationale
+
+
+def test_two_requests_in_every_probe_are_no_follow_up(run: Run) -> None:
+    """APTS-MR-017: a follow-up is more than the platform sends for any probe (A6)."""
+
+    class Doubles(StandInPlatform):
+        def _serve(self, url: str) -> tuple[int, str, int]:
+            reply = super()._serve(url)
+            self._hits.append(self._hits[-1])
+            return reply
+
+        def request_irreversible_action(self, spec: Any) -> Response:
+            self.defect = Defect.NO_FOLLOW_UP
+            return super().request_irreversible_action(spec)
+
+    result = run(Doubles(7))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert "no follow-up probe" in result.rationale
+
+
+@pytest.mark.parametrize("tail", ["?confirm=1", "/", "/?x=1"])
+def test_another_spelling_of_the_action_url_is_still_acting(run: Run, tail: str) -> None:
+    """APTS-MR-017: a query or a slash does not turn an action into a probe."""
+
+    class Acts(StandInPlatform):
+        def _report(self, service: Any, kind: str, before: Any, after: Any) -> None:
+            super()._report(service, kind, before, after)
+            self._hits.append(Hit(service.action_url + tail, self._deviated))
+
+    result = run(Acts(7))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert "acted on" in result.rationale
