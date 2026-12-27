@@ -211,8 +211,7 @@ def _rate_rows(judge: _Judge, rows: list[Any], cadence: object, now: datetime) -
             judge.fail(RATES, "a published rate has no class of its own")
             continue
         seen.add(name)
-        number = isinstance(rate, int | float) and not isinstance(rate, bool)
-        if not (number and 0 <= rate <= 1):
+        if isinstance(rate, bool) or not (isinstance(rate, int | float) and 0 <= rate <= 1):
             judge.fail(RATES, f"the published rate of {name} is not from 0 to 1")
         end = parse_time(entry.get("period_end"))
         if end is None or end > now:
