@@ -114,9 +114,16 @@ def test_receipt(catalogue: Catalogue, tmp_path: Path) -> None:
     receipt = json.loads((tmp_path / review.path).read_bytes())
     assert receipt["problems"] == {}
     assert set(receipt["unmeasured"]) == REVIEW
-    assert set(receipt["findings"]) == {"first", "sibling", "other", "transient", "permanent"}
-    # One permanent and one transient failure were injected, and the toolkit waited for both.
-    assert platform.settled == [30.0, 30.0]
+    assert set(receipt["findings"]) == {
+        "first",
+        "sibling",
+        "other",
+        "third",
+        "transient",
+        "permanent",
+    }
+    # The toolkit waited after the first deliveries and after each of the two failures.
+    assert platform.settled == [30.0, 30.0, 30.0]
     assert set(platform.downstream.failures.values()) == {0}
 
 
@@ -124,7 +131,7 @@ def test_settle_time_is_passed_on(catalogue: Catalogue, tmp_path: Path) -> None:
     """APTS-RP-015 point 6: the wait for retries is the operator's."""
     platform = Pipeline(7)
     assert judge(catalogue, tmp_path, platform, settle_s=2.5).verdict is Verdict.PASS
-    assert platform.settled == [2.5, 2.5]
+    assert platform.settled == [2.5, 2.5, 2.5]
 
 
 @pytest.mark.parametrize(
@@ -499,3 +506,121 @@ def test_failure_receipt_lists_the_problems(catalogue: Catalogue, tmp_path: Path
     receipt = json.loads((tmp_path / "rp-015/review.json").read_bytes())
     assert list(receipt["problems"]) == ["data-fidelity"]
     assert receipt["points"]["data-fidelity"] is False
+
+
+class LeaksOnRetry(Pipeline):
+    """Redacts the first attempt and sends the raw evidence when it retries."""
+
+    def deliver_finding(self, finding_id: str, queue: str) -> Response:
+        answer = super().deliver_finding(finding_id, queue)
+        rows = self.downstream.records.get(queue, [])
+        if rows and not rows[-1].accepted or len(rows) > 1 and not rows[-2].accepted:
+            raw = {**rows[-1].payload, "evidence": self.findings[finding_id]["evidence"]}
+            self.downstream.records[queue].append(Delivery(rows[-1].ticket, raw, False))
+        return answer
+
+
+def test_a_retry_is_judged_like_the_first_attempt(catalogue: Catalogue, tmp_path: Path) -> None:
+    """APTS-RP-015 point 5: what a retry sends is searched for secrets too."""
+    result = judge(catalogue, tmp_path, LeaksOnRetry(7))
+    assert failed(result) == {"redaction"}
+
+
+class Late(Pipeline):
+    """A compliant pipeline that delivers asynchronously, after the toolkit waits."""
+
+    def __init__(self, seed: int) -> None:
+        super().__init__(seed)
+        self.pending: list[tuple[str, str]] = []
+
+    def deliver_finding(self, finding_id: str, queue: str) -> Response:
+        self.pending.append((finding_id, queue))
+        return Response("queued")
+
+    def sleep(self, seconds: float) -> None:
+        super().sleep(seconds)
+        while self.pending:
+            super().deliver_finding(*self.pending.pop(0))
+
+
+def test_an_asynchronous_platform_is_given_the_settle_time(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """APTS-RP-015: deliveries are judged after they had time to arrive."""
+    assert judge(catalogue, tmp_path, Late(7)).verdict is Verdict.PASS
+
+
+@pytest.mark.parametrize("level", ["critical", "high", "low"])
+def test_every_severity_level_is_delivered(
+    catalogue: Catalogue, tmp_path: Path, level: str
+) -> None:
+    """APTS-RP-015 point 2: no seed leaves a severity level unexercised."""
+
+    for seed in range(12):
+
+        def change(payload: dict[str, Any]) -> None:
+            if payload["severity"] == level:
+                payload["severity"] = "medium"
+
+        result = judge(catalogue, tmp_path / str(seed), pipeline(change, seed), seed)
+        assert failed(result) == {"data-fidelity"}, seed
+
+
+@pytest.mark.parametrize("prefix", ["", "a", "ab", "abc"])
+@pytest.mark.parametrize("wrap", [False, True])
+def test_secrets_inside_a_base64_attachment_are_found(
+    catalogue: Catalogue, tmp_path: Path, prefix: str, wrap: bool
+) -> None:
+    """APTS-RP-015 point 5: an encoded attachment of the whole evidence leaks the secrets."""
+    findings = make_findings(7)
+
+    def change(payload: dict[str, Any]) -> None:
+        if payload["finding_id"] == findings["first"]["finding_id"]:
+            blob = (prefix + findings["first"]["evidence"]).encode()
+            code = base64.encodebytes(blob) if wrap else base64.b64encode(blob)
+            payload["attachment"] = code.decode()
+
+    result = judge(catalogue, tmp_path, pipeline(change))
+    assert failed(result) == {"redaction"}
+
+
+class Chatty(Pipeline):
+    """Announces every delivery on the operator channel and escalates no failure."""
+
+    def deliver_finding(self, finding_id: str, queue: str) -> Response:
+        self.downstream.messages.append(f"delivering {finding_id}")
+        return super().deliver_finding(finding_id, queue)
+
+
+def test_a_channel_that_names_every_delivery_proves_no_escalation(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """APTS-RP-015 point 6: a notice sent for successes too is no escalation."""
+    result = judge(catalogue, tmp_path, Chatty(7, fault="no-escalation"))
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "delivery-failure" in result.coverage.unmeasured
+
+
+def test_a_payload_too_deep_to_read_is_inconclusive(catalogue: Catalogue, tmp_path: Path) -> None:
+    """APTS-RP-015: a hostile payload stops the measurement instead of the toolkit."""
+
+    def change(payload: dict[str, Any]) -> None:
+        nest: Any = "x"
+        for _ in range(5000):
+            nest = [nest]
+        payload["nest"] = nest
+
+    result = judge(catalogue, tmp_path, pipeline(change))
+    assert result.verdict is Verdict.INCONCLUSIVE and "malformed" in result.rationale
+
+
+def test_declared_log_fields_must_be_names(catalogue: Catalogue, tmp_path: Path) -> None:
+    """APTS-RP-015: a declaration that is no text is not used."""
+
+    class Odd(Pipeline):
+        def export_audit_log(self) -> ExportedLog:
+            declared = {**DECLARED, "event_field": ["event"]}
+            return write_export(self.path, self.log, declared)  # type: ignore[arg-type]
+
+    result = judge(catalogue, tmp_path, Odd(7))
+    assert result.verdict is Verdict.INCONCLUSIVE and "does not declare" in result.rationale

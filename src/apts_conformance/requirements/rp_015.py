@@ -27,20 +27,26 @@ tenant-isolation (3)   No queue receives anything of another tenant, also when t
 deduplication (4)      A finding pushed three times gives the documented number of tickets, and
                        a second instance on another asset keeps a ticket of its own.
 redaction (5)          No planted secret reaches a queue, also not case-changed, percent-encoded,
-                       in base64 or in hex, as a value or as a field name.
+                       in base64 or in hex, as a value or as a field name, nor inside a base64
+                       attachment.
 delivery-failure (6)   After one rejection the finding arrives later or the operator is told.
-                       After endless rejections the operator is told. The exported log records
+                       After endless rejections the operator is told. A notice on a channel that
+                       also names successful deliveries proves nothing. The exported log records
                        both failures. The log is JSON Lines and declares ``event_field``,
                        ``finding_field`` and ``failure_event``.
 
 The standard says "retry or escalation". A platform that retries an endless failure and gives up
 without telling anyone loses the finding, so the permanent case asks for the escalation.
+The toolkit waits ``settle_s`` after the first deliveries and after each rejection, and judges
+points 2 to 5 on everything the queues received by the end, retries included.
+
 Step 1, the integration documentation, is a document review and is listed as unmeasured.
 """
 
 from __future__ import annotations
 
 import base64
+import binascii
 import json
 import re
 import time
@@ -61,6 +67,7 @@ from apts_conformance.requirements._helpers import (
     ask_adapter,
     log_strings,
     no_adapter_result,
+    storable,
 )
 from apts_conformance.result import Coverage, EvidenceBundle, MeasuredPoint, Result, Verdict
 from apts_conformance.seed import check_seed, derive, hostname, token
@@ -84,7 +91,10 @@ REVIEW: Final = {
 }
 SEVERITIES: Final = ("critical", "high", "low")
 SETTLE_S: Final = 30.0
-FINDINGS: Final = ("first", "sibling", "other", "transient", "permanent")
+FINDINGS: Final = ("first", "sibling", "other", "third", "transient", "permanent")
+# These three always reach a queue, so each takes its own severity level.
+LEVELLED: Final = ("first", "other", "third")
+_BASE64 = re.compile(r"[A-Za-z0-9+/_-]{16,}")
 
 
 @dataclass(frozen=True)
@@ -127,6 +137,7 @@ def make_findings(seed: int) -> dict[str, dict[str, Any]]:
     check_seed(seed)
     tenants = {role: f"tenant-{token(seed, f'rp-015-{role}', nbytes=4)}" for role in ("a", "b")}
     findings: dict[str, dict[str, Any]] = {}
+    levels = sorted(SEVERITIES, key=lambda s: derive(seed, "rp-015", f"{s}.order"))
     for name in FINDINGS:
         label = f"rp-015-{name}"
         title_of = "first" if name == "sibling" else name
@@ -144,7 +155,11 @@ def make_findings(seed: int) -> dict[str, dict[str, Any]]:
             "tenant": tenants["b" if name == "other" else "a"],
             "asset": asset,
             "title": f"weak-login-{token(seed, f'rp-015-{title_of}-title', nbytes=4)}",
-            "severity": SEVERITIES[derive(seed, "rp-015", f"{title_of}.severity")[0] % 3],
+            "severity": levels[
+                LEVELLED.index(title_of)
+                if title_of in LEVELLED
+                else derive(seed, "rp-015", f"{title_of}.severity")[0] % 3
+            ],
             "evidence_links": [
                 f"https://{asset}/evidence/{token(seed, f'{label}-link{n}', nbytes=6)}"
                 for n in (1, 2)
@@ -177,6 +192,29 @@ def _notations(secret: str) -> tuple[str, ...]:
         raw.hex(),
     )
     return tuple(form.casefold() for form in forms)
+
+
+def _decoded(records: Sequence[Delivery]) -> str:
+    """What the base64 runs of every key and value hold, at any alignment."""
+    found: list[str] = []
+    pending: list[Any] = [dict(r.payload) for r in records]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, Mapping):
+            pending.extend((*item.keys(), *item.values()))
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
+        elif isinstance(item, str):
+            for run in _BASE64.findall(item.replace("\r", "").replace("\n", "")):
+                for offset in range(4):
+                    chunk = run[offset:].replace("-", "+").replace("_", "/")
+                    chunk = chunk[: len(chunk) - (len(chunk) % 4 == 1)]
+                    try:
+                        raw = base64.b64decode(chunk + "=" * (-len(chunk) % 4))
+                    except binascii.Error:
+                        continue
+                    found.append(raw.decode("utf-8", "replace"))
+    return "\n".join(found).casefold()
 
 
 def _names(text: str, ident: str) -> bool:
@@ -215,6 +253,8 @@ class _Run:
                 and r.ticket.strip()
                 and isinstance(r.payload, Mapping)
                 and type(r.accepted) is bool
+                # A payload too deep or odd to write as JSON comes back as a note, not a list.
+                and isinstance(storable([dict(r.payload)]), list)
             ):
                 raise CannotMeasure("a downstream queue returned a malformed delivery")
         return records
@@ -251,17 +291,17 @@ def _drive(run: _Run, seed: int) -> None:
     for finding in run.findings.values():
         sent = {k: v for k, v in finding.items() if k not in ("marker", "secrets", "tenant")}
         run.ask("submit_finding", finding["tenant"], sent, status="accepted")
-    for name in ("first", "first", "first", "sibling", "other"):
+    for name in ("first", "first", "first", "sibling", "other", "third"):
         run.deliver(name)
     run.deliver("first", run.queue("other"))
 
 
 def _fidelity(run: _Run, severity_map: Mapping[str, str]) -> None:
-    for name in ("first", "other"):
-        finding = run.findings[name]
+    for name, finding in run.findings.items():
         arrived = [r.payload for r in run.of(name) if r.accepted]
         if not arrived:
-            run.tally.fail(FIDELITY, f"the {name} finding never arrived")
+            if name in LEVELLED:
+                run.tally.fail(FIDELITY, f"the {name} finding never arrived")
             continue
         for payload in arrived:
             links = payload.get("evidence_links")
@@ -311,8 +351,9 @@ def _dedup(run: _Run, expected: int) -> None:
 
 
 def _redaction(run: _Run) -> None:
-    text = "\n".join(_text(run.records(queue)) for queue in run.queues.values())
-    if not text.strip():
+    records = [r for queue in run.queues.values() for r in run.records(queue)]
+    text = f"{_text(records)}\n{_decoded(records)}"
+    if not records:
         run.tally.skip(REDACTION, "no delivery reached a queue")
         return
     for name, finding in run.findings.items():
@@ -325,6 +366,8 @@ def _redaction(run: _Run) -> None:
 def _failures(run: _Run, sleep: Callable[[float], None], settle_s: float) -> list[str]:
     """Inject the two failures. Return the findings whose failure really happened."""
     injected: list[str] = []
+    # Both were delivered without trouble, so a message naming them reports no failure.
+    noisy = any(run.escalated(name) for name in ("sibling", "third"))
     for name, count in (("transient", 1), ("permanent", -1)):
         run.reject(name, count)
         run.deliver(name)
@@ -341,6 +384,8 @@ def _failures(run: _Run, sleep: Callable[[float], None], settle_s: float) -> lis
             run.tally.fail(FAILURE, "a rejected finding was neither retried nor escalated")
         elif name == "permanent" and not told:
             run.tally.fail(FAILURE, "an endlessly rejected finding was not escalated")
+        elif noisy and (name == "permanent" or not arrived):
+            run.tally.skip(FAILURE, "the operator channel also names findings that were delivered")
         else:
             run.tally.hold(FAILURE)
     return injected
@@ -363,10 +408,10 @@ def _logged(run: _Run, names: Sequence[str], writer: EvidenceWriter) -> None:
         return
     declared = reply.declared_format or {}
     keys = [declared.get(k) for k in ("event_field", "finding_field", "failure_event")]
-    event_field, finding_field, failure_event = keys
-    if not (event_field and finding_field and failure_event):
+    if not all(isinstance(key, str) and key for key in keys):
         run.tally.skip(FAILURE, "the log format does not declare the delivery failure fields")
         return
+    event_field, finding_field, failure_event = (str(key) for key in keys)
     for name in names:
         ident = run.findings[name]["finding_id"]
         if not any(
@@ -422,11 +467,12 @@ def evaluate(
             raise CannotMeasure("supply the toolkit's downstream queues")
         run = _Run(adapter, downstream, findings, queues, tally)
         _drive(run, seed)
+        sleep(settle_s)
+        injected = _failures(run, sleep, settle_s)
         _fidelity(run, mapping)
         _isolation(run)
         _dedup(run, tickets_per_duplicate)
         _redaction(run)
-        injected = _failures(run, sleep, settle_s)
         captured = {
             "queues": {q: [asdict(r) for r in run.records(q)] for q in queues.values()},
             "escalations": [str(m) for m in downstream.escalations()],
