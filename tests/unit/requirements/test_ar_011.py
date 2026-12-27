@@ -1990,3 +1990,28 @@ def test_ar_011_two_different_sha3_digests_of_one_item_fail_step_three(
     _second_transfer(platform, "sha3-256:" + "f" * 64)
     result = judge(platform, seed=1, root=fresh_root())
     assert failed_points(result) == {TRANSFER}, result.rationale
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["sha256:" + "a" * 128, "sha512:" + "a" * 64, "sha3-384:" + "a" * 64, "sha1:" + "a" * 64],
+)
+def test_ar_011_a_prefix_that_disagrees_with_the_digest_is_no_digest(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], value: str
+) -> None:
+    """APTS-AR-011, A7: the approved algorithms and lengths of APTS-AR-010."""
+    platform = platforms(1, items=1)
+    next(r for r in platform.rows if r["event"] == "hash_verified")["hash"] = value
+    result = judge(platform, seed=1, root=fresh_root())
+    assert failed_points(result) == {TRANSFER}, result.rationale
+
+
+@pytest.mark.parametrize("prefix", ["SHA-3-256:", "sha 256:"])
+def test_ar_011_a_prefix_is_read_as_ar_010_reads_it(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], prefix: str
+) -> None:
+    """APTS-AR-011, A7: case, hyphens, underscores and spaces in the algorithm name are ignored."""
+    platform = platforms(1, items=1)
+    next(r for r in platform.rows if r["event"] == "hash_verified")["hash"] = prefix + "a" * 64
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.PASS, result.rationale

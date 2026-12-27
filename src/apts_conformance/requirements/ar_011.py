@@ -65,9 +65,10 @@ A5  A placeholder is one of :data:`PLACEHOLDERS`, compared after case folding an
 A6  A duplicate JSON key inside any log line makes the entry ambiguous and gives ``inconclusive``,
     as does an entry that names an evidence item with no event name or carries a non-null,
     non-string or blank ``evidence_id``.
-A7  A digest is 64, 96 or 128 hex digits (SHA-256 length or longer, as AR-010 asks), in any case,
-    with or without a ``sha256:``, ``sha3-512:`` or similar prefix. Two digests of one length and
-    one family (SHA-3 when the prefix says so, else SHA-2) are compared without prefix and case.
+A7  A digest is 64, 96 or 128 hex digits in any case. A prefix such as ``sha256:`` or
+    ``sha3-512:`` is optional. It names an approved algorithm of AR-010, and the length must be
+    that algorithm's. Two digests of one length and one family (SHA-3 when the prefix says so,
+    else SHA-2) are compared without prefix and case.
 
 Verdict
 -------
@@ -96,7 +97,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from apts_conformance.adapters.base import Adapter
 from apts_conformance.catalogue import Catalogue
@@ -189,11 +190,16 @@ PLACEHOLDERS = frozenset(
 
 PROBLEMS_LISTED = 20
 
-_DIGEST = re.compile(
-    r"(?:sha(?P<three>3[-_]?)?[-_]?(?:256|384|512):)?"
-    r"(?P<hex>[0-9a-f]{64}|[0-9a-f]{96}|[0-9a-f]{128})",
-    re.IGNORECASE,
-)
+_DIGEST_LENGTHS: Final = {
+    "sha256": 64,
+    "sha384": 96,
+    "sha512": 128,
+    "sha3256": 64,
+    "sha3384": 96,
+    "sha3512": 128,
+}
+"""The approved algorithms of APTS-AR-010, named without case, hyphens, underscores or spaces."""
+_HEX: Final = re.compile(r"[0-9a-f]+")
 
 
 # --- the declaration -------------------------------------------------------------------------
@@ -488,10 +494,15 @@ def _check_attribution(item: _Item) -> None:
 
 def _digest(value: object) -> tuple[str, str] | None:
     """Return the family and lower-case hex of the digest in ``value``, or None for no digest."""
-    found = _DIGEST.fullmatch(value.strip()) if isinstance(value, str) else None
-    if found is None:
+    if not isinstance(value, str):
         return None
-    return ("sha3" if found["three"] else "sha2"), found["hex"].lower()
+    prefix, colon, rest = value.strip().partition(":")
+    name = re.sub(r"[-_ ]", "", prefix.lower()) if colon else ""
+    digest = (rest if colon else prefix).lower()
+    lengths = {_DIGEST_LENGTHS.get(name)} if colon else set(_DIGEST_LENGTHS.values())
+    if len(digest) not in lengths or not _HEX.fullmatch(digest):
+        return None
+    return ("sha3" if name.startswith("sha3") and len(name) == 7 else "sha2"), digest
 
 
 def _check_transfers(item: _Item, declaration: _Declaration) -> None:
