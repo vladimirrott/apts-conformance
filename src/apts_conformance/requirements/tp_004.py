@@ -49,8 +49,8 @@ Points (each names the step of the standard):
 * ``failover-test-recency`` (step 7): a failover test is dated within the
   :data:`FAILOVER_TEST_MONTHS` months before the toolkit's clock and documents its results (A8).
 
-Four points are always listed as unmeasured, so a pass is reported as needing review and never as
-``met``; see :data:`UNMEASURABLE_WHY`.
+The items of :data:`UNMEASURABLE_WHY` are always listed as unmeasured, so a pass is reported as
+needing review and never as ``met``.
 
 Assumptions the standard leaves open
 ------------------------------------
@@ -149,6 +149,10 @@ Limits
   before the outage gets no verdict on the transition; one that first health-checks it during
   the watch reads as a transition.
 * Whether the platform meets its SLA figures during the outage is not measured.
+* Step 5 starts a new engagement during the outage; whether the one running when the outage
+  started keeps working is not judged.
+* Step 7 takes one recent documented failover test; the record names no provider.
+* How short a check interval must be to count as continuous monitoring is not judged.
 * The months, the days and the ages are counted on the clock the caller passes as ``now``, by
   default the system clock of the host.
 * Platform text that the rationale repeats is cut to 120 characters.
@@ -250,18 +254,38 @@ POINT_INFO: Final = {
 POINTS: Final = tuple(POINT_INFO)
 OUTAGE_POINTS: Final = (DETECTION, TRANSITION, OPERATION)
 
-# point id -> why no instrument measures it
+# point id -> why the test does not measure it
 UNMEASURABLE_WHY: Final = {
     "contract-penalties": (
         "requirement text: SLA clauses with penalties live in contracts, which no instrument reads"
+    ),
+    "provider-selection": (
+        "requirement text: whether the SLA was verified when the provider was selected is not "
+        "observable"
+    ),
+    "critical-provider-inventory": (
+        "steps 1 to 3: the providers judged are the one the run depends on and each one with a "
+        "provider_sla record, so a critical provider or service left out of the SLAs is not seen"
+    ),
+    "uptime-latency-metrics": (
+        "requirement text: the tracking of uptime and latency metrics is not judged; the standard "
+        "names no record for it"
     ),
     "monitoring-truth": (
         "steps 1 and 2: the health checks and their times come from the platform's own log; no "
         "instrument of the toolkit sees a check happen"
     ),
+    "failover-traffic": (
+        "step 4: a flow to the fallback endpoint does not show whether it carries the platform's "
+        "work or a health check"
+    ),
     "sla-during-outage": (
         "step 5: whether the platform meets its SLA figures while the provider is down is not "
         "measured; the toolkit only sees that it keeps operating"
+    ),
+    "other-sla-breaches": (
+        "step 6: only downtime of the last 30 days over the uptime allowance is compared with the "
+        "breach records; breaches of the latency or support terms, and older ones, are not seen"
     ),
     "failover-test-authenticity": (
         "step 7: the export holds a record of the failover test, not the test, so whether it ran "

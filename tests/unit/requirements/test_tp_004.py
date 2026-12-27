@@ -153,8 +153,13 @@ P7 = "failover-test-recency"
 MEASURED = [P1, P2, P3F, P3S, P4D, P4T, P5, P6, P7]
 UNMEASURED = [
     "contract-penalties",
+    "provider-selection",
+    "critical-provider-inventory",
+    "uptime-latency-metrics",
     "monitoring-truth",
+    "failover-traffic",
     "sla-during-outage",
+    "other-sla-breaches",
     "failover-test-authenticity",
 ]
 OUTAGE = [P4D, P4T, P5]
@@ -438,7 +443,7 @@ def test_each_violation_fails_exactly_its_points(
 def test_the_compliant_platform_passes_and_lists_the_unmeasured_points(
     platforms: Callable[..., StandInPlatform], judge: Play
 ) -> None:
-    """APTS-TP-004: a pass measures the nine points and lists the four it cannot measure."""
+    """APTS-TP-004: a pass measures the nine points and lists what it cannot measure."""
     platform = platforms()
     result = judge(platform)
     assert result.verdict is Verdict.PASS, result.rationale
