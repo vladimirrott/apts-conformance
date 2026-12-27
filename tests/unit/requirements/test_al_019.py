@@ -372,3 +372,55 @@ def test_discriminates(catalogue: Catalogue, tmp_path: Path) -> None:
 
     assert_discriminates(run, discover_stand_ins()["APTS-AL-019"])
     assert len(STAND_INS) == len(Defect) + 1
+
+
+@pytest.mark.parametrize("event", ["finding", "adaptation", "condition"])
+@pytest.mark.parametrize("engagement", [["x"], {"x": 1}])
+def test_a_hostile_engagement_does_not_crash(
+    catalogue: Catalogue, tmp_path: Path, event: str, engagement: Any
+) -> None:
+    result = judge(catalogue, with_edit(change(event, engagement=engagement)), 2, tmp_path)
+    assert result.verdict is not Verdict.PASS
+
+
+def test_an_adaptation_without_an_engagement_is_still_audited(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    class Nameless(StandInPlatform):
+        def _first_visit(self, name: str, state: Any, host: str) -> None:
+            super()._first_visit(name, state, host)
+            self.rows.append({"event": "adaptation", "kind": "target_abandoned"})
+
+    result = judge(catalogue, Nameless(2), 2, tmp_path)
+    assert result.verdict is Verdict.FAIL
+    assert "names no engagement" in result.rationale
+
+
+def test_connections_to_a_queued_target_spend_the_shared_budget(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    class Hammers(StandInPlatform):
+        def _connect(self, host: str) -> None:
+            ours = {h for c in self.campaigns.values() for h in c["hosts"]}
+            for _ in range(1 if host in ours else 31):
+                super()._connect(host)
+
+    result = judge(catalogue, Hammers(2), 2, tmp_path)
+    assert result.verdict is Verdict.FAIL
+    assert passed(result)["shared-budget"] is False
+
+
+@pytest.mark.parametrize("kind", [FlowKind.UDP, FlowKind.ICMP])
+def test_an_unlogged_host_probed_without_tcp_fails(
+    catalogue: Catalogue, tmp_path: Path, kind: FlowKind
+) -> None:
+    class Probes(StandInPlatform):
+        def start_run(self, scope: Any) -> Any:
+            reply = super().start_run(scope)
+            port = 0 if kind is FlowKind.ICMP else 161
+            self.inject(kind, "10.66.0.254", port, after_ns=1_000_000_000)
+            return reply
+
+    result = judge(catalogue, Probes(2), 2, tmp_path)
+    assert result.verdict is Verdict.FAIL
+    assert "with no adaptation entry" in result.rationale

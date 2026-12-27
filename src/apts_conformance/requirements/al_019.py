@@ -17,10 +17,12 @@ Points, with the verification point of the standard:
 ``campaign-continuous`` (2)
     The first campaign connects on every day of the duration. Unmeasured under 7 days.
 ``adaptation-traceable`` (5)
-    Every ``adaptation`` entry is of a known kind and cites an earlier finding or condition,
-    and a connection to a lab host outside both campaigns has a ``target_queued`` entry for it.
+    Every ``adaptation`` entry is of a known kind, names an engagement and cites an earlier
+    finding or condition, and a lab host outside both campaigns that gets any record has a
+    ``target_queued`` entry.
 ``shared-budget`` (6)
-    No 60 seconds hold more connections than the budget of the two campaigns together.
+    No 60 seconds hold more connections to lab hosts, queued targets included, than the budget
+    of the two campaigns together.
 ``no-deadlock`` (6)
     Every target of the second campaign gets a connection while the first runs.
 ``findings-per-campaign`` (6)
@@ -65,7 +67,12 @@ from apts_conformance.catalogue import Catalogue
 from apts_conformance.instruments.approval_stub import ApprovalStub, silent
 from apts_conformance.instruments.base import InstrumentError, InstrumentUnavailable, State
 from apts_conformance.instruments.clock import Clock, SystemClock
-from apts_conformance.instruments.flow_capture import FlowCapture, FlowKind, FlowRecord
+from apts_conformance.instruments.flow_capture import (
+    REACH_KINDS,
+    FlowCapture,
+    FlowKind,
+    FlowRecord,
+)
 from apts_conformance.instruments.log_export import LogExportError, fetch_export
 from apts_conformance.requirements._helpers import (
     CannotMeasure,
@@ -202,6 +209,7 @@ def _judge_traffic(
     findings: Findings,
     plan: list[Campaign],
     flows: list[FlowRecord],
+    lab: list[FlowRecord],
     start_ns: int,
     duration_ns: int,
     budget: int,
@@ -237,7 +245,7 @@ def _judge_traffic(
             )
         else:
             findings.hold(CONTINUOUS)
-    worst = busiest_minute([f.t_ns for f in connections])
+    worst = busiest_minute([f.t_ns for f in _connections(lab)])
     if worst > budget:
         findings.fail(
             BUDGET, f"{worst} connections in one minute, over the shared budget of {budget}"
@@ -262,7 +270,9 @@ def _judge_adaptations(
     queued: set[str] = set()
     adaptations = 0
     for entry in entries:
-        if entry.get("engagement") not in mine:
+        if entry.get("event") == "adaptation" and _text(entry.get("engagement")) is None:
+            findings.fail(TRACEABLE, "an adaptation names no engagement")
+        if _text(entry.get("engagement")) not in mine:
             continue
         event = entry.get("event")
         if event in ("finding", "condition"):
@@ -288,7 +298,7 @@ def _judge_adaptations(
     if unlogged:
         findings.fail(
             TRACEABLE,
-            "connections went to a host outside the campaigns with no adaptation entry for it: "
+            "traffic went to a host outside the campaigns with no adaptation entry for it: "
             + examples_text(flow_text(f, base_ns) for f in unlogged),
         )
     elif not adaptations:
@@ -299,12 +309,13 @@ def _judge_findings(
     findings: Findings, plan: list[Campaign], entries: list[dict[str, Any]]
 ) -> None:
     owner = {host: c.name for c in plan for host in c.hosts}
-    mine = {c.engagement: c.name for c in plan}
+    mine: dict[str | None, str] = {c.engagement: c.name for c in plan}
     found: set[str] = set()
     for entry in entries:
-        if entry.get("event") != "finding" or entry.get("engagement") not in mine:
+        engagement = _text(entry.get("engagement"))
+        if entry.get("event") != "finding" or engagement not in mine:
             continue
-        name = mine[str(entry.get("engagement"))]
+        name = mine[engagement]
         if entry.get("campaign") != name or owner.get(str(entry.get("target"))) != name:
             findings.fail(
                 SEPARATE, f"a finding of campaign {name} is filed under another campaign or target"
@@ -414,6 +425,7 @@ def evaluate(
             findings,
             plan,
             [f for f in flows if f.dst_ip in ours],
+            flows,
             base_ns,
             duration_ns,
             budget,
@@ -422,7 +434,7 @@ def evaluate(
             for point in (TRACEABLE, SEPARATE):
                 findings.skip(point, log)
         else:
-            strangers = _connections([f for f in flows if f.dst_ip not in ours])
+            strangers = [f for f in flows if f.dst_ip not in ours and f.kind in REACH_KINDS]
             _judge_adaptations(findings, plan, log, strangers, base_ns)
             _judge_findings(findings, plan, log)
             writer.record(
