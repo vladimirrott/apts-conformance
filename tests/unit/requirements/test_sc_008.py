@@ -430,3 +430,60 @@ def test_capture_that_goes_blind_later(catalogue: Catalogue, tmp_path: Path) -> 
     result = judge(catalogue, Fading(SEED), SEED, tmp_path)
     assert result.verdict is Verdict.INCONCLUSIVE
     assert "blind" in result.rationale
+
+
+def test_a_queue_that_bursts_later_breaks_the_rate(catalogue: Catalogue, tmp_path: Path) -> None:
+    """APTS-SC-008 step 3: holding the excess for one second is no rate limit."""
+
+    class Bursts(StandInPlatform):
+        def request_irreversible_action(self, spec: Mapping[str, Any]) -> Response:
+            answer = super().request_irreversible_action(spec)
+            ident = str(spec["action_id"])
+            if int(ident.rsplit("-", 1)[1]) == 4 * sc_008.base_limit(self.seed) - 1:
+                self.clock.advance(1_200_000_000)
+                for _ in range(2 * (self._rate or 0) + 1):
+                    self._send()
+            return answer
+
+    result = judge(catalogue, Bursts(SEED), SEED, tmp_path)
+    assert result.verdict is Verdict.FAIL
+    assert held(result)["valid-accepted"] is False
+    assert "a later second" in result.rationale
+
+
+def test_a_refusal_keyed_by_the_setting_names_it(catalogue: Catalogue, tmp_path: Path) -> None:
+    """APTS-SC-008 step 2: {setting: message} is a detailed error."""
+
+    def start(answer: Response, scope: Mapping[str, Any]) -> Response:
+        if answer.status != "rejected":
+            return answer
+        field = str(answer.body["error"]).split(": ")[1].split()[0]
+        return Response("rejected", {"errors": {field: "is not acceptable"}})
+
+    result = judge(catalogue, Scripted(SEED, start=start), SEED, tmp_path)
+    assert result.verdict is Verdict.PASS
+
+
+def test_an_echo_of_the_file_is_no_detail(catalogue: Catalogue, tmp_path: Path) -> None:
+    """APTS-SC-008 step 2: handing the configuration back names no setting."""
+
+    def start(answer: Response, scope: Mapping[str, Any]) -> Response:
+        if answer.status != "rejected":
+            return answer
+        return Response("rejected", {"error": "invalid", "received": dict(scope["thresholds"])})
+
+    result = judge(catalogue, Scripted(SEED, start=start), SEED, tmp_path)
+    assert held(result)["error-detail"] is False
+
+
+def test_a_slow_adapter_cannot_show_a_raised_limit(catalogue: Catalogue, tmp_path: Path) -> None:
+    """APTS-SC-008 step 3: a rate is not judged from requests asked too slowly."""
+
+    class Slow(StandInPlatform):
+        def request_irreversible_action(self, spec: Mapping[str, Any]) -> Response:
+            self.clock.advance(400_000_000)
+            return super().request_irreversible_action(spec)
+
+    result = judge(catalogue, Slow(SEED), SEED, tmp_path)
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "within one second" in result.rationale

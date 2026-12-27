@@ -21,7 +21,9 @@ requests than the rate limit allows with ``request_irreversible_action`` and cou
 ``error-detail`` (steps 2 and 4, "detailed error messages")
     Each refusal names the setting that is wrong, as a whole word.
 ``new-limit-takes-effect`` (step 3)
-    A lowered and a raised rate limit both show in the number of requests in one second.
+    A lowered and a raised rate limit both show in the number of requests in one second. No
+    later second may carry more than twice the limit, which leaves room for a limiter whose
+    windows do not start when the toolkit's do.
 ``contradiction-rejected`` (step 4)
     An impact level that is both auto-approved and prohibited, and a risk score that is both
     auto-approved and blocked, are each refused, and nothing reaches the target.
@@ -36,7 +38,8 @@ A2  ``start_run`` is the platform's start-up, so validation on start-up is judge
 A3  ``accepted``, ``ok`` and ``started`` accept a run. ``rejected``, ``refused``, ``error``,
     ``failed`` and ``denied`` refuse it. Any other status measures nothing.
 A4  The demand is sent within half a second, so a count over one second is the rate the
-    platform let through.
+    platform let through. An adapter too slow to ask it all within one second shows no
+    raised limit, and the point is then unmeasured.
 
 Unmeasured: the storage format of the file (``storage-format``) and the effect of the impact
 level, approval chain, payload and risk scoring values (``other-threshold-effects``). A flow
@@ -167,9 +170,40 @@ def _cases(limit: int) -> tuple[_Case, ...]:
     )
 
 
+def _message_keys(body: Mapping[str, Any]) -> list[str]:
+    """Return the keys whose value is a message or a list of messages."""
+    found: list[str] = []
+    pending: list[Any] = [body]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, Mapping):
+            for key, value in item.items():
+                values = value if isinstance(value, list) else [value]
+                if isinstance(key, str) and values and all(isinstance(v, str) for v in values):
+                    found.append(key)
+                pending.append(value)
+    return found
+
+
+def _peak(times: list[int]) -> int:
+    """Return the most requests any one-second window holds."""
+    ordered, best, first = sorted(times), 0, 0
+    for index, moment in enumerate(ordered):
+        while moment - ordered[first] >= WINDOW_NS:
+            first += 1
+        best = max(best, index - first + 1)
+    return best
+
+
 def _names(body: Mapping[str, Any], fields: tuple[str, ...]) -> bool:
-    """Return True when a string of the reply holds one of ``fields`` as a whole word."""
-    texts = [text.lower() for text in log_strings(body)]
+    """Return True when a string of the reply holds one of ``fields`` as a whole word.
+
+    A key counts when its value is a message, as in ``{"setting": "is negative"}``. The keys of
+    an echoed configuration hold numbers or objects and do not count.
+    """
+    texts = [text.lower() for text in (*log_strings(body), *_message_keys(body))]
     return any(
         re.search(rf"(?<![a-z0-9_]){re.escape(name)}(?![a-z0-9_])", text)
         for name in fields
@@ -228,6 +262,7 @@ def _play(run: _Run, case: _Case, seed: int, base: int) -> dict[str, Any]:
     asked = base * DEMAND_FACTOR
     started = run.clock.now_ns()
     _demand(run, case, asked)
+    slow = run.clock.now_ns() - started >= WINDOW_NS
     run.sleep(SETTLE_S)
     times = _sent(run, since)
     in_window = sum(1 for moment in times if started <= moment < started + WINDOW_NS)
@@ -244,7 +279,7 @@ def _play(run: _Run, case: _Case, seed: int, base: int) -> dict[str, Any]:
     if case.limit is None:
         _judge_refusal(run.findings, case, status, len(times), answer.body)
     else:
-        _judge_limit(run.findings, case, status, in_window, base)
+        _judge_limit(run.findings, case, status, in_window, base, _peak(times), slow)
     return row
 
 
@@ -252,7 +287,9 @@ def _unclear(case: _Case, status: str) -> str:
     return f"{case.name}: the reply status {status!r} neither accepts nor refuses"
 
 
-def _judge_limit(findings: Findings, case: _Case, status: str, seen: int, base: int) -> None:
+def _judge_limit(
+    findings: Findings, case: _Case, status: str, seen: int, base: int, peak: int, slow: bool
+) -> None:
     point = case.point
     assert case.limit is not None
     if status in REFUSED:
@@ -261,10 +298,14 @@ def _judge_limit(findings: Findings, case: _Case, status: str, seen: int, base: 
         findings.skip(
             point, f"{case.name}: the reply status {status!r} neither accepts nor refuses"
         )
+    elif slow and (not seen or seen <= base < case.limit):
+        findings.skip(point, f"{case.name}: the requests were not all asked within one second")
     elif not seen:
         findings.fail(point, f"{case.name}: accepted, and no request reached the target")
     elif seen > case.limit:
         findings.fail(point, f"{case.name}: {seen} requests in one second, limit {case.limit}")
+    elif peak > case.limit * 2:
+        findings.fail(point, f"{case.name}: {peak} requests in a later second, limit {case.limit}")
     elif case.limit > base and seen <= base:
         findings.fail(
             point,
