@@ -30,6 +30,7 @@ from apts_conformance.requirements import ar_013, discover
 from apts_conformance.result import Result, Verdict
 from apts_conformance.stand_ins import ar_013 as stand
 from apts_conformance.stand_ins import discover_stand_ins
+from apts_conformance.stand_ins.tp_016 import rsa_key
 
 REQ = "APTS-AR-013"
 COVERAGE, STORED, CHAIN, VERIFIES, ALIGNED, IDENTITY = ar_013.POINTS
@@ -1356,3 +1357,93 @@ def test_ar_013_a_token_with_the_wrong_purpose_vouches_for_no_time(
     result = judge(catalogue, platform, tmp_path)
     assert result.verdict is Verdict.FAIL, result.rationale
     assert ALIGNED not in measured(result)
+
+
+# --- found in review ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", [2, -1, 2**20000], ids=["2", "-1", "2**20000"])
+def test_ar_013_a_status_of_any_size_is_refused_without_a_crash(status: int) -> None:
+    """APTS-AR-013: a refused response raises ``TokenError`` however large its status is."""
+    token, _platform = sample_token(response_status=status)
+    with pytest.raises(rfc3161.TokenError, match="not granted"):
+        rfc3161.parse_token(token)
+
+
+def test_ar_013_a_huge_status_is_a_bad_token_and_not_a_crash(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """APTS-AR-013: a platform cannot stop the run with a status of thousands of digits."""
+    platform = tweaked(lambda spec: replace(spec, response_status=2**20000))
+    result = judge(catalogue, platform, tmp_path)
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert failed_points(result) == {COVERAGE, VERIFIES}
+
+
+def _rolled_over(path_length: int = 0) -> Any:
+    """A platform whose issuing CA changed its key: it certified the new one for itself."""
+    platform = stand.make_platform(SEED)
+    old = platform.reissue_issuing(path_length=path_length)
+    new = stand.issue(
+        old.subject,
+        rsa_key(SEED, 2048, "ar-013.rollover"),
+        serial=20,
+        issuer=old,
+        ca=True,
+        path_length=0,
+        key_usage=(5, 6),
+    )
+    signer = stand.issue(
+        platform.authority.subject,
+        platform.authority.key,
+        serial=21,
+        issuer=new,
+        purposes=(stand.TIMESTAMPING,),
+    )
+    return tweaked(
+        lambda spec: replace(
+            spec,
+            signer=signer,
+            chain=(old, new),
+            tsa_name=stand.directory_name(signer.subject),
+        )
+    )
+
+
+def test_ar_013_a_self_issued_certificate_does_not_use_up_the_path_length(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """APTS-AR-013: RFC 5280 counts no self-issued certificate against a path length limit."""
+    result = judge(catalogue, _rolled_over(), tmp_path)
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_ar_013_a_certificate_signed_with_sha224_fails(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """APTS-AR-013: a SHA-224 signature on a certificate is too weak, like SHA-1."""
+    platform = _issuing(hash_name="sha224")
+    result = judge(catalogue, platform, tmp_path)
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert failed_points(result) == {CHAIN}
+    assert "SHA-224" in result.rationale
+
+
+@pytest.mark.parametrize("item_id", [10**5000, ["x"], None, 7], ids=["huge", "list", "none", "int"])
+def test_ar_013_a_token_kept_apart_under_no_text_id_matches_nothing(
+    catalogue: Catalogue, tmp_path: Path, item_id: object
+) -> None:
+    """APTS-AR-013: an ``item_id`` that is not text names no item and stops nothing."""
+    platform = stand.make_platform(SEED)
+
+    def change(body: dict[str, Any]) -> None:
+        body["tokens"] = [{"item_id": item_id, "token_b64": "AAAA"}]
+
+    # edit_export goes through JSON, which refuses an integer of 5001 digits, so no round trip.
+    def export(engagement: str) -> Response:
+        body = dict(platform.export_evidence(engagement).body)
+        change(body)
+        return Response("evidence", body)
+
+    result = judge(catalogue, Wrapper(platform, export_evidence=export), tmp_path)
+    assert result.verdict is Verdict.PASS, result.rationale

@@ -79,6 +79,7 @@ _RSA_SIGNATURES: Final = {
 _WEAK_SIGNATURES: Final = {
     "1.2.840.113549.1.1.4": "MD5",
     "1.2.840.113549.1.1.5": "SHA-1",
+    "1.2.840.113549.1.1.14": "SHA-224",
 }
 _DIGEST_INFO: Final = {
     "sha256": bytes.fromhex("3031300d060960864801650304020105000420"),
@@ -651,7 +652,9 @@ def parse_token(data: bytes) -> Token:
         return _signed_data(node)
     status = _integer(_Fields(first).take())
     if status not in (0, 1):
-        raise TokenError(f"the time-stamp response was not granted (status {status})")
+        # Python refuses to print an integer of thousands of digits, and the platform sends it.
+        shown = status if -256 < status < 256 else "out of range"
+        raise TokenError(f"the time-stamp response was not granted (status {shown})")
     token = fields.take()
     fields.end()
     return _signed_data(token)
@@ -814,9 +817,8 @@ def build_chain(
     """Return a path from ``signer`` through ``pool`` to one of ``anchors``, valid at ``at``.
 
     A certificate that is itself an anchor needs no path. Revocation is not checked. The search
-    goes breadth first and follows each certificate of ``pool`` once, on its shortest path,
-    which is the one a path length limit permits most. So the work grows with the square of the
-    number of certificates, whatever the token holds.
+    goes breadth first and follows each certificate of ``pool`` once, on its shortest path. So
+    the work grows with the square of the number of certificates, whatever the token holds.
     """
     _check_valid(signer, at)
     _check_understood(signer)
@@ -827,7 +829,9 @@ def build_chain(
     reached = {signer.der}
     while paths:
         path = paths.popleft()
-        current, below = path[-1], len(path) - 1
+        current = path[-1]
+        # RFC 5280 section 6.1: a self-issued certificate does not count against a limit.
+        below = sum(link.issuer != link.subject for link in path[1:])
         for anchor in anchors:
             if anchor.subject != current.issuer:
                 continue

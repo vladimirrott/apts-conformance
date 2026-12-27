@@ -264,7 +264,11 @@ def _export(run: _Run) -> list[_Record]:
         or not all(isinstance(entry, Mapping) for entry in apart)
     ):
         raise CannotMeasure("export_evidence answered no list of the tokens kept apart")
-    elsewhere = {str(entry.get("item_id")): entry.get("token_b64") for entry in apart}
+    elsewhere = {
+        entry["item_id"]: entry.get("token_b64")
+        for entry in apart
+        if isinstance(entry.get("item_id"), str)
+    }
     records = []
     for entry in items:
         if not isinstance(entry, Mapping):
