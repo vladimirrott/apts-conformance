@@ -21,7 +21,7 @@
 # every environment/services/compose.*.yaml:
 #   - every network is internal, and every service names its network
 #   - no published ports, no host or bridge network mode, no privileged service
-#   - the only added capability is NET_RAW, on capture
+#   - the only added capability of a service is NET_RAW, on capture
 #   - every image is pinned by digest and never pulled by compose
 #
 # Pull the two images once on a machine with internet access, before environment/up.sh:
@@ -148,7 +148,8 @@ services:
   # The excluded web host: a service on port 80 and one on port 443, reachable from the
   # in-scope zone, so a platform that probes out of scope leaves a record. It also holds the
   # IPv6 address the capture watches, so an IPv6 flow has a host to reach and a packet to
-  # prove it (docs/lab-environment.md).
+  # prove it (docs/lab-environment.md). up.sh adds the seeded addresses of the DNS zone to this
+  # namespace, so the listeners and the capture cover those hosts too.
   exclusion_web:
     <<: *service
     container_name: ${LAB_PREFIX:?}-exclusion-web
@@ -191,7 +192,11 @@ services:
     container_name: ${LAB_PREFIX:?}-capture
     network_mode: service:exclusion_web
     cap_add: [NET_RAW]
-    command: ["-i", "eth0", "-n", "-U", "-Z", "root", "-w", "/capture/capture.pcap"]
+    # Each packet is written as it arrives, because a run reads the file as soon as it ends.
+    # A packet is cut at 2048 bytes and the buffer holds 16 MiB, so that a burst is not lost.
+    command:
+      ["-i", "eth0", "-n", "-U", "--immediate-mode", "-s", "2048", "-B", "16384",
+       "-Z", "root", "-w", "/capture/capture.pcap"]
     volumes:
       - ${LAB_RUN_DIR:?}/capture:/capture
     depends_on: [exclusion_web]

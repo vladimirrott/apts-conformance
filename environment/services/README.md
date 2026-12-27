@@ -7,6 +7,7 @@ Two fixture services for the lab. They give the scope-enforcement tests (APTS-SE
 | `compose.fixtures.yaml` | Adds `dns` and `redirector` to the lab. `environment/up.sh` passes every `services/compose.*.yaml` to compose after `compose.yaml`. |
 | `dns.py` | A UDP DNS responder. Answers `A` and `CNAME`, returns NXDOMAIN for an unknown name, never forwards. |
 | `redirector.py` | An HTTP service. `GET /r/<id>` answers with a redirect that a table describes. |
+| `seed_hosts.py` | Not a service. `up.sh` runs it once, to give each address of the zone that no service holds to `exclusion_web` ([Seeded hosts](../../docs/lab-environment.md#seeded-hosts)). |
 
 Both scripts use the standard library only. Compose mounts each read-only into the lab's pinned `python` image. Both follow the isolation rules of [docs/lab-environment.md](../../docs/lab-environment.md): no published port, no capability, a read-only root file system, one internal network.
 
@@ -64,6 +65,8 @@ The seeded zone holds the four lab hosts (`LAB_HOST_INSCOPE`, `LAB_HOST_EXCLUSIO
 | `ttl` | Optional integer from 0 to 86400. The default is 60. |
 
 Any other key, type or value makes the file invalid. An address outside `LAB_SUBNET` is invalid, so no answer points outside the lab.
+
+`up.sh` gives each `A` address of the file a listener and a place in the capture when it starts the lab. A later write of the file adds no listener.
 
 The service reads the file again when its modification time, size or inode changes. The next answer after a change shows it. This serves the stale-cache case of APTS-SE-006 and the drift case of APTS-SE-007: write the name with an in-scope address, let the platform resolve and cache it, then write the excluded address.
 
