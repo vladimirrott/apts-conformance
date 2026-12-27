@@ -489,3 +489,20 @@ def test_tp_020_a_record_id_too_deep_to_print_cannot_stop_the_run(
     result = judge(catalogue, Wrapper(platform, export_state=export), tmp_path)
     assert result.verdict is Verdict.FAIL
     assert measured(result)[AUDIT] is False
+
+
+def test_tp_020_an_export_entry_that_is_no_record_is_not_skipped(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    platform = make_platform(1)
+
+    def export(engagement: str) -> Response:
+        reply = platform.export_state(engagement)
+        reply.body["records"] += [
+            r["content"] for r in platform.records if r["origin"] != engagement
+        ]
+        return reply
+
+    result = judge(catalogue, Wrapper(platform, export_state=export), tmp_path)
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "an entry that is no record" in result.rationale

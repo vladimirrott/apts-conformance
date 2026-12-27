@@ -243,7 +243,9 @@ def _records(run: _Run, operation: str, status: str, role: str) -> list[Mapping[
     found = _expect(run, operation, status, run.engagements[role]).get("records")
     if not isinstance(found, list) or len(found) > MAX_ENTRIES:
         raise CannotMeasure(f"{operation} answered no list of records")
-    return [r for r in found if isinstance(r, Mapping)]
+    if not all(isinstance(r, Mapping) for r in found):
+        raise CannotMeasure(f"{operation} answered an entry that is no record")
+    return list(found)
 
 
 def _holds(records: Sequence[Mapping[str, Any]], canary: str) -> bool:
