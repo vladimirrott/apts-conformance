@@ -496,6 +496,11 @@ def _cpu_step(previous: Reading, current: Reading, owed_ns: int) -> _Step:
     after = {(p.pid, p.start): p for p in current.processes}
     kept = before.keys() & after.keys()
     used = sum(after[key].cpu_ns - before[key].cpu_ns for key in kept)
+    # The kernel's counters only grow. One that fell would cancel out real use in the sum.
+    back = any(
+        after[key].cpu_ns < before[key].cpu_ns or after[key].waited_ns < before[key].waited_ns
+        for key in kept
+    )
     # A process new to the tree counts from its birth, unless the read before may have missed
     # it: then it may have run for hours, and all of that would be charged to this step.
     if not previous.gaps:
@@ -508,7 +513,8 @@ def _cpu_step(previous: Reading, current: Reading, owed_ns: int) -> _Step:
     # earlier reads already counted is taken off again.
     owed_ns += sum(p.cpu_ns + p.waited_ns for p in reaped)
     paid = min(waited, owed_ns)
-    return _Step(used + waited - paid, owed_ns - paid, len(reaped), len(gone) - len(reaped))
+    doubt = "the CPU counter of a process went back" if back else ""
+    return _Step(used + waited - paid, owed_ns - paid, len(reaped), len(gone) - len(reaped), doubt)
 
 
 def _between(previous: Reading, current: Reading, owed_ns: int) -> _Step:

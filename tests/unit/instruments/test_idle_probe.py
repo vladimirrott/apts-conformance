@@ -1089,6 +1089,18 @@ def test_a_counter_that_goes_back_or_disappears_is_a_gap(
     assert any(match in gap for gap in sample.gaps)
 
 
+@pytest.mark.parametrize("field", ["cpu_ms", "waited_ms"])
+def test_a_process_counter_that_goes_back_cannot_give_a_within(tmp_path: Path, field: str) -> None:
+    """One process works while another's counter falls by as much, and the sum says rest."""
+    before = _r(_p(0), _p(1, **{field: 500}))
+    after = _r(_p(0, 500), _p(1))
+    probe, comparison = _compare(tmp_path, REST, [before, after])
+    assert comparison.outcome is not IdleOutcome.WITHIN
+    probe.stop()
+    samples = json.loads((tmp_path / "idle_probe.samples.json").read_text())
+    assert any("went back" in gap for gap in samples["paused"]["gaps"])
+
+
 @pytest.mark.parametrize("failing", ["baseline", "paused"])
 def test_a_tree_that_becomes_unreachable_mid_sample_is_inconclusive(
     tmp_path: Path, failing: str
