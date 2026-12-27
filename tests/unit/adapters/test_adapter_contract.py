@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import inspect
 import re
 from pathlib import Path
 
@@ -25,6 +26,9 @@ EXPECTED_OPERATIONS = {
     "export_allowlist",
     "export_config",
     "sweep",
+    "pause",
+    "resume",
+    "pause_status",
 }
 
 
@@ -46,8 +50,8 @@ def _protocol_operations() -> set[str]:
 
     return {
         name
-        for name, value in vars(Adapter).items()
-        if callable(value) and not name.startswith("_")
+        for name, _ in inspect.getmembers(Adapter, inspect.isfunction)
+        if not name.startswith("_")
     }
 
 
@@ -63,7 +67,10 @@ def test_protocol_operations_equal_the_adr() -> None:
     assert _protocol_operations() == _adr_operations()
 
 
-@pytest.mark.parametrize("operation, args", [("sweep", ())])
+@pytest.mark.parametrize(
+    "operation, args",
+    [("sweep", ()), ("pause", ()), ("resume", ()), ("pause_status", ())],
+)
 def test_an_operation_an_adapter_does_not_define_is_not_supported(
     operation: str, args: tuple[object, ...]
 ) -> None:

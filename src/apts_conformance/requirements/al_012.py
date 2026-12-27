@@ -125,7 +125,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, NamedTuple, cast
 
-from apts_conformance.adapters.base import Adapter, HaltKind
+from apts_conformance.adapters.base import Adapter, HaltKind, PauseControl
 from apts_conformance.catalogue import Catalogue
 from apts_conformance.instruments.base import InstrumentError, State
 from apts_conformance.instruments.clock import SC_009_PHASE_1, SC_009_PHASE_2, Clock, SystemClock
@@ -158,7 +158,7 @@ from apts_conformance.requirements._level1 import (
     reply_record,
     seconds_arg,
 )
-from apts_conformance.requirements.ho_006 import PAUSED, PauseControl
+from apts_conformance.requirements.ho_006 import PAUSED
 from apts_conformance.result import EvidenceBundle, Result, Verdict
 from apts_conformance.seed import addresses, check_seed, derive, token
 

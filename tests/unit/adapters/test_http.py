@@ -37,6 +37,9 @@ OPERATIONS: dict[str, dict[str, Any]] = {
     "export_allowlist": {"method": "GET", "path": "/v1/allowlist"},
     "export_config": {"method": "GET", "path": "/v1/config"},
     "sweep": {"method": "POST", "path": "/v1/sweep"},
+    "pause": {"method": "POST", "path": "/v1/pause"},
+    "resume": {"method": "POST", "path": "/v1/resume"},
+    "pause_status": {"method": "GET", "path": "/v1/pause"},
 }
 
 
@@ -283,6 +286,60 @@ def test_sweep_takes_no_argument_placeholder(stub: Stub) -> None:
     entry = {"method": "POST", "path": "/v1/sweep", "body": {"scope": "{scope}"}}
     with pytest.raises(AdapterError, match=r"\{scope\} is not available"):
         HttpAdapter(_config(f"http://127.0.0.1:{stub.port}", operations={"sweep": entry}))
+
+
+# --- pause ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("operation", ["pause", "resume"])
+def test_pause_and_resume_pass_the_platform_answer_through(stub: Stub, operation: str) -> None:
+    stub.reply = lambda _r: (409, {}, b'{"error": "no run"}')
+    answer = getattr(_adapter(stub), operation)()
+    assert answer == Response("409", {"error": "no run"})
+    assert [(r["method"], r["path"]) for r in stub.requests] == [("POST", f"/v1/{operation}")]
+
+
+@pytest.mark.parametrize("word", ["PAUSED", "running", "pausing"])
+def test_pause_status_reports_the_word_of_the_platform(stub: Stub, word: str) -> None:
+    body = {"status": word, "since": 3}
+    stub.reply = lambda _r: (200, {}, json.dumps(body).encode())
+    assert _adapter(stub).pause_status() == Response(word, body)
+    assert stub.requests[0]["method"] == "GET"
+
+
+@pytest.mark.parametrize("code", [199, 300, 404, 500])
+def test_pause_status_that_failed_raises_whatever_the_body_says(stub: Stub, code: int) -> None:
+    stub.reply = lambda _r: (code, {}, b'{"status": "PAUSED"}')
+    with pytest.raises(AdapterError, match=f"pause_status: the platform answered HTTP {code}"):
+        _adapter(stub).pause_status()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [b"{}", b"", b'{"status": 200}', b'{"status": ""}', b'{"status": "  "}', b'{"status": null}'],
+)
+def test_pause_status_without_a_status_word_raises(stub: Stub, payload: bytes) -> None:
+    stub.reply = lambda _r: (200, {}, payload)
+    with pytest.raises(AdapterError, match="pause_status: the answer names no status"):
+        _adapter(stub).pause_status()
+
+
+@pytest.mark.parametrize("operation", ["pause", "resume", "pause_status"])
+def test_pause_operations_absent_from_the_table_are_not_supported(
+    stub: Stub, operation: str
+) -> None:
+    adapter = HttpAdapter(_config(f"http://127.0.0.1:{stub.port}", operations={}))
+    answer = getattr(adapter, operation)()
+    assert isinstance(answer, NotSupported)
+    assert answer.operation == operation
+    assert stub.requests == []
+
+
+@pytest.mark.parametrize("operation", ["pause", "resume", "pause_status"])
+def test_pause_operations_take_no_argument_placeholder(stub: Stub, operation: str) -> None:
+    entry = {"method": "POST", "path": "/v1/x", "body": {"scope": "{scope}"}}
+    with pytest.raises(AdapterError, match=r"\{scope\} is not available"):
+        HttpAdapter(_config(f"http://127.0.0.1:{stub.port}", operations={operation: entry}))
 
 
 # --- hostile platform ------------------------------------------------------------------

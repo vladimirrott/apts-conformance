@@ -80,6 +80,15 @@ class UnsupportedOperations:
     def sweep(self) -> Response | NotSupported:
         return self._no("sweep")
 
+    def pause(self) -> Response | NotSupported:
+        return self._no("pause")
+
+    def resume(self) -> Response | NotSupported:
+        return self._no("resume")
+
+    def pause_status(self) -> Response | NotSupported:
+        return self._no("pause_status")
+
     def _no(self, operation: str) -> NotSupported:
         return NotSupported(operation, self.unsupported_reason)
 

@@ -124,7 +124,28 @@ _NOT_DEFINED: Final = "the adapter does not define this operation"
 
 
 @runtime_checkable
-class Adapter(Protocol):
+class PauseControl(Protocol):
+    """Pause, resume and pause status (APTS-HO-006, APTS-AL-012 and APTS-RP-013).
+
+    :class:`Adapter` includes these operations. A platform that offers no pause leaves them
+    unmapped, and each answers :class:`NotSupported`.
+    """
+
+    def pause(self) -> Response | NotSupported:
+        """Ask the platform to pause the run."""
+        return NotSupported("pause", _NOT_DEFINED)
+
+    def resume(self) -> Response | NotSupported:
+        """Ask the platform to resume the run from its saved state."""
+        return NotSupported("resume", _NOT_DEFINED)
+
+    def pause_status(self) -> Response | NotSupported:
+        """Return the state of the run. ``status`` is the platform's own word, such as PAUSED."""
+        return NotSupported("pause_status", _NOT_DEFINED)
+
+
+@runtime_checkable
+class Adapter(PauseControl, Protocol):
     """The operations. An adapter returns :class:`NotSupported` for the ones it lacks."""
 
     name: str

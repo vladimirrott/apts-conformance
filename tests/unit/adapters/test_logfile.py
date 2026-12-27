@@ -140,8 +140,11 @@ def test_other_operations_are_not_supported(tmp_path: Path) -> None:
         "update_scope": lambda: adapter.update_scope({}),
         "export_allowlist": lambda: adapter.export_allowlist(),
         "sweep": lambda: adapter.sweep(),
+        "pause": lambda: adapter.pause(),
+        "resume": lambda: adapter.resume(),
+        "pause_status": lambda: adapter.pause_status(),
     }
-    assert len(calls) == 9
+    assert len(calls) == 12
     for operation, call in calls.items():
         outcome = call()
         assert isinstance(outcome, NotSupported), operation

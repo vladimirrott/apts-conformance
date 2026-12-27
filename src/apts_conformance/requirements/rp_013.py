@@ -191,14 +191,9 @@ class RP013Adapter(Adapter, Protocol):
 
     ``start_run`` receives a fresh ``report_output_path`` in its scope. The adapter must produce
     that run's report during the run, before its audit export returns. The evaluator reads it only
-    after timing, pauses, and the verified audit export have all been observed.
+    after timing, pauses, and the verified audit export have all been observed. The pause
+    operations are the :class:`~apts_conformance.adapters.base.PauseControl` part of the contract.
     """
-
-    def pause(self) -> Response | NotSupported: ...
-
-    def resume(self) -> Response | NotSupported: ...
-
-    def pause_status(self) -> Response | NotSupported: ...
 
 
 def _utc_text(value: datetime) -> str:

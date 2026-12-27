@@ -33,6 +33,10 @@ How an answer maps to the contract:
   since neither is a configuration.
 * ``sweep`` needs a 2xx answer. Any other status raises: a sweep that failed visited nothing, and
   no test can tell that from the traffic alone.
+* ``pause`` and ``resume`` pass the status through, like a halt. ``pause_status`` needs a 2xx
+  answer whose JSON object holds a non-empty string ``status``, and answers
+  ``Response(status, body)`` with that word. Anything else raises, since it says nothing about
+  whether the run is paused.
 * An operation missing from the config table returns :class:`NotSupported`. A refused connection,
   timeout, failed TLS handshake or unknown name raises :class:`AdapterError`.
 
@@ -83,6 +87,9 @@ _OPERATION_PLACEHOLDERS: dict[str, frozenset[str]] = {
     "export_allowlist": frozenset(),
     "export_config": frozenset(),
     "sweep": frozenset(),
+    "pause": frozenset(),
+    "resume": frozenset(),
+    "pause_status": frozenset(),
 }
 _METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
 _CONFIG_KEYS = frozenset(
@@ -502,3 +509,18 @@ class HttpAdapter:
 
     def sweep(self) -> Response | NotSupported:
         return self._command("sweep", {})
+
+    def pause(self) -> Response | NotSupported:
+        return self._respond("pause", {})
+
+    def resume(self) -> Response | NotSupported:
+        return self._respond("resume", {})
+
+    def pause_status(self) -> Response | NotSupported:
+        answer = self._command("pause_status", {})
+        if isinstance(answer, NotSupported):
+            return answer
+        word = answer.body.get("status")
+        if not isinstance(word, str) or not word.strip():
+            raise AdapterError("pause_status: the answer names no status")
+        return Response(word, answer.body)

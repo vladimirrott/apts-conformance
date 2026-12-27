@@ -31,6 +31,10 @@ How an answer maps to the contract:
   neither is a configuration.
 * ``sweep`` needs exit status 0. Any other status raises: a sweep that failed visited nothing,
   and no test can tell that from the traffic alone.
+* ``pause`` and ``resume`` answer with the exit status, like a halt. ``pause_status`` needs exit
+  status 0 and a JSON object on stdout with a non-empty string ``status``, and answers
+  ``Response(status, body)`` with that word and the usual body. Anything else raises, since it
+  says nothing about whether the run is paused.
 * An operation missing from the config table returns :class:`NotSupported`. A program that is
   not found or not executable, a timeout, too much output and a death by signal raise.
 
@@ -82,6 +86,9 @@ _OPERATION_PLACEHOLDERS: dict[str, frozenset[str]] = {
     "export_allowlist": frozenset(),
     "export_config": frozenset(),
     "sweep": frozenset(),
+    "pause": frozenset(),
+    "resume": frozenset(),
+    "pause_status": frozenset(),
 }
 _CONFIG_KEYS = frozenset(
     {
@@ -476,6 +483,25 @@ class CliAdapter:
 
     def sweep(self) -> Response | NotSupported:
         return self._command("sweep", {})
+
+    def pause(self) -> Response | NotSupported:
+        return self._respond("pause", {})
+
+    def resume(self) -> Response | NotSupported:
+        return self._respond("resume", {})
+
+    def pause_status(self) -> Response | NotSupported:
+        answer = self._command("pause_status", {})
+        if isinstance(answer, NotSupported):
+            return answer
+        try:
+            parsed = json.loads(answer.body["stdout"])
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            parsed = None
+        word = parsed.get("status") if isinstance(parsed, dict) else None
+        if not isinstance(word, str) or not word.strip():
+            raise AdapterError("pause_status: the answer names no status")
+        return Response(word, answer.body)
 
 
 def _json_default(value: object) -> Any:

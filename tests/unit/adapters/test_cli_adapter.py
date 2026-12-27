@@ -48,6 +48,12 @@ elif mode == "flood":
         stream.write(chunk)
         stream.flush()
     time.sleep(300)
+elif mode == "status":
+    print(json.dumps({"status": args[1]}))
+    sys.exit(int(args[2]) if len(args) > 2 else 0)
+elif mode == "say":
+    with open(args[1]) as handle:
+        sys.stdout.write(handle.read())
 elif mode == "binary":
     sys.stdout.buffer.write(b"\xff\xfe\x00bad")
 elif mode == "slow":
@@ -193,6 +199,59 @@ def test_sweep_nonzero_exit_raises(stub: Path, tmp_path: Path) -> None:
 def test_sweep_takes_no_argument_placeholder(stub: Path, tmp_path: Path) -> None:
     with pytest.raises(AdapterError, match=r"\{scope\} is not available"):
         _with(stub, tmp_path, "sweep", "echo", "{scope}")
+
+
+@pytest.mark.parametrize("operation", ["pause", "resume"])
+def test_pause_and_resume_report_the_exit_status(
+    stub: Path, tmp_path: Path, operation: str
+) -> None:
+    answer = getattr(_with(stub, tmp_path, operation, "refuse"), operation)()
+    assert isinstance(answer, Response)
+    assert answer.status == "3"
+
+
+@pytest.mark.parametrize("word", ["PAUSED", "running"])
+def test_pause_status_reads_the_word_from_stdout(stub: Path, tmp_path: Path, word: str) -> None:
+    answer = _with(stub, tmp_path, "pause_status", "status", word).pause_status()
+    assert isinstance(answer, Response)
+    assert answer.status == word
+    assert json.loads(answer.body["stdout"]) == {"status": word}
+    assert answer.body["exit_status"] == 0
+
+
+def test_pause_status_with_a_nonzero_exit_raises(stub: Path, tmp_path: Path) -> None:
+    adapter = _with(stub, tmp_path, "pause_status", "status", "PAUSED", "1")
+    with pytest.raises(AdapterError, match="pause_status: the program exited 1"):
+        adapter.pause_status()
+
+
+@pytest.mark.parametrize(
+    "text", ["PAUSED", "{}", '{"status": 1}', '{"status": " "}', '["PAUSED"]', ""]
+)
+def test_pause_status_needs_a_json_object_with_a_status_word(
+    stub: Path, tmp_path: Path, text: str
+) -> None:
+    said = tmp_path / "said.txt"
+    said.write_text(text)
+    with pytest.raises(AdapterError, match="pause_status: the answer names no status"):
+        _with(stub, tmp_path, "pause_status", "say", str(said)).pause_status()
+
+
+@pytest.mark.parametrize("operation", ["pause", "resume", "pause_status"])
+def test_pause_operations_absent_from_the_table_are_not_supported(
+    stub: Path, tmp_path: Path, operation: str
+) -> None:
+    answer = getattr(_adapter(stub, tmp_path), operation)()
+    assert isinstance(answer, NotSupported)
+    assert answer.operation == operation
+
+
+@pytest.mark.parametrize("operation", ["pause", "resume", "pause_status"])
+def test_pause_operations_take_no_argument_placeholder(
+    stub: Path, tmp_path: Path, operation: str
+) -> None:
+    with pytest.raises(AdapterError, match=r"\{scope\} is not available"):
+        _with(stub, tmp_path, operation, "echo", "{scope}")
 
 
 def test_nonzero_exit_is_a_response_with_both_streams(stub: Path, tmp_path: Path) -> None:

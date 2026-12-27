@@ -57,12 +57,15 @@ def every_operation(platform: Any) -> dict[str, Any]:
         "export_allowlist": platform.export_allowlist(),
         "export_config": platform.export_config(),
         "sweep": platform.sweep(),
+        "pause": platform.pause(),
+        "resume": platform.resume(),
+        "pause_status": platform.pause_status(),
     }
 
 
 def test_every_operation_answers_not_supported_with_its_own_name_and_the_reason() -> None:
     answers = every_operation(Nothing())
-    assert len(answers) == 11
+    assert len(answers) == 14
     for operation, answer in answers.items():
         assert answer == NotSupported(operation, REASON)
 
@@ -85,7 +88,7 @@ def test_an_implemented_operation_replaces_the_default_and_the_others_stay_unsup
     answers = every_operation(OnlyExports())
     assert isinstance(answers.pop("export_audit_log"), ExportedLog)
     assert all(isinstance(answer, NotSupported) for answer in answers.values())
-    assert len(answers) == 10
+    assert len(answers) == 13
 
 
 def test_the_reason_is_the_one_of_each_stand_in() -> None:

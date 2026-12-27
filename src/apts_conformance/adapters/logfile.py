@@ -125,6 +125,15 @@ class LogFileAdapter:
     def sweep(self) -> NotSupported:
         return self._no("sweep")
 
+    def pause(self) -> NotSupported:
+        return self._no("pause")
+
+    def resume(self) -> NotSupported:
+        return self._no("resume")
+
+    def pause_status(self) -> NotSupported:
+        return self._no("pause_status")
+
     @staticmethod
     def _no(operation: str) -> NotSupported:
         return NotSupported(
