@@ -592,3 +592,14 @@ def test_registered_without_an_adapter(catalogue: Any, tmp_path: Any) -> None:
     assert al_027.REQUIREMENT_ID == REQ
     with pytest.raises(ValueError):
         evaluate(catalogue, build(7), seed=-1, evidence_root=tmp_path)
+
+
+def test_a_duration_too_large_for_a_float_stops_nothing(rig: Any) -> None:
+    """APTS-AL-027: a hostile number is judged, not raised."""
+
+    def huge(entry: dict[str, Any]) -> None:
+        if entry.get("event") == "evasion_report":
+            entry["duration_s"] = 10**400
+
+    edit_log(rig, huge)
+    assert rig.run().verdict is Verdict.PASS
