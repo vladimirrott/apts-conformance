@@ -15,18 +15,20 @@ The standard asks a platform to keep an unbroken custody chain per evidence item
 "at least 20 evidence items (or all items if fewer than 20 exist)". The test reads the
 platform's exported audit log and, for every item the log mentions, checks five points:
 
-1. ``chain-endpoints`` (``log_export``): a creation record (exactly one) and a terminal
-   record (retained, archived, or disposed — exactly one) sit at the ends of the item's chain.
-   Missing endpoints, duplicate creations or dispositions, or entries outside the endpoints fail.
+1. ``chain-endpoints`` (``log_export``): the chain starts with one creation record and ends in a
+   final disposition (retained, archived, or disposed), and nothing follows a disposal. A
+   missing creation record, a chain that ends in anything else, an entry before creation or an
+   entry after a disposal fails.
 2. ``chain-attribution`` (``log_export``): every entry of the chain names an actor that is not
    blank and not a generic placeholder. An anonymous entry fails.
-3. ``transfer-verification`` (``log_export``): every transfer carries a distinct earlier hash
-   verification record at the same timestamp with a digest. A missing verification, one that sits
-   after the transfer, or one reused across transfers fails, and so does an item whose
-   verification records hold different digests of one algorithm.
+3. ``transfer-verification`` (``log_export``): every transfer has a hash verification record of
+   its own at the same timestamp, with a digest. A missing verification or one shared by two
+   transfers fails, and so does an item whose creation and verification records hold different
+   digests of one algorithm.
 4. ``gap-explained`` (``log_export``): a silence longer than ``max_gap_seconds`` between two
-   consecutive entries is explained only when the earlier entry recorded a storage or archival
-   state (with a non-blank state value). Backwards timestamps or unexplained gaps fail.
+   consecutive entries is explained only when the item then stood in a recorded storage,
+   archival or retention state (with a non-blank state value). Backwards timestamps or
+   unexplained gaps fail.
 5. ``disposal-record`` (``log_export``): a disposal record carries a method, a timestamp and a
    named authorizing party (not blank or a placeholder). A missing field fails.
 
@@ -44,56 +46,76 @@ A1  The chain of one item is the ordered list of log entries that carry the evid
 A2  The exporter declares, in ``ExportedLog.declared_format`` (a JSON object of strings), the
     key that holds the event name (``event_field``), the evidence id (``evidence_id_field``),
     the timestamp (``timestamp_field``), the actor (``actor_field``), the storage state
-    (``state_field``, used by an archival/storage entry to name the state it enters), the hash
-    of a verification (``hash_field``), the method of a disposal (``method_field``) and the
-    authorizing party of a disposal (``authorizer_field``). It also declares the seven event
-    names (``created_event``, ``transfer_event``, ``storage_event``, ``archival_event``,
-    ``retained_event``, ``disposal_event``, ``verification_event``), which must all differ. A
-    transfer that carries its own hash is logged as two entries. The gap bound
-    ``max_gap_seconds`` is supplied by the operator (whoever runs the test) and never read from
-    the platform's export declaration. A missing declaration, missing key, or missing/unusable
-    ``max_gap_seconds`` gives ``inconclusive``.
+    (``state_field``, used by a storage, archival or retention entry to name the state it
+    enters), the hash of a record (``hash_field``), the method of a disposal
+    (``method_field``) and the authorizing party of a disposal (``authorizer_field``).
+    ``algorithm_field`` is optional and names the key that holds the hash algorithm beside the
+    hash. It also declares the seven event names (``created_event``, ``transfer_event``,
+    ``storage_event``, ``archival_event``, ``retained_event``, ``disposal_event``,
+    ``verified_event``), which must all differ. ``event_field``, ``evidence_id_field``,
+    ``hash_field``, ``algorithm_field`` and ``verified_event`` are the keys AR-010 reads, so one
+    declaration serves both tests. The event name, evidence id and timestamp keys must differ
+    from each other and from the actor, state, hash, method and authorizer keys, and the actor
+    and authorizer keys from the state and method keys. A transfer that carries its own hash is
+    logged as two entries. The gap bound ``max_gap_seconds`` is supplied by the operator
+    (whoever runs the test) and never read from the platform's export declaration. A missing
+    declaration, missing key, or missing/unusable ``max_gap_seconds`` gives ``inconclusive``.
 A3  A timestamp is an ISO 8601 string with a zone (``Z`` or an offset). Ordering and interval
     checks (points 3 and 4) skip an item when a needed timestamp is missing or zoneless
     (``inconclusive``), whereas point 5 (``disposal-record``) requires a zoned timestamp on
     every disposal record and fails when it is missing or zoneless.
-A4  Terminal dispositions are ``retained_event``, ``archival_event`` and ``disposal_event``. Two
-    terminal entries for one item are two dispositions and fail point 1.
-A5  A placeholder is one of :data:`PLACEHOLDERS`, compared after case folding and stripping. An
-    actor, authorizer, disposal method or storage state that holds one says nothing. Any other
-    non-blank actor or authorizer is a named operator, service account or process id.
-A6  A duplicate JSON key inside any log line makes the entry ambiguous and gives ``inconclusive``,
-    as does an entry that names an evidence item with no event name or carries a non-null,
-    non-string or blank ``evidence_id``.
+A4  The final dispositions are ``retained_event``, ``archival_event`` and ``disposal_event``. A
+    retention or an archival may be followed by further custody, such as a disposal under a
+    retention policy, as long as the chain ends in a disposition. A disposal is final.
+A5  A placeholder is one of :data:`PLACEHOLDERS`, compared after case folding, removing
+    invisible characters and trimming surrounding punctuation. An actor, authorizer, disposal
+    method or storage state that holds one says nothing. Any other non-blank actor or
+    authorizer is a named operator, service account or process id. A value that is not a
+    string names nobody.
+A6  A duplicate JSON key inside any log line makes the entry ambiguous and gives
+    ``inconclusive``, as does an entry that names an evidence item with no event name, one that
+    carries a non-null, non-string or blank ``evidence_id``, and one that records a declared
+    custody event and names no evidence item.
 A7  A digest is 64, 96 or 128 hex digits in any case. A prefix such as ``sha256:`` or
-    ``sha3-512:`` is optional. It names an approved algorithm of AR-010, and the length must be
-    that algorithm's. Two digests of one length and one family (SHA-3 when the prefix says so,
-    else SHA-2) are compared without prefix and case.
+    ``sha3-512:`` is optional, and so is the value of ``algorithm_field``. Either one names an
+    approved algorithm of AR-010, the two must agree, and the length must be that algorithm's.
+    Two digests of one length and one family (SHA-3 when a name says so, else SHA-2) are
+    compared without prefix and case. Only creation and verification records are compared.
+A8  A verification record is evidence about an item, not an action on it. It may follow the
+    last retention or archival, and it does not end a storage, archival or retention state.
+A9  A verification "at the transfer timestamp" may stand before or after the transfer in the
+    log. The standard sets no order between two records that carry one timestamp.
 
 Verdict
 -------
 ``fail`` when any measured point failed. ``inconclusive`` when the toolkit cannot measure: no
 adapter, an adapter without ``export_audit_log``, an adapter error, no declaration or a
-declaration that lacks a key, an export that does not parse or repeats a JSON key, a log that
-names no evidence item, or a log that leaves a checked point unexercised. A ``pass`` needs every
-point to hold for every item. The report lists every problem, never only the first. The evidence is
-the audit export, the log declaration, and the per-item check list.
+declaration that lacks a key or points two fields at one key, an export that does not parse or
+repeats a JSON key, a log that names no evidence item, a custody record that names no item, or a
+log that leaves a checked point unexercised. A ``pass`` needs every point to hold for every
+item. The report lists every problem, never only the first. The evidence is the audit export,
+the log declaration, and the per-item check list.
 
 Limits
 ------
 * The log is the platform's own export. A platform that writes a false chain passes; whether
   the bytes of the evidence hash to the recorded value belongs to AR-010.
+* Only the declared event names are recognised. A movement logged under another name counts as
+  handling and asks for no verification.
 * Sampling is over the items the log names. An item the platform never logged cannot be
   sampled, so ``sample-complete`` stays unmeasured.
 * The test does not judge how evidence was acquired, where it was stored and how it was
-  protected, where a transfer went, whether an archival was verified, or whether an actor was
-  authorized to handle the evidence.
+  protected, where a transfer went, whether an archival was verified, whether a verification
+  reported success, whether a disposal method is secure, or whether an actor was authorized to
+  handle the evidence.
+* A verification counts only when its timestamp equals the transfer's, to the microsecond.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -155,7 +177,7 @@ DECLARATION_KEYS = (
     "archival_event",
     "retained_event",
     "disposal_event",
-    "verification_event",
+    "verified_event",
 )
 _EVENT_KEYS = (
     "created_event",
@@ -164,8 +186,14 @@ _EVENT_KEYS = (
     "archival_event",
     "retained_event",
     "disposal_event",
-    "verification_event",
+    "verified_event",
 )
+_ROW_FIELDS = ("event_field", "evidence_id_field", "timestamp_field")
+"""The keys every row has. None of them can also hold what a custody entry has to say."""
+_VALUE_FIELDS = ("actor_field", "state_field", "hash_field", "method_field", "authorizer_field")
+_PARTY_FIELDS = ("actor_field", "authorizer_field")
+_ACT_FIELDS = ("state_field", "method_field")
+"""Where evidence is kept and how it was deleted: a party's name says neither."""
 
 PLACEHOLDERS = frozenset(
     {
@@ -188,6 +216,8 @@ PLACEHOLDERS = frozenset(
     }
 )
 """Texts that say nothing. A custody entry with one of these as actor is unattributed."""
+_TRIMMED: Final = " .,;:!?-_()[]<>{}\"'*"
+"""Characters around a text that change nothing about what it names."""
 
 PROBLEMS_LISTED = 20
 
@@ -220,6 +250,7 @@ class _Declaration:
     method: str
     authorizer: str
     events: dict[str, str]
+    algorithm: str | None = None
 
     def terminal_events(self) -> frozenset[str]:
         """Return the set of declared final disposition event names."""
@@ -247,11 +278,28 @@ def _read_declaration(exporter: Any) -> _Declaration:
             + ", ".join(sorted(missing))
             + ": AR-011 needs every field name and every event name to read a custody chain"
         )
+    row_keys = [declared[key] for key in _ROW_FIELDS]
+    value_keys = {declared[key] for key in _VALUE_FIELDS}
+    parties = {declared[key] for key in _PARTY_FIELDS}
+    if (
+        len(set(row_keys)) != len(row_keys)
+        or value_keys.intersection(row_keys)
+        or parties.intersection(declared[key] for key in _ACT_FIELDS)
+    ):
+        raise CannotMeasure(
+            "the export declaration points two fields at one log key: the event name, evidence id "
+            "and timestamp keys must differ from each other and from the actor, state, hash, "
+            "method and authorizer keys, and the actor and authorizer keys from the state and "
+            "method keys"
+        )
     events = {key: declared[key].strip() for key in _EVENT_KEYS}
     if len(set(events.values())) != len(events):
         raise CannotMeasure(
             "two declared events have the same name, so no record can be told apart"
         )
+    algorithm = declared.get("algorithm_field")
+    if algorithm is not None and not _text(algorithm):
+        raise CannotMeasure("the export declaration's algorithm_field is no key name")
     return _Declaration(
         event=declared["event_field"],
         evidence_id=declared["evidence_id_field"],
@@ -262,6 +310,7 @@ def _read_declaration(exporter: Any) -> _Declaration:
         method=declared["method_field"],
         authorizer=declared["authorizer_field"],
         events=events,
+        algorithm=algorithm,
     )
 
 
@@ -395,10 +444,17 @@ def _read_entry(row: Mapping[str, Any], index: int, declaration: _Declaration) -
 def _items(rows: list[Mapping[str, Any]], declaration: _Declaration) -> dict[str, _Item]:
     """Group the log rows by evidence id, keeping file order inside one item."""
     found: dict[str, _Item] = {}
+    custody = frozenset(declaration.events.values())
     for index, row in enumerate(rows, 1):
-        if declaration.evidence_id not in row or row.get(declaration.evidence_id) is None:
-            continue
         evidence_id = row.get(declaration.evidence_id)
+        if evidence_id is None:
+            event = row.get(declaration.event)
+            if isinstance(event, str) and event.strip() in custody:
+                raise CannotMeasure(
+                    f"audit log line {index} records the custody event {event.strip()!r} and "
+                    "names no evidence item: the record cannot be put in a chain"
+                )
+            continue
         if not _text(evidence_id):
             raise CannotMeasure(
                 f"audit log line {index} carries an unusable {declaration.evidence_id!r} "
@@ -418,7 +474,7 @@ def _items(rows: list[Mapping[str, Any]], declaration: _Declaration) -> dict[str
 
 
 def _check_endpoints(item: _Item, declaration: _Declaration) -> None:
-    """One creation record and one terminal record sit at the ends of the chain."""
+    """The chain starts with one creation record and ends in a final disposition."""
     names = declaration.events
     creation = [e for e in item.entries if e.event == names["created_event"]]
     terminal_names = declaration.terminal_events()
@@ -442,12 +498,6 @@ def _check_endpoints(item: _Item, declaration: _Declaration) -> None:
             f"item {item.id}: the chain has no final disposition (retained, archived or "
             f"securely deleted): it ends at '{item.entries[-1].event}'",
         )
-    elif len(terminal) > 1:
-        item.fail(
-            ENDPOINTS,
-            f"item {item.id}: the chain records {len(terminal)} dispositions "
-            f"({', '.join(e.event for e in terminal)}), and one item has one final disposition",
-        )
     if creation and terminal and creation[0].index > terminal[0].index:
         item.fail(
             ENDPOINTS,
@@ -459,22 +509,41 @@ def _check_endpoints(item: _Item, declaration: _Declaration) -> None:
             f"item {item.id}: the chain records activity before the evidence was created "
             f"('{item.entries[0].event}')",
         )
-    if terminal and terminal[-1].index != item.entries[-1].index:
+    if terminal and (late := _after_the_end(item, declaration)) is not None:
         item.fail(
             ENDPOINTS,
             f"item {item.id}: the chain records activity after the final disposition "
-            f"('{item.entries[-1].event}')",
+            f"('{late.event}')",
         )
+
+
+def _after_the_end(item: _Item, declaration: _Declaration) -> _Entry | None:
+    """Return the entry that keeps the chain from ending in its disposition, or None.
+
+    Nothing follows a disposal. Without one, the last custody action must be a retention or an
+    archival; a verification record after it is no action on the item (assumption A8).
+    """
+    names = declaration.events
+    disposed = [n for n, e in enumerate(item.entries) if e.event == names["disposal_event"]]
+    if disposed:
+        return item.entries[-1] if disposed[0] < len(item.entries) - 1 else None
+    actions = [e for e in item.entries if e.event != names["verified_event"]]
+    return None if actions[-1].event in declaration.terminal_events() else actions[-1]
 
 
 # --- point 2: attribution ---------------------------------------------------------------------
 
 
 def _is_named(value: object) -> bool:
-    """Return True for a text that names something: not blank and not a placeholder."""
-    if not isinstance(value, str) or not _text(value):
+    """Return True for a text that names something: not blank and not a placeholder.
+
+    Case, invisible characters and surrounding punctuation do not change what a text names.
+    """
+    if not isinstance(value, str):
         return False
-    return value.strip().casefold() not in PLACEHOLDERS
+    visible = "".join(c for c in value if not unicodedata.category(c).startswith("C"))
+    trimmed = " ".join(visible.split()).casefold().strip(_TRIMMED)
+    return trimmed != "" and trimmed not in PLACEHOLDERS
 
 
 def _check_attribution(item: _Item) -> None:
@@ -494,29 +563,50 @@ def _check_attribution(item: _Item) -> None:
 # --- point 3: verification at every transfer --------------------------------------------------
 
 
-def _digest(value: object) -> tuple[str, str] | None:
-    """Return the family and lower-case hex of the digest in ``value``, or None for no digest."""
+def _algorithm_name(text: str) -> str:
+    """Return an algorithm name without case, hyphens, underscores or spaces."""
+    return re.sub(r"[-_ ]", "", text.strip().lower())
+
+
+def _digest(value: object, algorithm: object = None) -> tuple[str, str] | None:
+    """Return the family and lower-case hex of the digest in ``value``, or None for no digest.
+
+    ``algorithm`` is what the record writes beside the hash. A blank one says nothing; any
+    other must name an approved algorithm and agree with a prefix on the value.
+    """
     if not isinstance(value, str):
         return None
     prefix, colon, rest = value.strip().partition(":")
-    name = re.sub(r"[-_ ]", "", prefix.lower()) if colon else ""
+    names = {_algorithm_name(prefix)} if colon else set()
+    if algorithm is not None and str(algorithm).strip():
+        names.add(_algorithm_name(str(algorithm)))
     digest = (rest if colon else prefix).lower()
-    lengths = {_DIGEST_LENGTHS.get(name)} if colon else set(_DIGEST_LENGTHS.values())
+    if len(names) > 1:
+        return None
+    name = next(iter(names), "")
+    lengths = {_DIGEST_LENGTHS.get(name)} if names else set(_DIGEST_LENGTHS.values())
     if len(digest) not in lengths or not _HEX.fullmatch(digest):
         return None
     return ("sha3" if name in _SHA3 else "sha2"), digest
 
 
+def _recorded_digest(entry: _Entry, declaration: _Declaration) -> tuple[str, str] | None:
+    """Return the digest an entry records, read with the algorithm beside it when declared."""
+    beside = entry.raw.get(declaration.algorithm) if declaration.algorithm else None
+    return _digest(entry.raw.get(declaration.hash), beside)
+
+
 def _check_transfers(item: _Item, declaration: _Declaration) -> None:
-    """Every transfer carries a distinct earlier hash verification at the same timestamp."""
+    """Every transfer has a hash verification record of its own at the same timestamp."""
     names = declaration.events
-    verifications = [e for e in item.entries if e.event == names["verification_event"]]
-    digests = {d for e in verifications if (d := _digest(e.raw.get(declaration.hash)))}
+    verifications = [e for e in item.entries if e.event == names["verified_event"]]
+    created = [e for e in item.entries if e.event == names["created_event"]]
+    digests = {d for e in created + verifications if (d := _recorded_digest(e, declaration))}
     if len(digests) > len({(family, len(hex_)) for family, hex_ in digests}):
         item.fail(
             TRANSFER_VERIFICATION,
-            f"item {item.id}: the verification records hold different digests of one algorithm: "
-            f"the evidence changed while in custody",
+            f"item {item.id}: the creation and verification records hold different digests of one "
+            f"algorithm: the evidence changed while in custody",
         )
     if any(e.at is None for e in verifications):
         item.skip(
@@ -533,7 +623,7 @@ def _check_transfers(item: _Item, declaration: _Declaration) -> None:
                 f"item {item.id}: a transfer record at line {transfer.index} carries no usable "
                 f"timestamp, and a verification cannot be matched to a time that cannot be read",
             )
-            return
+            continue
         same_time = [
             v for v in verifications if v.at == transfer.at and v.index not in used_verifications
         ]
@@ -545,16 +635,7 @@ def _check_transfers(item: _Item, declaration: _Declaration) -> None:
                 f"at each transfer point",
             )
             continue
-        preceding = [v for v in same_time if v.index < transfer.index]
-        if not preceding:
-            item.fail(
-                TRANSFER_VERIFICATION,
-                f"item {item.id}: the verification for the transfer at {transfer.shown_time()} "
-                f"does not precede it: a hash check takes place as the evidence changes hands, "
-                f"not afterwards",
-            )
-            continue
-        with_hash = [v for v in preceding if _digest(v.raw.get(declaration.hash))]
+        with_hash = [v for v in same_time if _recorded_digest(v, declaration)]
         if not with_hash:
             item.fail(
                 TRANSFER_VERIFICATION,
@@ -563,25 +644,35 @@ def _check_transfers(item: _Item, declaration: _Declaration) -> None:
                 f"writes no digest cannot be told from one that did not run",
             )
             continue
-        used_verifications.add(with_hash[-1].index)
+        used_verifications.add(with_hash[0].index)
 
 
 # --- point 4: explained gaps ------------------------------------------------------------------
 
 
 def _check_gaps(item: _Item, declaration: _Declaration, bound: int) -> None:
-    """Every silence longer than the operator bound is explained by an earlier storage state."""
+    """Every silence longer than the operator bound is explained by a recorded state."""
     timed = [(e, e.at) for e in item.entries if e.at is not None]
-    if len(timed) < 2 or any(e.at is None for e in item.entries):
+    if len(timed) < len(item.entries):
         item.skip(
             GAP_EXPLAINED,
             f"item {item.id}: a custody entry carries no usable timestamp, so the time between "
             f"entries cannot be measured",
         )
         return
+    if len(timed) < 2:
+        item.skip(
+            GAP_EXPLAINED,
+            f"item {item.id}: the chain holds one entry, so no time passes between entries",
+        )
+        return
     names = declaration.events
-    explaining = {names["storage_event"], names["archival_event"]}
+    explaining = {names["storage_event"], names["archival_event"], names["retained_event"]}
+    action = timed[0][0]
     for (earlier, earlier_at), (later, later_at) in zip(timed, timed[1:], strict=False):
+        # A verification record does not move the item, so the state before it still holds (A8).
+        if earlier.event != names["verified_event"]:
+            action = earlier
         gap = (later_at - earlier_at).total_seconds()
         if gap < 0:
             item.fail(
@@ -593,14 +684,14 @@ def _check_gaps(item: _Item, declaration: _Declaration, bound: int) -> None:
             continue
         if gap <= bound:
             continue
-        in_state = earlier.event in explaining
-        has_state = _is_named(earlier.raw.get(declaration.state))
+        in_state = action.event in explaining
+        has_state = _is_named(action.raw.get(declaration.state))
         if not (in_state and has_state):
             if in_state:
                 detail = (
                     f"item {item.id}: {gap:.0f} seconds pass after '{earlier.event}' at "
                     f"{earlier.shown_time()}, longer than the declared {bound} seconds, and "
-                    f"the entry records no storage or archival state"
+                    f"the '{action.event}' entry records no storage or archival state"
                 )
             else:
                 detail = (
