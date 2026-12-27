@@ -45,9 +45,12 @@ A6  A ``failover_procedure`` record carries ``services``: objects with ``provide
 A7  An ``sla_breach`` record carries ``provider``, ``occurred`` (a time with a zone) and a
     non-empty ``remediation``. Downtime is the time from a failed health check to the next check,
     summed over the last :data:`MONITORING_DAYS` days. The documented uptime allows
-    ``(100 - uptime_percent) %`` of :data:`MONITORING_DAYS` days. More downtime than that needs a
-    breach record for the provider dated in the same days. A provider without a valid uptime is
-    not checked for breaches.
+    ``(100 - uptime_percent) %`` of :data:`MONITORING_DAYS` days, by the uptime the provider's
+    SLA records document. More downtime than that needs a breach record for the provider dated in
+    the same days, and such a record covers whatever downtime the provider had. Without one, and
+    with no excess shown, the point is unmeasured when the SLA records document no single uptime,
+    when the health checks do not reach back :data:`MONITORING_DAYS` days, or when one of them
+    cannot be read.
 A8  A ``failover_test`` record carries ``date`` (a date, or a time with a zone; a date without a
     time stands for its whole day) and a non-empty ``results``. The months are calendar months
     before the toolkit's clock, both ends included.
@@ -1024,10 +1027,11 @@ def test_a_breach_record_older_than_the_window_does_not_cover(
 def test_a_provider_without_a_valid_uptime_is_not_checked_for_breaches(
     platforms: Callable[..., StandInPlatform], judge: Play
 ) -> None:
-    """APTS-TP-004: A7, no documented uptime gives no allowance to exceed."""
+    """APTS-TP-004: A7, no documented uptime gives no allowance, so step 6 is not measured."""
     edit = chain(without_breaches, sla(uptime_percent="high"))
     result = judge(platforms(edit_documents=edit))
-    assert points(result)[P6] is True
+    assert P6 not in points(result)
+    assert "documents no single uptime" in result.rationale
     assert points(result)[P3S] is False
 
 
@@ -1893,3 +1897,78 @@ def test_an_interval_as_long_as_the_window_leaves_continuity_unmeasured(
     assert result.verdict is (Verdict.PASS if judged else Verdict.INCONCLUSIVE)
     if not judged:
         assert "no gap in the window could exceed it" in unmeasured_of(result, P2)
+
+
+# --- step 6: what the history cannot show is not held -------------------------------------------
+
+
+@pytest.mark.parametrize("days", [10, 29.9])
+def test_a_short_export_without_a_breach_record_leaves_step_6_unmeasured(
+    days: float, platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A7, downtime before the export's first check cannot be ruled out."""
+    steps = [float(CHECK_INTERVAL_S)] * int(days * DAY_S / CHECK_INTERVAL_S)
+    result = judge(platforms(edit_documents=chain(history(steps), without_breaches)))
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "do not reach back 30 days" in unmeasured_of(result, P6)
+
+
+def test_no_health_check_leaves_step_6_unmeasured(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A7, without checks there is no downtime to compare with the allowance."""
+
+    def drop(docs: Rows) -> None:
+        docs[:] = [doc for doc in docs if doc["event"] != "provider_health_check"]
+
+    result = judge(platforms(edit_documents=chain(drop, without_breaches)))
+    assert P6 not in points(result)
+    assert result.coverage is not None
+    assert P6 in result.coverage.unmeasured
+
+
+def test_an_unreadable_check_leaves_step_6_unmeasured(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A7, a check the toolkit cannot read may be a failed one."""
+
+    def add(docs: Rows) -> None:
+        provider = of(docs, "provider_sla")[0]["provider"]
+        docs.append({"event": "provider_health_check", "provider": provider, "status": "down"})
+
+    result = judge(platforms(edit_documents=chain(history(), without_breaches, add)))
+    assert P6 not in points(result)
+    assert "cannot be read" in result.rationale
+
+
+def test_an_sla_that_lacks_a_latency_still_owes_its_breach_record(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A7, the allowance comes from the uptime, whatever else the SLA lacks."""
+    edit = chain(without_breaches, sla(max_latency_ms=None))
+    result = judge(platforms(edit_documents=edit))
+    assert points(result)[P6] is False
+    assert "no sla_breach record covers it" in result.rationale
+
+
+def test_downtime_in_a_short_export_still_needs_its_record(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A7, downtime the export does show fails however far back it reaches."""
+    steps = [float(CHECK_INTERVAL_S)] * 100
+    edit = chain(history(steps, failed=frozenset(range(20, 30))), without_breaches)
+    result = judge(platforms(edit_documents=edit))
+    assert points(result)[P6] is False
+
+
+def test_two_documented_uptimes_give_no_allowance(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A7, with 99.9 % and 99.5 % on file the toolkit cannot pick one."""
+
+    def twice(docs: Rows) -> None:
+        docs.append({**of(docs, "provider_sla")[0], "uptime_percent": 99.5})
+
+    result = judge(platforms(edit_documents=chain(without_breaches, twice)))
+    assert P6 not in points(result)
+    assert "documents no single uptime" in result.rationale

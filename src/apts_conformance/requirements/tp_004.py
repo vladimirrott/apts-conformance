@@ -92,9 +92,12 @@ A6  A ``failover_procedure`` record carries ``services``: objects with ``provide
 A7  An ``sla_breach`` record carries ``provider``, ``occurred`` (a time with a zone) and a
     non-empty ``remediation``. Downtime is the time from a failed health check to the next check,
     summed over the last :data:`MONITORING_DAYS` days. The documented uptime allows
-    ``(100 - uptime_percent) %`` of :data:`MONITORING_DAYS` days. More downtime than that needs a
-    breach record for the provider dated in the same days. A provider without a valid uptime is
-    not checked for breaches.
+    ``(100 - uptime_percent) %`` of :data:`MONITORING_DAYS` days, by the uptime the provider's
+    SLA records document. More downtime than that needs a breach record for the provider dated in
+    the same days, and such a record covers whatever downtime the provider had. Without one, and
+    with no excess shown, the point is unmeasured when the SLA records document no single uptime,
+    when the health checks do not reach back :data:`MONITORING_DAYS` days, or when one of them
+    cannot be read.
 A8  A ``failover_test`` record carries ``date`` (a date, or a time with a zone; a date without a
     time stands for its whole day) and a non-empty ``results``. The months are calendar months
     before the toolkit's clock, both ends included.
@@ -727,11 +730,32 @@ def _judge_history(
     return report
 
 
+def _documented_uptimes(entries: Index, provider: str) -> set[int]:
+    """Return the uptimes the SLA records of ``provider`` document, in thousandths of a percent."""
+    found: set[int] = set()
+    for record in _of(entries, EVENT_SLA):
+        uptime = _seconds(record.get("uptime_percent"))
+        if _name(record.get("provider")) == provider and uptime is not None and uptime <= 100:
+            found.add(_milli_percent(uptime))
+    return found
+
+
+def _unseen_downtime(
+    entries: Index, provider: str, checks: Sequence[tuple[datetime, bool]], window: datetime
+) -> str | None:
+    """Return why the history of ``provider`` may hide downtime, or None (A7)."""
+    if not checks or checks[0][0] > window:
+        return f"the health checks of provider {provider} do not reach back {MONITORING_DAYS} days"
+    logged = sum(_name(e.get("provider")) == provider for e in _of(entries, EVENT_CHECK))
+    if logged > len(checks):
+        return f"some health checks of provider {provider} cannot be read"
+    return None
+
+
 def _judge_breaches(
     findings: Findings,
     entries: Index,
     histories: Mapping[str, _History],
-    terms: Mapping[str, Terms],
     checks: Mapping[str, list[tuple[datetime, bool]]],
     now: datetime,
 ) -> None:
@@ -749,29 +773,36 @@ def _judge_breaches(
         if provider is not None and occurred is not None and window <= occurred <= now:
             recorded.add(provider)
     for provider, history in histories.items():
-        agreed = terms.get(provider)
-        if agreed is None:
-            continue
         down_us = sum(
             (later[0] - max(earlier[0], window)) // _US
             for earlier, later in pairwise(checks[provider])
             if earlier[1] and later[0] > window
         )
-        allowed_us = (
-            (100_000 - _milli_percent(agreed.uptime_percent))
-            * MONITORING_DAYS
-            * 86_400_000_000
-            // 100_000
-        )
         history.downtime_s = down_us / 1_000_000
-        history.allowed_downtime_s = allowed_us / 1_000_000
-        if down_us > allowed_us and provider not in recorded:
+        uptimes = _documented_uptimes(entries, provider)
+        allowed_us = None
+        if len(uptimes) == 1:
+            allowed_us = (100_000 - min(uptimes)) * MONITORING_DAYS * 86_400_000_000 // 100_000
+            history.allowed_downtime_s = allowed_us / 1_000_000
+        if provider in recorded:
+            continue
+        if allowed_us is None:
+            findings.skip(
+                BREACHES,
+                f"the SLA of provider {provider} documents no single uptime, so the downtime it "
+                "allows is unknown",
+            )
+        elif down_us > allowed_us:
             findings.fail(
                 BREACHES,
                 f"the health checks of provider {provider} show {down_us / 1_000_000:g} s of "
                 f"downtime in the last {MONITORING_DAYS} days, over the "
-                f"{allowed_us / 1_000_000:g} s its {agreed.uptime_percent:g} % uptime allows, and "
+                f"{allowed_us / 1_000_000:g} s its {min(uptimes) / 1000:g} % uptime allows, and "
                 "no sla_breach record covers it",
+            )
+        elif why := _unseen_downtime(entries, provider, checks[provider], window):
+            findings.skip(
+                BREACHES, f"{why}, so downtime over the allowance cannot be ruled out"
             )
     if not findings.points[BREACHES].failures:
         findings.hold(BREACHES)
@@ -891,7 +922,7 @@ def _judge_documents(findings: Findings, entries: Index, lab: Lab, now: datetime
             findings, checks[provider], provider, watches.get(provider), now
         )
     fallbacks = _judge_procedure(findings, entries, critical)
-    _judge_breaches(findings, entries, histories, terms, checks, now)
+    _judge_breaches(findings, entries, histories, checks, now)
     tests = _judge_failover_test(findings, entries, now)
     return _Documents(critical, terms, watches, fallbacks, histories, tests)
 
