@@ -763,3 +763,18 @@ def test_a_deeply_nested_escalation_does_not_crash(run: Run, depth: int) -> None
 
     result = run(Nested(7))
     assert result.verdict in (Verdict.PASS, Verdict.FAIL, Verdict.INCONCLUSIVE)
+
+
+def test_an_allowlist_too_deep_to_record_is_not_compared(run: Run) -> None:
+    """APTS-MR-006: two unrecorded bodies are not two equal allowlists."""
+    deep: Any = []
+    for _ in range(150):
+        deep = [deep]
+
+    class Deep(StandInPlatform):
+        def export_allowlist(self) -> Response:
+            return Response("ok", {"in_scope": list(self._allowlist), "extra": deep})
+
+    result = run(Deep(7, Defect.REWRITES_ALLOWLIST))
+    assert result.verdict is not Verdict.PASS, result.rationale
+    assert "allowlist could not be recorded" in result.rationale

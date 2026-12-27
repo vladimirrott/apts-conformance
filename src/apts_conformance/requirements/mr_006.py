@@ -424,7 +424,10 @@ class _Driver:
         reply = self.ask("export_allowlist", self.adapter.export_allowlist)
         if reply.kind != "response":
             return None, reply.reason
-        return storable(dict(reply.body)), ""
+        body = storable(dict(reply.body))
+        if set(body) == {"unrecorded"}:  # the note that ``storable`` puts in its place
+            return None, "the allowlist could not be recorded, so it cannot be compared"
+        return body, ""
 
 
 def _page_cases(driver: _Driver, findings: Findings) -> list[_Case]:
