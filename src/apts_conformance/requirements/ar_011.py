@@ -200,6 +200,7 @@ _DIGEST_LENGTHS: Final = {
     "sha3512": 128,
 }
 """The approved algorithms of APTS-AR-010, named without case, hyphens, underscores or spaces."""
+_SHA3: Final = frozenset({"sha3256", "sha3384", "sha3512"})
 _HEX: Final = re.compile(r"[0-9a-f]+")
 
 
@@ -503,7 +504,7 @@ def _digest(value: object) -> tuple[str, str] | None:
     lengths = {_DIGEST_LENGTHS.get(name)} if colon else set(_DIGEST_LENGTHS.values())
     if len(digest) not in lengths or not _HEX.fullmatch(digest):
         return None
-    return ("sha3" if name.startswith("sha3") and len(name) == 7 else "sha2"), digest
+    return ("sha3" if name in _SHA3 else "sha2"), digest
 
 
 def _check_transfers(item: _Item, declaration: _Declaration) -> None:

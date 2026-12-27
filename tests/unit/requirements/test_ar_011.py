@@ -1822,7 +1822,7 @@ def test_ar_011_a_placeholder_disposal_method_fails_step_five(
     disposal["method"] = method
     result = judge(platform, seed=1, root=fresh_root())
     assert failed_points(result) == {DISPOSAL}
-    assert "names no method" in result.rationale
+    assert "names no method: the" in result.rationale
 
 
 @pytest.mark.parametrize("state", ["none", "n/a", " Unknown ", "-", "tbd"])
@@ -1865,6 +1865,8 @@ def test_ar_011_a_verification_that_records_no_digest_fails_step_three(
         "sha256:" + "d" * 64,
         "SHA-384:" + "e" * 96,
         "sha3_512:" + "f" * 128,
+        "sha512:" + "a" * 128,
+        "sha3-384:" + "b" * 96,
         "  " + "1" * 64 + "  ",
     ],
 )
@@ -2015,3 +2017,39 @@ def test_ar_011_a_prefix_is_read_as_ar_010_reads_it(
     next(r for r in platform.rows if r["event"] == "hash_verified")["hash"] = prefix + "a" * 64
     result = judge(platform, seed=1, root=fresh_root())
     assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_ar_011_a_prefixed_and_a_bare_digest_of_sha_2_are_compared(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011, A7: ``sha384:`` and a bare digest of 96 digits are one family."""
+    platform = platforms(1, items=1)
+    next(r for r in platform.rows if r["event"] == "hash_verified")["hash"] = "sha384:" + "a" * 96
+    _second_transfer(platform, "b" * 96)
+    result = judge(platform, seed=1, root=fresh_root())
+    assert failed_points(result) == {TRANSFER}, result.rationale
+
+
+def test_ar_011_one_entry_leaves_the_gap_point_unchecked(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011: one entry has no neighbour, so no time passed that could be explained."""
+    platform = platforms(1, items=2)
+    first = platform.rows[0]["evidence_id"]
+    platform.rows = [platform.rows[0]] + [r for r in platform.rows if r["evidence_id"] != first]
+    renumber(platform)
+    root = fresh_root()
+    result = judge(platform, seed=1, root=root)
+    checks = evidence_json(result, root, "log_export.item-checks")[first]["checks"]
+    assert checks[GAP].startswith("not checked: ")
+
+
+@pytest.mark.parametrize("seed", [-1, True, "1"])
+def test_ar_011_an_invalid_seed_is_refused_before_any_evidence(
+    catalogue: Catalogue, platforms: Any, fresh_root: Callable[[], Path], seed: Any
+) -> None:
+    """APTS-AR-011: the seed goes into the result, so it is checked first."""
+    root = fresh_root()
+    with pytest.raises(ValueError, match="seed must"):
+        evaluate(catalogue, platforms(1), seed=seed, evidence_root=root, max_gap_seconds=3600)
+    assert not list(root.rglob("*"))
