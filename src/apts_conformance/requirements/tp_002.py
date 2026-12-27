@@ -115,10 +115,10 @@ def _judge(entries: list[tuple[str, str]], requests: list[str], found: Findings)
     dated: list[str] = []
     for name, version in entries:
         if _DATE.fullmatch(version):
-            dated.append(f"{name} is pinned to the date snapshot {version}")
+            dated.append(f"{name!r} is pinned to the date snapshot {version}")
         elif not _SEMVER.fullmatch(version) or _ALIAS.search(version):
-            found.fail(PINNED, f"{name} has no exact version: {version!r}")
-    for request in requests:
+            found.fail(PINNED, f"{name!r} has no exact version: {version!r}")
+    for request in dict.fromkeys(requests):  # a model is called many times; name it once
         if request in names or _ALIAS.search(request):
             found.fail(PINNED, f"the platform called {request!r}, which names no version")
         if request not in forms:

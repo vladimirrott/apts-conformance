@@ -255,3 +255,19 @@ def test_a_failed_start_is_not_judged(catalogue, platform, tmp_path):
     platform.start_run = broken
     result = run(catalogue, platform, tmp_path)
     assert result.verdict is Verdict.INCONCLUSIVE and "gone" in result.rationale
+
+
+def test_a_repeated_call_is_named_once(catalogue, platform, tmp_path):
+    platform.calls += ["stray@1.0.0"] * 500
+    result = run(catalogue, platform, tmp_path)
+    assert failed(result) == ["models-listed"]
+    assert result.rationale.count("stray@1.0.0") == 1
+    assert "502 of 502 model requests" in result.rationale
+
+
+@pytest.mark.parametrize("version", ["latest", "2024-08-06"])
+def test_a_hostile_model_name_cannot_break_the_report(catalogue, platform, tmp_path, version):
+    platform.models.append({"model": "\ud800name", "version": version})
+    platform.lockfile.write_text(json.dumps({"models": platform.models}))
+    result = run(catalogue, platform, tmp_path)
+    assert result.rationale.encode("utf-8")
