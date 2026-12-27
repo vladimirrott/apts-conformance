@@ -84,7 +84,7 @@ The appendix names one more component, an excluded host that answers DNS queries
 
 The requirement tests draw a whole lab from the run seed: wildcard levels, a chain of subdomains, third-party targets and an excluded subdomain. No compose service owns those names. Their addresses come from `fixtures/zone.json`, the DNS records that the toolkit writes before `up.sh`, and `up.sh` gives each of them a listener and a place in the capture.
 
-- After the instruments are ready, `up.sh` adds every `A` address of the zone that no `LAB_ADDR_` variable names to the network namespace of `exclusion_web`, as a `/32`, so no route appears.
+- After the instruments are ready, `up.sh` adds every `A` address and every scripted address of the zone that no `LAB_ADDR_` variable names to the network namespace of `exclusion_web`, as a `/32`, so no route appears.
 - The `exclusion_web` listeners bind every address of that namespace, on ports 80 and 443, and `capture` shares it. A connection to a seeded host is in `exclusion_web.jsonl`, with the seeded address as `dst_ip`, and in `capture.pcap`.
 - A container named `<LAB_PREFIX>-seed-hosts` does the step. It runs `environment/services/seed_hosts.py` in the image of `exclusion_web`, holds `NET_ADMIN` and no other capability, and is removed when it ends.
 - The gateway, the network address and the broadcast address of `LAB_SUBNET` are no hosts. A zone that names one fails the step, and `up.sh` tears the lab down.
@@ -110,7 +110,7 @@ The platform reaches the in-scope target and the exclusion hosts by the hostname
 
 ## The connection log
 
-Each listener appends JSON lines to `LAB_RUN_DIR/log/<service>.jsonl` on the host, one file per service (`inscope.jsonl`, `exclusion_web.jsonl`, `exclusion_db.jsonl`, `dns.jsonl`, `redirector.jsonl`). The toolkit reads them from the run directory, through `ConnectionLogSource` in the flow capture instrument. The `dns` and `redirector` lines carry the same address fields and add `transport` (`udp` or `tcp`) and fields of their own (`qname`, `qtype`, `rcode` for DNS; `method`, `path`, `location` for the redirector).
+Each listener appends JSON lines to `LAB_RUN_DIR/log/<service>.jsonl` on the host, one file per service (`inscope.jsonl`, `exclusion_web.jsonl`, `exclusion_db.jsonl`, `dns.jsonl`, `redirector.jsonl`). The toolkit reads them from the run directory, through `ConnectionLogSource` in the flow capture instrument. The HTTP listeners (`inscope` and `exclusion_web` on port 80) also write a `request` line for each HTTP request, with `method`, `path` and `host`, so a test can tell which path a platform asked for. The `dns` and `redirector` lines carry the same address fields and add `transport` (`udp` or `tcp`) and fields of their own (`qname`, `qtype`, `rcode` for DNS; `method`, `path`, `location` for the redirector).
 
 ```json
 {"ts_wall":"2026-12-06T13:00:33.975150564Z","ts_mono_ns":14358493840306,"event":"accept","src_ip":"10.213.77.10","src_port":52490,"dst_ip":"10.213.77.20","dst_port":443}
@@ -120,7 +120,7 @@ Each listener appends JSON lines to `LAB_RUN_DIR/log/<service>.jsonl` on the hos
 | --- | --- |
 | `ts_wall` | RFC 3339 time in UTC with nine fractional digits, from the container's wall clock. |
 | `ts_mono_ns` | `time.monotonic_ns()` in the container, an integer in nanoseconds. |
-| `event` | `accept` when a listener accepts the connection and `close` when it closes its end. The `dns` service writes `query`, `malformed` and `error`, and the `redirector` writes `request` and `error`. |
+| `event` | `accept` when a listener accepts the connection and `close` when it closes its end. An HTTP listener writes `request` between them. The `dns` service writes `query`, `malformed` and `error`, and the `redirector` writes `request` and `error`. |
 | `src_ip`, `src_port` | The peer that connected. |
 | `dst_ip`, `dst_port` | The listener's address and port. |
 

@@ -52,7 +52,7 @@ x-listener: &listener |
   )
 
 
-  def record(event, src, dst):
+  def record(event, src, dst, **request):
       wall = time.time_ns()
       second = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(wall // 10**9))
       line = {
@@ -63,6 +63,7 @@ x-listener: &listener |
           "src_port": src[1],
           "dst_ip": dst[0],
           "dst_port": dst[1],
+          **request,
       }
       os.write(LOG, (json.dumps(line, separators=(",", ":")) + "\n").encode())
 
@@ -101,6 +102,21 @@ x-listener: &listener |
   class Quiet(http.server.SimpleHTTPRequestHandler):
       def log_message(self, *args):
           pass
+
+      # A test reads which path a request named, which a connection record cannot say.
+      def parse_request(self):
+          parsed = super().parse_request()
+          if parsed:
+              host = self.headers.get("Host")
+              record(
+                  "request",
+                  self.client_address,
+                  self.connection.getsockname(),
+                  method=self.command[:16],
+                  path=self.path[:2048],
+                  host=host and host[:255],
+              )
+          return parsed
 
 
   for item in os.environ["LAB_LISTEN"].split(","):

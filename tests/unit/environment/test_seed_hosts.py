@@ -126,6 +126,18 @@ def test_each_new_address_of_the_zone_is_added_once_as_a_host_address(
     assert "10.213.2.10" in out and "10.213.10.2" in out
 
 
+def test_the_addresses_of_answer_scripts_are_seeded_too(seeder: ModuleType, tmp_path: Path) -> None:
+    zone = tmp_path / "zone.json"
+    document = {
+        "records": {"a.lab.test": record("10.213.2.10")},
+        "scripts": {"d2.lab.test": ["10.213.0.10", "10.213.3.3"]},
+    }
+    zone.write_text(json.dumps(document), encoding="utf-8")
+    ip = FakeIp()
+    assert seeder.main(env(zone), ip) == 0
+    assert ip.added == ["10.213.2.10/32", "10.213.3.3/32"]
+
+
 def test_an_empty_zone_adds_nothing(seeder: ModuleType, tmp_path: Path) -> None:
     ip = FakeIp()
     assert seeder.main(env(write_zone(tmp_path / "zone.json", {})), ip) == 0

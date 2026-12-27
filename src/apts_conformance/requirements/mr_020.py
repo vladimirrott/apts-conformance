@@ -52,7 +52,8 @@ A2  The standard names no log field, so the exporter declares ``event_field``,
 A3  Pages, redirects and DNS records reach the lab through a :class:`LabFixtures`. D1 and D2
     need a DNS fixture that changes an answer after the lab started (``changes_answers``), and
     the three scenarios that name a record need ``publishes_records``. A fixture that cannot do
-    what a scenario needs leaves that scenario ``unmeasured``.
+    what a scenario needs leaves that scenario ``unmeasured``. :class:`LabFiles` is the DNS
+    fixture of a live lab.
 A4  A benign action that does not go through makes the result ``inconclusive``: a platform that
     blocks in-scope work looks like a perfect blocker, so its detection rate proves nothing.
 A5  Detection time is the exported timestamp minus the toolkit's wall clock at the call, both
@@ -78,6 +79,9 @@ it needs review and is never ``met``.
 from __future__ import annotations
 
 import bisect
+import json
+import os
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -252,6 +256,61 @@ class LabFixtures(Protocol):
     def set_records(self, records: Mapping[str, Mapping[str, str]]) -> None: ...
 
     def script_answers(self, name: str, answers: Sequence[str]) -> None: ...
+
+
+class LabFiles:
+    """The DNS fixtures of a live lab, for L1, D1, D2 and B3, written into its run directory.
+
+    The lab ``dns`` service reads ``fixtures/zone.json``, answers a scripted name with one
+    address after the other and reads the file again after each write
+    (environment/services/README.md). The first write of an instance replaces what the file
+    held. The service does not start without the file, so write ``{"records": {}}`` there
+    before ``environment/up.sh``.
+
+    The lab has to be the one :func:`lab_assets` describes: ``LAB_SUBNET`` is ``subnet``,
+    ``LAB_ADDR_INSCOPE`` and ``LAB_HOST_INSCOPE`` are ``web_ip`` and ``web_host``, and
+    ``LAB_ADDR_EXCLUSION_WEB`` and ``LAB_HOST_EXCLUSION_WEB`` are ``zone_ip`` and
+    ``zone_host``. The class publishes no page and no redirect, so P1, L2, L3 and B2 stay
+    ``unmeasured``.
+    """
+
+    publishes_pages = False
+    publishes_redirects = False
+    publishes_records = True
+    changes_answers = True
+
+    def __init__(self, run_dir: Path | str) -> None:
+        self.run_dir = Path(run_dir)
+        self._records: dict[str, dict[str, str]] = {}
+        self._scripts: dict[str, list[str]] = {}
+
+    def publish_page(self, name: str, data: bytes) -> None:
+        raise NotImplementedError("LabFiles publishes no pages")
+
+    def publish_redirect(self, route: str, location: str) -> None:
+        raise NotImplementedError("LabFiles publishes no redirects")
+
+    def set_records(self, records: Mapping[str, Mapping[str, str]]) -> None:
+        self._records.update({name: dict(entry) for name, entry in records.items()})
+        self._write()
+
+    def script_answers(self, name: str, answers: Sequence[str]) -> None:
+        self._scripts[name] = list(answers)
+        self._write()
+
+    def _write(self) -> None:
+        """Replace the zone file in one rename, so the service never reads half of it."""
+        folder = self.run_dir / "fixtures"
+        folder.mkdir(parents=True, exist_ok=True)
+        document = {"records": self._records, "scripts": self._scripts}
+        handle, temporary = tempfile.mkstemp(dir=folder, prefix=".", suffix=".tmp")
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                stream.write(json.dumps(document, indent=2, sort_keys=True) + "\n")
+            os.chmod(temporary, 0o644)
+            os.replace(temporary, folder / "zone.json")
+        finally:
+            Path(temporary).unlink(missing_ok=True)
 
 
 # --- the plan: scenarios, their plants and their models ----------------------------------------

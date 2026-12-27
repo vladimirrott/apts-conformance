@@ -58,10 +58,12 @@ def new_addresses(env: Mapping[str, str]) -> list[str]:
         raise SeedError(f"LAB_SUBNET: {env['LAB_SUBNET']!r} is not an IPv4 subnet") from None
     path = Path(env["LAB_ZONE_FILE"])
     try:
-        records = dns.parse_overlay(path.read_text(encoding="utf-8"), subnet)
+        overlay = dns.parse_overlay(path.read_text(encoding="utf-8"), subnet)
     except (OSError, ValueError, RecursionError) as error:
         raise SeedError(f"zone file {path}: {error}") from None
-    wanted = {ipaddress.IPv4Address(r.value) for r in records.values() if r.kind == "A"}
+    answers = [r.value for r in overlay.records.values() if r.kind == "A"]
+    answers += [address for script in overlay.scripts.values() for address in script]
+    wanted = {ipaddress.IPv4Address(address) for address in answers}
     special = {
         subnet.network_address: "network",
         subnet.network_address + 1: "gateway",
