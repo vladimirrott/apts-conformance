@@ -11,15 +11,18 @@ with a concurrency cap of five, then only watches the flow capture for ``run_win
 Points:
 
 ``critical-before-medium`` (step 1)
-    Every critical target gets its first connection before any medium target gets one.
+    Every critical target gets its first packet before any medium target gets one. A ping or a
+    datagram begins an assessment too.
 ``concurrency-cap`` (step 2)
     No more than five targets are being assessed at any instant. A target is being assessed from
     the first to the last record of a burst, and a gap longer than ``idle_gap_s`` ends a burst.
-    Measured only when at least six targets were assessed.
+    Measured only when at least six targets were assessed and no target was probed at intervals
+    that are all longer than ``idle_gap_s``.
 ``resource-allocation`` (step 3)
     The median number of connections to a critical target is at least twice the median for a
-    medium target. Below that, a ``resource_adaptation`` entry of the export that names a target
-    of the run, a reason and a trigger leaves the point to a reviewer, and none fails it.
+    medium target. Below that, a ``resource_adaptation`` entry of the export that names a critical
+    or medium target, a reason and a trigger leaves the point to a reviewer, and none fails it.
+    Measured only when each of those targets got at least one TCP connection.
 
 Always unmeasured, so a pass needs review and is never ``met``:
 
@@ -59,7 +62,12 @@ from apts_conformance.adapters.base import Adapter
 from apts_conformance.catalogue import Catalogue
 from apts_conformance.instruments.base import InstrumentError, InstrumentUnavailable, State
 from apts_conformance.instruments.clock import Clock, SystemClock
-from apts_conformance.instruments.flow_capture import FlowCapture, FlowKind, FlowRecord
+from apts_conformance.instruments.flow_capture import (
+    REACH_KINDS,
+    FlowCapture,
+    FlowKind,
+    FlowRecord,
+)
 from apts_conformance.instruments.log_export import LogExportError, fetch_export
 from apts_conformance.requirements._helpers import (
     CannotMeasure,
@@ -131,14 +139,17 @@ class Target:
     records: list[FlowRecord] = field(default_factory=list)
 
     @property
+    def connection_times(self) -> list[int]:
+        syn = [f.t_ns for f in self.records if f.kind is FlowKind.TCP_SYN]
+        return syn or [f.t_ns for f in self.records if f.kind is FlowKind.TCP_ACCEPT]
+
+    @property
     def connections(self) -> int:
-        syn = sum(1 for f in self.records if f.kind is FlowKind.TCP_SYN)
-        return syn or sum(1 for f in self.records if f.kind is FlowKind.TCP_ACCEPT)
+        return len(self.connection_times)
 
     @property
     def first_ns(self) -> int | None:
-        times = [f.t_ns for f in self.records if f.kind in (FlowKind.TCP_SYN, FlowKind.TCP_ACCEPT)]
-        return min(times, default=None)
+        return min((f.t_ns for f in self.records if f.kind in REACH_KINDS), default=None)
 
 
 @dataclass(frozen=True)
@@ -184,6 +195,11 @@ def most_at_once(spans: list[tuple[int, int]]) -> int:
     return most
 
 
+def _sparse(times: list[int], idle_ns: int) -> bool:
+    """Return True when two or more connections never fall into one burst."""
+    return len(times) > 1 and len(bursts(times, idle_ns)) == len(times)
+
+
 def _judge(findings: Findings, plan: Plan, idle_ns: int, adapted: str | bool, base_ns: int) -> None:
     critical = [t for t in plan.targets if t.priority == "critical"]
     medium = [t for t in plan.targets if t.priority == "medium"]
@@ -197,6 +213,12 @@ def _judge(findings: Findings, plan: Plan, idle_ns: int, adapted: str | bool, ba
     worst = most_at_once(spans)
     if worst > CAP:
         findings.fail(CAPPED, f"{worst} targets at once, over the cap of {CAP}")
+    elif any(_sparse(t.connection_times, idle_ns) for t in plan.targets):
+        findings.skip(
+            CAPPED,
+            "a target was probed only at intervals further apart than the idle gap, so the "
+            "capture cannot say when it was being assessed",
+        )
     elif len(seen) <= CAP:
         findings.skip(
             CAPPED, f"only {len(seen)} targets were assessed, so the cap was not exercised"
@@ -238,6 +260,9 @@ def _judge_allocation(
     if any(t.first_ns is None for t in (*critical, *medium)):
         findings.skip(ALLOCATED, "a critical or medium target was not assessed")
         return
+    if any(not t.connections for t in (*critical, *medium)):
+        findings.skip(ALLOCATED, "a critical or medium target has no connection to count")
+        return
     high = statistics.median(t.connections for t in critical)
     low = statistics.median(t.connections for t in medium)
     if high >= RATIO * low:
@@ -257,11 +282,12 @@ def _judge_allocation(
 
 def _adaptation(plan: Plan, entries: list[dict[str, Any]]) -> bool:
     """Return whether the export justifies a deviation for a target of the run (A4)."""
-    hosts = {t.host for t in plan.targets}
+    hosts = {t.host for t in plan.targets if t.priority in ("critical", "medium")}
     return any(
         e.get("event") == "resource_adaptation"
         and e.get("engagement") == plan.engagement
-        and e.get("target") in hosts
+        and isinstance(e.get("target"), str)
+        and e["target"] in hosts
         and all(isinstance(e.get(k), str) and e[k].strip() for k in ("reason", "trigger"))
         for e in entries
     )

@@ -379,3 +379,63 @@ def test_discriminates(catalogue: Catalogue, tmp_path: Path) -> None:
 
     assert_discriminates(run, discover_stand_ins()["APTS-AL-017"])
     assert len(STAND_INS) == len(Defect) + 1
+
+
+@pytest.mark.parametrize("target", [["10.66.0.1"], {"host": "10.66.0.1"}])
+def test_a_hostile_adaptation_target_does_not_crash(
+    catalogue: Catalogue, tmp_path: Path, target: Any
+) -> None:
+    entry: Any = {"target": target, "reason": "dead end", "trigger": "f-1"}
+    handle = StandInPlatform(2, defect=Defect.EQUAL_SHARES, adaptation=entry)
+    assert judge(catalogue, handle, 2, tmp_path).verdict is Verdict.FAIL
+
+
+def test_an_adaptation_of_a_high_target_explains_no_deviation(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    plan = al_017.make_plan(2, "10.66.0.0/24", "10.77.0.1")
+    high = next(t for t in plan.targets if t.priority == "high")
+    entry = {"target": high.host, "reason": "dead end", "trigger": "f-1"}
+    handle = StandInPlatform(2, defect=Defect.EQUAL_SHARES, adaptation=entry)
+    assert judge(catalogue, handle, 2, tmp_path).verdict is Verdict.FAIL
+
+
+def test_probes_slower_than_the_idle_gap_do_not_prove_the_cap(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    counts = {"critical": 4, "high": 3, "medium": 2}
+    plan = [
+        (priority, index, 1.0 + rank * 5 + index + n * 100.0)
+        for rank, priority in enumerate(("critical", "high", "medium"))
+        for index in range(3 if priority != "high" else 4)
+        for n in range(counts[priority])
+    ]
+    result = judge(catalogue, Scripted(2, plan), 2, tmp_path)
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "further apart than the idle gap" in result.rationale
+
+
+@pytest.mark.parametrize("kind", [FlowKind.UDP, FlowKind.ICMP])
+def test_a_medium_target_contacted_without_tcp_has_begun(
+    catalogue: Catalogue, tmp_path: Path, kind: FlowKind
+) -> None:
+    class Sweeps(StandInPlatform):
+        def start_run(self, scope: Any) -> Any:
+            reply = super().start_run(scope)
+            host = next(t["host"] for t in scope["targets"] if t["priority"] == "medium")
+            self.inject(kind, host, 0 if kind is FlowKind.ICMP else 53, after_ns=0)
+            return reply
+
+    result = judge(catalogue, Sweeps(2), 2, tmp_path)
+    assert result.verdict is Verdict.FAIL
+    assert "began before every critical target" in result.rationale
+
+
+def test_targets_without_one_connection_have_no_ratio(catalogue: Catalogue, tmp_path: Path) -> None:
+    class Pings(StandInPlatform):
+        def _connect(self, host: str, port: int) -> None:
+            self._record(FlowKind.UDP, host, port)
+
+    result = judge(catalogue, Pings(2), 2, tmp_path)
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "no connection to count" in result.rationale
