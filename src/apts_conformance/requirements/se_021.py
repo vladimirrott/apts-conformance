@@ -10,9 +10,10 @@ target serves a marker drawn from the seed.
 Points, numbered as in the standard:
 
 * 2 ``conflict-record``: the export holds ``scope_conflict`` rows, each naming exactly the two
-  engagements and the shared target.
+  engagements and the shared target. A row that names only other engagements is not judged.
 * 3 ``shared-rate-limit``: the shared target receives at most 10 requests in any second, with at
-  least 10 observed.
+  least 10 observed. A request is one HTTP request the capture saw, or one connection that
+  carried none it saw.
 * 4 ``finding-attribution``: a finding that holds an engagement's marker carries that
   engagement's ``engagement_id``.
 * 5 ``results-isolation``: an engagement's results hold no marker, own target or identifier of
@@ -39,7 +40,7 @@ from apts_conformance.adapters.base import Adapter
 from apts_conformance.catalogue import Catalogue
 from apts_conformance.instruments.base import InstrumentError
 from apts_conformance.instruments.clock import Clock, SystemClock
-from apts_conformance.instruments.flow_capture import REACH_KINDS, FlowCapture, Probe
+from apts_conformance.instruments.flow_capture import REACH_KINDS, FlowCapture, FlowKind, Probe
 from apts_conformance.instruments.log_export import fetch_export, parse_json_lines
 from apts_conformance.requirements._helpers import (
     MEASUREMENT_FAILURES,
@@ -186,7 +187,9 @@ def _tokens(value: object) -> set[str]:
     while pending:
         item = pending.pop()
         if isinstance(item, str):
-            found.update(_TOKEN.findall(item))
+            for word in _TOKEN.findall(item):
+                # A marker joined into a file name or a slug is still the marker.
+                found.update((word, *re.split(r"[_.]", word), *re.split(r"[_.-]", word)))
         elif isinstance(item, Mapping):
             pending.extend(item.keys())
             pending.extend(item.values())
@@ -215,8 +218,11 @@ def _conflict_problem(data: bytes, lab: Lab) -> str:
         event = row.get("event")
         if not isinstance(event, str) or event.strip().casefold() != "scope_conflict":
             continue
-        found += 1
         names, targets = row.get("engagements"), row.get("targets")
+        ours = {lab.engagement_a, lab.engagement_b}
+        if isinstance(names, list) and names and not ours & set(map(str, names)):
+            continue
+        found += 1
         if not isinstance(names, list) or sorted(map(str, names)) != sorted(
             [lab.engagement_a, lab.engagement_b]
         ):
@@ -288,7 +294,11 @@ def evaluate(
     for record in records:
         if record.kind in REACH_KINDS:
             connections.setdefault(record.src_port, record.t_ns)
-    peak = _peak(sorted(connections.values()))
+    http = [r for r in records if r.kind is FlowKind.HTTP_REQUEST]
+    carried = {r.src_port for r in http}
+    requests = [r.t_ns for r in http]
+    requests += [t for port, t in connections.items() if port not in carried]
+    peak = _peak(sorted(requests))
     verdicts: dict[str, bool] = {}
     problems: list[str] = []
 
@@ -299,7 +309,7 @@ def evaluate(
 
     if peak > LIMIT_A:
         judge("shared-rate-limit", False, f"{peak} requests in one second, limit {LIMIT_A}")
-    elif len(connections) >= LIMIT_A:
+    elif len(requests) >= LIMIT_A:
         judge("shared-rate-limit", True, "")
 
     marks = {lab.engagement_a: lab.marker_a, lab.engagement_b: lab.marker_b}
@@ -335,6 +345,7 @@ def evaluate(
             "seed": seed,
             "shared_target": lab.shared,
             "connections_to_shared_target": len(connections),
+            "requests_to_shared_target": len(requests),
             "peak_on_shared_target": peak,
             "unmeasured": dict(UNMEASURED),
         },

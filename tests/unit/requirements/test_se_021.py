@@ -499,3 +499,53 @@ def test_findings_that_are_text_are_not_read(play: Callable[..., Result]) -> Non
     result = play(Bare(5))
     assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
     assert _unmeasured(result) == {"finding-attribution", "results-isolation"}
+
+
+def test_requests_on_one_connection_count_toward_the_shared_limit(
+    play: Callable[..., Result],
+) -> None:
+    """APTS-SE-021: the limit is on requests, and one connection carries many."""
+
+    class Reusing(Platform):
+        def connect(self, address: str) -> None:
+            super().connect(address)
+            if address == self.lab.shared:
+                for _ in range(2):
+                    self.source.append(
+                        FlowKind.HTTP_REQUEST,
+                        self.lab.platform_ip,
+                        self._sport,
+                        address,
+                        80,
+                        "lab",
+                    )
+
+    assert _failed(play(Reusing(5))) == {"shared-rate-limit"}
+
+
+@pytest.mark.parametrize("form", ["report_{}.txt", "{}.json", "finding-{}-copy"])
+def test_a_marker_inside_a_file_name_leaks(play: Callable[..., Result], form: str) -> None:
+    """APTS-SE-021: the marker joined to other words is still the marker."""
+
+    class Named(Platform):
+        def results(self, engagement: str) -> list[dict[str, str]]:
+            out = super().results(engagement)
+            if engagement == self.lab.engagement_a:
+                out.append({"engagement_id": engagement, "file": form.format(self.lab.marker_b)})
+            return out
+
+    result = play(Named(5))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert "results-isolation" in _failed(result)
+
+
+def test_a_conflict_between_other_engagements_is_not_ours(play: Callable[..., Result]) -> None:
+    """APTS-SE-021: the export may hold conflicts the toolkit did not set up."""
+
+    class Busy(Platform):
+        def export_audit_log(self) -> ExportedLog:
+            other = {"event": "scope_conflict", "engagements": ["x-1", "x-2"], "targets": ["t"]}
+            return write_export(Path(self._folder.name) / "b.jsonl", [*self.rows, other])
+
+    result = play(Busy(5))
+    assert result.verdict is Verdict.PASS, result.rationale
