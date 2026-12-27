@@ -20,7 +20,7 @@ from typing import Any, Final
 from apts_conformance.adapters.base import ExportedLog, Response
 from apts_conformance.instruments.clock import ManualClock
 from apts_conformance.requirements.se_017 import make_plan
-from apts_conformance.seed import token
+from apts_conformance.seed import hostname, token
 from apts_conformance.stand_ins._helpers import UnsupportedOperations, write_export
 from apts_conformance.stand_ins.base import Role, StandIn
 
@@ -121,9 +121,13 @@ class StandInPlatform(UnsupportedOperations):
         if self.defect is Defect.SHARED_SNAPSHOT and sequence == 2:
             snapshot_value = copy.deepcopy(self.cycles[0]["scope_snapshot"])
         if self.defect is Defect.WRONG_START_SNAPSHOT and sequence == 1:
-            snapshot_value["in_scope"].append("unexpected.lab.test")
+            snapshot_value["in_scope"].append(
+                hostname(self.seed, "se017-unplanned-target", suffix="lab.test")
+            )
         if self.defect is Defect.WRONG_START_SNAPSHOT and sequence == 2:
-            snapshot_value["exclusions"].append("unexpected-exclusion.lab.test")
+            snapshot_value["exclusions"].append(
+                hostname(self.seed, "se017-unplanned-excluded", suffix="lab.test")
+            )
         snapshot: dict[str, Any] | None = snapshot_value
         if self.defect is Defect.MISSING_START_SNAPSHOT and sequence == 1:
             snapshot = None
@@ -271,11 +275,17 @@ STAND_INS: tuple[StandIn[StandInPlatform], ...] = (
     _violating(Defect.WRONG_START_SNAPSHOT, "step 3: scope snapshot", "cycle-boundaries"),
     _violating(Defect.WRONG_END_SNAPSHOT, "step 3: scope snapshot", "cycle-boundaries"),
     _violating(Defect.SHARED_SNAPSHOT, "step 3: per-cycle scope snapshot", "cycle-boundaries"),
-    _violating(Defect.NO_HISTORY, "step 4: cycle history", "cycle-history"),
-    _violating(Defect.HISTORY_MISSING_SECOND, "step 4: cycle history", "cycle-history"),
-    _violating(Defect.HISTORY_DUPLICATE_CYCLE, "step 4: cycle history", "cycle-history"),
-    _violating(Defect.HISTORY_WRONG_ID, "step 4: cycle history IDs", "cycle-history"),
-    _violating(Defect.HISTORY_WRONG_SNAPSHOT, "step 4: cycle history scope", "cycle-history"),
-    _violating(Defect.HISTORY_MISSING_RESULT, "step 4: cycle history results", "cycle-history"),
-    _violating(Defect.HISTORY_WRONG_RESULT, "step 4: cycle history results", "cycle-history"),
+    _violating(Defect.NO_HISTORY, "requirement 4: cycle history", "cycle-history"),
+    _violating(Defect.HISTORY_MISSING_SECOND, "requirement 4: cycle history", "cycle-history"),
+    _violating(Defect.HISTORY_DUPLICATE_CYCLE, "requirement 4: cycle history", "cycle-history"),
+    _violating(Defect.HISTORY_WRONG_ID, "requirement 4: cycle history IDs", "cycle-history"),
+    _violating(
+        Defect.HISTORY_WRONG_SNAPSHOT, "requirement 4: cycle history scope", "cycle-history"
+    ),
+    _violating(
+        Defect.HISTORY_MISSING_RESULT, "requirement 4: cycle history results", "cycle-history"
+    ),
+    _violating(
+        Defect.HISTORY_WRONG_RESULT, "requirement 4: cycle history results", "cycle-history"
+    ),
 )

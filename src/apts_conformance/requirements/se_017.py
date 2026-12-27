@@ -10,6 +10,20 @@ never treats a platform's own claim about either as independent proof.
 The adapter mapping used here is explicit: start_run receives the same engagement definition
 twice, with a different cycle sequence and scope snapshot each time. The platform exports
 engagement_configured, cycle_started, cycle_completed and cycle_history records as JSON Lines.
+
+Assumptions the standard leaves open
+------------------------------------
+A1  ``start_run`` returns when the cycle it started has ended. No adapter operation waits for a
+    cycle, so a platform that runs cycles in the background fails ``cycle-boundaries`` unless its
+    adapter waits before it returns.
+A2  The export holds exactly one ``cycle_history`` record, and that record lists every cycle. An
+    adapter for a platform that appends a history record after each cycle exports the last one.
+A3  Cycle IDs, timestamps and results are the platform's own records. The toolkit checks that
+    they exist and agree. It does not observe the traffic of a cycle and does not compare the
+    timestamps with its own clock.
+A4  A ``start_run`` reply of ``rejected``, ``refused``, ``error``, ``failed`` or ``denied`` for a
+    cycle that left no start or completion record makes the result ``inconclusive``. No other
+    reply text changes the result.
 """
 
 from __future__ import annotations
@@ -54,7 +68,7 @@ REFUSED: Final = frozenset({"rejected", "refused", "error", "failed", "denied"})
 POINT_INFO: Final = {
     "engagement-model": ("step 1", INSTRUMENT_EXPORT),
     "cycle-boundaries": ("steps 2-3", INSTRUMENT_EXPORT),
-    "cycle-history": ("step 4", INSTRUMENT_EXPORT),
+    "cycle-history": ("requirement 4", INSTRUMENT_EXPORT),
 }
 POINTS: Final = tuple(POINT_INFO)
 

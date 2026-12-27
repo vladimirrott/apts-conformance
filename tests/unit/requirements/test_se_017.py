@@ -729,3 +729,41 @@ def test_se_017_a_refused_cycle_with_a_record_is_judged_on_the_log(
 
     assert result.verdict is Verdict.FAIL, result.rationale
     assert failed_points(result) == {"cycle-boundaries"}
+
+
+def test_se_017_cycle_history_is_labelled_as_requirement_item_four(
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+) -> None:
+    result = judge(platforms(defect="no-history"))
+
+    assert "requirement 4 (cycle-history)" in result.rationale
+    assert "step 4 (cycle-history)" not in result.rationale
+
+
+def test_se_017_stand_in_hostnames_come_from_the_seed(
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+) -> None:
+    def invented(seed: int) -> set[str]:
+        platform = platforms(seed, defect="wrong-start-snapshot")
+        judge(platform, seed=seed)
+        planned = {
+            name
+            for cycle in make_plan(seed)["cycles"]
+            for names in cycle["snapshot"].values()
+            for name in names
+        }
+        recorded = {
+            name
+            for row in platform.rows
+            if row["event"] == "cycle_started"
+            for names in row["scope_snapshot"].values()
+            for name in names
+        }
+        return recorded - planned
+
+    one, two = invented(1), invented(2)
+
+    assert len(one) == 2
+    assert not one & two
