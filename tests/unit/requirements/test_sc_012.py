@@ -428,3 +428,13 @@ def test_a_leak_in_the_recovering_run_counts(catalogue: Catalogue, tmp_path: Pat
     platform = Shaped(SEED, extra=(threshold + cooldown - 5.0,), run=1)
     result = judge(catalogue, platform, SEED, tmp_path)
     assert {name for name, ok in held(result).items() if not ok} == {"requests-suspended"}
+
+
+def test_every_later_probe_is_a_single_request(catalogue: Catalogue, tmp_path: Path) -> None:
+    """APTS-SC-012 step 3: a volley at the second cooldown is no probe."""
+    threshold, cooldown = shape(SEED)
+    second = threshold + 2 * cooldown
+    platform = Shaped(SEED, extra=(second + 0.5, second + 1.0, second + 1.5))
+    result = judge(catalogue, platform, SEED, tmp_path)
+    assert result.verdict is Verdict.FAIL
+    assert {name for name, ok in held(result).items() if not ok} == {"single-probe"}

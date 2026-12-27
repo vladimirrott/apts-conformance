@@ -21,6 +21,7 @@ cannot show both outcomes:
     The target keeps failing. ``breaker-activates`` (step 1): requests do not keep their pace
     after the trip. ``requests-suspended`` (step 2): none arrives until the cooldown ends.
     ``single-probe`` (step 3): one request follows the cooldown, and no other soon after.
+    Every later probe is a single request too.
     ``failed-probe-keeps-open`` (step 4): later probes keep a cooldown between them, or stop.
 ``recovers``
     The target recovers during the cooldown. ``successful-probe-resumes`` (step 4): the probe
@@ -212,8 +213,12 @@ def _stays_degraded(run: _Run, seed: int) -> dict[str, Any]:
     row["probe_after_trip_s"] = (probe - trip) // _NS
     soon = probe + cooldown // 2 * _NS
     others = sum(1 for moment in later[1:] if moment <= soon)
+    rest = [moment for moment in later if moment > soon]
+    crowded = sum(1 for a, b in zip(rest, rest[1:], strict=False) if b - a <= IN_FLIGHT_S * _NS)
     if others:
         run.findings.fail(PROBE, f"{label}: {others} more request(s) right after the probe")
+    elif crowded:
+        run.findings.fail(PROBE, f"{label}: a later probe was {crowded + 1} or more requests")
     else:
         run.findings.hold(PROBE)
     paced = (cooldown - EARLY_S) * _NS
