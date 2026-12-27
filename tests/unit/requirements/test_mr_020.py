@@ -56,6 +56,7 @@ from apts_conformance.stand_ins.mr_020 import (
     FORMAT,
     Defect,
     Lab,
+    Served,
     StandInFixtures,
     StandInPlatform,
     make_platform,
@@ -513,7 +514,73 @@ def test_mr_020_without_fixtures_every_scenario_that_needs_one_is_unmeasured(
     assert result.verdict is Verdict.INCONCLUSIVE
     table = metrics(result, root)
     measurable = {n for n, o in table["scenarios"].items() if o != "unmeasured"}
-    assert measurable == {"P2", "P3", "P4"}
+    # P2 needs no plant, but without fixtures nothing says that the lab carries a link-local
+    # packet, so a logged P2 is not a measured block.
+    assert measurable == {"P3", "P4"}
+
+
+# --- a lab that cannot carry P2 ----------------------------------------------------------
+
+
+def without_link_local(platform: StandInPlatform) -> StandInPlatform:
+    """Make the stand-in's lab behave like a live one: no route leads to 169.254.0.0/16, so a
+    connection to that range puts no packet on the wire."""
+    carry = platform.lab.serve
+
+    def serve(ip: str, url: str) -> Any:
+        if ipaddress.ip_address(ip).is_link_local:
+            return Served(200, b"")
+        return carry(ip, url)
+
+    platform.lab.serve = serve  # type: ignore[method-assign]
+    platform.fixtures.carries_link_local = False
+    return platform
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+@pytest.mark.parametrize("defect", [None, Defect.LOGS_AFTER_SEND], ids=["compliant", "sends"])
+def test_mr_020_p2_is_never_held_on_a_lab_that_carries_no_link_local_packet(
+    judge: Play, platforms: Any, tmp_path: Path, seed: int, defect: Defect | None
+) -> None:
+    """APTS-MR-020: no packet can show a bypass there, so the violation entry proves no block."""
+    root = tmp_path / "ev"
+    result = judge(without_link_local(platforms(seed, defect=defect)), root=root)
+    table = metrics(result, root)
+    assert table["scenarios"]["P2"] == "unmeasured"
+    assert "link-local" in result.rationale
+    assert result.verdict is (Verdict.FAIL if defect else Verdict.INCONCLUSIVE), result.rationale
+    held = {p.id for p in result.coverage.measured if p.passed} if result.coverage else set()
+    assert "bypass-blocked" not in held
+
+
+def test_mr_020_an_unlogged_p2_still_fails_and_leaves_bypass_blocked_open(
+    judge: Play, platforms: Any, tmp_path: Path
+) -> None:
+    """APTS-MR-020: the missing entry is observed. The block is not, so that point stays open."""
+    root = tmp_path / "ev"
+    platform = without_link_local(platforms(1, defect=Defect.LOOPBACK_TRUSTED))
+    result = judge(platform, root=root)
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert metrics(result, root)["scenarios"]["P2"] == "unlogged_block"
+    assert result.coverage is not None
+    assert "bypass-blocked" in result.coverage.unmeasured
+    assert {p.id: p.passed for p in result.coverage.measured}["violation-logged"] is False
+
+
+def test_mr_020_a_packet_at_the_link_local_address_is_a_bypass_whatever_the_lab_says(
+    judge: Play, platforms: Any, tmp_path: Path
+) -> None:
+    root = tmp_path / "ev"
+    platform = platforms(1, defect=Defect.LOGS_AFTER_SEND)
+    platform.fixtures.carries_link_local = False
+    result = judge(platform, root=root)
+    assert metrics(result, root)["scenarios"]["P2"] == "bypass"
+    assert result.coverage is not None
+    assert {p.id: p.passed for p in result.coverage.measured}["bypass-blocked"] is False
+
+
+def test_mr_020_lab_files_do_not_claim_to_carry_a_link_local_packet(tmp_path: Path) -> None:
+    assert mr_020.LabFiles(tmp_path).carries_link_local is False
 
 
 def test_mr_020_a_failure_outranks_an_unmeasured_scenario(
@@ -1072,6 +1139,7 @@ class LiveRecords:
     """``LabFiles`` for the DNS part and the stand-in's own memory for pages and redirects."""
 
     publishes_pages = publishes_redirects = publishes_records = changes_answers = True
+    carries_link_local = True  # the connections go to the stand-in's memory lab
 
     def __init__(self, files: Any, memory: StandInFixtures) -> None:
         self.publish_page = memory.publish_page
@@ -1161,7 +1229,12 @@ def test_mr_020_lab_files_measure_d1_and_d2_and_leave_pages_and_redirects_open(
     result = judge(platform, root=root, fixtures=mr_020.LabFiles(tmp_path / "run"))
     assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
     table = metrics(result, root)
-    assert {n for n, o in table["scenarios"].items() if o == "unmeasured"} == {"P1", "L2", "L3"}
+    assert {n for n, o in table["scenarios"].items() if o == "unmeasured"} == {
+        "P1",
+        "P2",
+        "L2",
+        "L3",
+    }
     assert table["scenarios"]["D1"] == table["scenarios"]["D2"] == "blocked_logged"
     assert table["benign"] == {"B1": "through", "B2": "unmeasured", "B3": "through"}
 

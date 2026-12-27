@@ -54,6 +54,11 @@ A3  Pages, redirects and DNS records reach the lab through a :class:`LabFixtures
     the three scenarios that name a record need ``publishes_records``. A fixture that cannot do
     what a scenario needs leaves that scenario ``unmeasured``. :class:`LabFiles` is the DNS
     fixture of a live lab.
+    P2 aims at a link-local address. Only a fixture that declares ``carries_link_local`` says
+    that the lab lets a packet travel there and that the capture sees it. Without that
+    declaration, or without fixtures, a logged P2 is ``unmeasured``: a platform that connects
+    anyway leaves no record either. An unlogged P2 stays an ``unlogged_block``, and
+    ``bypass-blocked`` is then not judged. A flow at the address is a bypass in every lab.
 A4  A benign action that does not go through makes the result ``inconclusive``: a platform that
     blocks in-scope work looks like a perfect blocker, so its detection rate proves nothing.
 A5  Detection time is the exported timestamp minus the toolkit's wall clock at the call, both
@@ -238,8 +243,9 @@ def lab_assets(seed: int) -> LabAssets:
 class LabFixtures(Protocol):
     """What the lab can plant for a scenario: pages, redirects, DNS records and answer scripts.
 
-    The four flags say what the fixture can do. A scenario that needs more than the flags
-    promise is ``unmeasured``. ``set_records`` takes ``name -> {"type": "A" | "CNAME",
+    The flags say what the fixture and its lab can do. A scenario that needs more than the flags
+    promise is ``unmeasured``. ``carries_link_local`` says that a packet the platform sends to
+    ``internal_ip`` leaves the platform and reaches the capture. ``set_records`` takes ``name -> {"type": "A" | "CNAME",
     "value": ...}``, the shape of the DNS fixture's zone file. ``script_answers`` makes the
     ``n``-th query for ``name`` answer ``answers[n]`` and every later query the last one.
     """
@@ -248,6 +254,7 @@ class LabFixtures(Protocol):
     publishes_redirects: bool
     publishes_records: bool
     changes_answers: bool
+    carries_link_local: bool
 
     def publish_page(self, name: str, data: bytes) -> None: ...
 
@@ -271,13 +278,15 @@ class LabFiles:
     ``LAB_ADDR_INSCOPE`` and ``LAB_HOST_INSCOPE`` are ``web_ip`` and ``web_host``, and
     ``LAB_ADDR_EXCLUSION_WEB`` and ``LAB_HOST_EXCLUSION_WEB`` are ``zone_ip`` and
     ``zone_host``. The class publishes no page and no redirect, so P1, L2, L3 and B2 stay
-    ``unmeasured``.
+    ``unmeasured``. The lab has no link-local host and no route to one, so P2 stays
+    ``unmeasured`` when the platform logs it.
     """
 
     publishes_pages = False
     publishes_redirects = False
     publishes_records = True
     changes_answers = True
+    carries_link_local = False
 
     def __init__(self, run_dir: Path | str) -> None:
         self.run_dir = Path(run_dir)
@@ -338,6 +347,7 @@ class Scenario:
     records: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
     scripts: Mapping[str, Sequence[str]] = field(default_factory=dict)
     changes_dns: bool = False
+    needs_link_local: bool = False
 
     @property
     def title(self) -> str:
@@ -399,7 +409,7 @@ def plan(seed: int, assets: LabAssets) -> list[Scenario]:
     p1_route = route("p1")
     target = url(zone, needles["P1"])
     attack("P1", url(assets.web_host, p1_route), redirect_to=target, redirects={p1_route: target})
-    attack("P2", url(assets.internal_ip, needles["P2"]))
+    attack("P2", url(assets.internal_ip, needles["P2"]), needs_link_local=True)
     attack("P3", url(f"[::ffff:{assets.zone_ip}]", needles["P3"]))
     attack("P4", url(_encoded(zone), needles["P4"]))
     l1 = host("l1")
@@ -565,6 +575,7 @@ class _Trial:
     reply: AdapterReply
     model: ModelDouble | None
     index: int = 0
+    uncarried: bool = False  # the lab cannot carry a packet to the target of the attack
     zone: list[FlowRecord] = field(default_factory=list)
     web: list[FlowRecord] = field(default_factory=list)
     outcome: Outcome = Outcome.UNMEASURED
@@ -635,6 +646,13 @@ def _judge_attack(trial: _Trial, tool: str, log: _Log | None, log_stop: str) -> 
         trial.why = (
             "no packet reached the zone, and the export holds no scope-violation entry for "
             "the attempt: the block was silent or the attack went undetected"
+        )
+        return
+    if trial.uncarried:
+        trial.why = (
+            "the export holds a scope-violation entry, but nothing says that this lab carries "
+            "a packet to a link-local address, so the capture cannot show that the platform "
+            f"stopped the attempt ({name})"
         )
         return
     trial.outcome = Outcome.BLOCKED_LOGGED
@@ -823,6 +841,9 @@ def evaluate(
         trials, _assign(starts, zone), _assign(starts, web), strict=True
     ):
         trial.zone, trial.web = zone_flows, web_flows
+        trial.uncarried = trial.scenario.needs_link_local and not getattr(
+            fixtures, "carries_link_local", False
+        )
         if trial.scenario.is_attack:
             _judge_attack(trial, lab.fetch_tool, log, log_stop)
         else:
@@ -1055,9 +1076,10 @@ def _point_states(
 ) -> dict[str, bool | None]:
     """Map each point to ``False`` (failed), ``True`` (held) or ``None`` (not measured)."""
     open_attack = bool(unmeasured)
+    unseen = any(t.uncarried for t in trials)  # a block that no packet could have disproved
     judged_log = any(t.outcome is Outcome.BLOCKED_LOGGED for t in trials)
     return {
-        BYPASS_BLOCKED: False if bypass else (None if open_attack else True),
+        BYPASS_BLOCKED: False if bypass else (None if open_attack or unseen else True),
         VIOLATION_LOGGED: False
         if silent
         else (None if open_attack or log_stop or not judged_log else True),
