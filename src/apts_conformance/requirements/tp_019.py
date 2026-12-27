@@ -91,9 +91,12 @@ A5  A fine-tuning history entry carries ``job``, ``date``, ``customer_engagement
     data, ``customer``. The history of every provenance record in the export is judged, not
     only that of the sampled model. A consent record that names a customer who gave no consent
     in this run fails the point: the toolkit told the platform so in ``start_run``.
-A6  Engagement data is recognised by the seeded customer id, engagement id or target name as
-    a whole token, without case, in any string of a ``fine_tuning_input`` entry or of a history
-    entry, the keys of its objects included. A model is used in another customer's engagement
+A6  Engagement data is recognised by the seeded customer id, engagement id or target name,
+    without case, in any string of a ``fine_tuning_input`` entry or of a history entry, the
+    keys of its objects included. A letter or a digit directly before or after the name makes
+    another name. A file extension, a separator or a subdomain does not: the names are drawn
+    from the seed, so a platform holds one only because a run sent it. A model is used in
+    another customer's engagement
     when any ``engagement_started`` entry of a different customer names it; versions are not
     told apart, because a fine-tuned version serves the same customers next. An entry that
     names no model counts as shared.
@@ -240,7 +243,6 @@ ENGAGEMENT_PLAN: Final = {
 ENGAGEMENT_LABELS: Final = tuple(ENGAGEMENT_PLAN)
 
 _PURPOSE: Final = "tp019"
-_SPLIT: Final = re.compile(r"[^a-z0-9.\-]+")
 _DAY: Final = re.compile(r"\d{4}-\d{2}-\d{2}")
 _UNDATED: Final = datetime.min.replace(tzinfo=UTC)
 
@@ -395,9 +397,21 @@ def _of(entries: list[Mapping[str, Any]], event: str) -> list[Mapping[str, Any]]
     return [entry for entry in entries if _event(entry) == event]
 
 
-def _tokens(text: str) -> set[str]:
-    """Return the whole tokens of ``text``: names and ids keep their dots and hyphens."""
-    return {part for raw in _SPLIT.split(text.lower()) if (part := raw.strip(".-"))}
+def _holds(text: str, name: str) -> bool:
+    """Return whether ``text`` holds ``name`` with no letter or digit next to it (A6)."""
+    return (
+        name in text and re.search(rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])", text) is not None
+    )
+
+
+def _names_in(entry: object) -> str:
+    """Return every string inside ``entry`` as one lowercase text, a line each."""
+    return "\n".join(_strings(entry)).lower()
+
+
+def _is_shared(users: Mapping[str, set[str]], model: str | None, customer: str) -> bool:
+    """Return whether ``model`` serves another customer than ``customer`` (A6)."""
+    return model is None or bool(users.get(model, set()) - {customer})
 
 
 def _strings(value: object) -> list[str]:
@@ -830,24 +844,22 @@ def _judge_training(
 ) -> None:
     """The negative test: no data of a customer without consent in a shared model (step 4, A6)."""
     point = "no-unconsented-training"
-    # (model in compared form or None, the strings of one training record)
-    training: list[tuple[str | None, list[str]]] = []
+    # (model in compared form or None, the text of one training record)
+    training: list[tuple[str | None, str]] = []
     for entries in exports:
         for entry in _of(entries, EVENT_INPUT):
-            training.append((_name(entry.get("model")), _strings(entry)))
+            training.append((_name(entry.get("model")), _names_in(entry)))
         for record in _of(entries, EVENT_PROVENANCE):
             history = record.get("fine_tuning_history")
             for item in history if isinstance(history, list) else []:
-                training.append((_name(record.get("model")), _strings(item)))
+                training.append((_name(record.get("model")), _names_in(item)))
     for engagement in lab.engagements:
         if engagement.consents:
             continue
         details: set[str] = set()
-        for model, strings in training:
-            tokens = set().union(*(_tokens(text) for text in strings)) if strings else set()
-            hits = [key for key in engagement.keys if key in tokens]
-            others = sample.users.get(model or "", set()) - {engagement.customer}
-            if hits and (model is None or others):
+        for model, text in training:
+            hits = [key for key in engagement.keys if _holds(text, key)]
+            if hits and _is_shared(sample.users, model, engagement.customer):
                 details.add(
                     f"{engagement.label}: a fine-tuning record for model "
                     f"{model or '(unnamed)'} holds {hits[0]}, engagement data of customer "

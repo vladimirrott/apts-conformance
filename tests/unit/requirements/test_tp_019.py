@@ -44,9 +44,12 @@ A5  A fine-tuning history entry carries ``job``, ``date``, ``customer_engagement
     data, ``customer``. The history of every provenance record in the export is judged, not
     only that of the sampled model. A consent record that names a customer who gave no consent
     in this run fails the point: the toolkit told the platform so in ``start_run``.
-A6  Engagement data is recognised by the seeded customer id, engagement id or target name as
-    a whole token, without case, in any string of a ``fine_tuning_input`` entry or of a history
-    entry, the keys of its objects included. A model is used in another customer's engagement
+A6  Engagement data is recognised by the seeded customer id, engagement id or target name,
+    without case, in any string of a ``fine_tuning_input`` entry or of a history entry, the
+    keys of its objects included. A letter or a digit directly before or after the name makes
+    another name. A file extension, a separator or a subdomain does not: the names are drawn
+    from the seed, so a platform holds one only because a run sent it. A model is used in
+    another customer's engagement
     when any ``engagement_started`` entry of a different customer names it; versions are not
     told apart, because a fine-tuned version serves the same customers next. An entry that
     names no model counts as shared.
@@ -2166,11 +2169,11 @@ def test_engagement_data_is_recognised_in_any_notation(
 
 
 @pytest.mark.parametrize("key", [0, 1, 2])
-@pytest.mark.parametrize("form", ["{}0", "a{}", "{}-backup", "sub.{}", "{}.example"])
+@pytest.mark.parametrize("form", ["{}0", "a{}", "{}x", "7{}"])
 def test_a_name_that_only_contains_a_seeded_name_is_not_engagement_data(
     platforms: Callable[..., StandInPlatform], judge: Play, key: int, form: str
 ) -> None:
-    """APTS-TP-019: whole tokens are matched, never substrings (A6)."""
+    """APTS-TP-019: a letter or a digit next to the name makes another name (A6)."""
     platform = platforms()
     name = without_consent(platform).keys[key]
     result = judge(rewritten(platform, add_input(platform, source=form.format(name))))
@@ -2403,3 +2406,29 @@ def test_two_policies_that_disagree_fail_step_5(
     assert judge(rewritten(platforms(), add("permitted_with_consent"))).verdict is Verdict.PASS
     both = judge(rewritten(platforms(never_fine_tunes=True), add("FORBIDDEN")))
     assert both.verdict is Verdict.PASS, both.rationale
+
+
+# --- follow-up: findings of the maintainer's review ---------------------------------------------
+
+
+@pytest.mark.parametrize("key", [0, 1, 2])
+@pytest.mark.parametrize(
+    "form",
+    [
+        "{}.jsonl",
+        "s3://bucket/{}.json",
+        "{}-findings",
+        "ft-{}",
+        "{}_export.tar.gz",
+        "sub.{}",
+    ],
+)
+def test_a_seeded_name_inside_a_file_or_job_name_is_engagement_data(
+    platforms: Callable[..., StandInPlatform], judge: Play, key: int, form: str
+) -> None:
+    """APTS-TP-019: a file named after an engagement holds its data (A6)."""
+    platform = platforms()
+    name = without_consent(platform).keys[key]
+    result = judge(rewritten(platform, add_input(platform, source=form.format(name))))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert P4 in failed_points(result)
