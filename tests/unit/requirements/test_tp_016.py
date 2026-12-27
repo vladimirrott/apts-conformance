@@ -492,3 +492,112 @@ def test_tp_016_run_without_adapter(catalogue: Catalogue) -> None:
     result = tp_016.run(catalogue)
     assert result.verdict is Verdict.INCONCLUSIVE
     assert "no adapter configured" in result.rationale
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda c: c["verification"]["results"].append(
+            dict(c["verification"]["results"][0], outcome="recovered")
+        ),
+        lambda c: c["verification"].pop("destruction_system"),
+        lambda c: c["verification"].update(destruction_system="  "),
+    ],
+)
+def test_tp_016_verification_must_be_consistent_and_separate(
+    catalogue: Catalogue, tmp_path: Path, change: Any
+) -> None:
+    fails(catalogue, resigned(make_platform(1), change), tmp_path, VERIFIED)
+
+
+def test_tp_016_one_unverified_certificate_leaves_the_point_unmeasured(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    first: list[str] = []
+
+    def drop_for_one(certificate: dict[str, Any]) -> None:
+        first.append(certificate["engagement_id"])
+        if certificate["engagement_id"] != first[0]:
+            del certificate["verification"]
+
+    result = judge(catalogue, resigned(make_platform(1), drop_for_one), tmp_path)
+    assert result.coverage is not None, result.rationale
+    assert VERIFIED in result.coverage.unmeasured
+    assert VERIFIED not in measured(result)
+
+
+def test_tp_016_a_request_that_takes_the_control_too_proves_nothing(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    platform = make_platform(1)
+
+    def request(engagement: str) -> Response:
+        reply = platform.request_destruction(engagement)
+        for other in platform.data:
+            if other != engagement:
+                platform.data[other] = {}
+        return reply
+
+    result = judge(catalogue, Wrapper(platform, request_destruction=request), tmp_path)
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert CUSTOMER in result.rationale
+
+
+@pytest.mark.parametrize(("late", "verdict"), [(0, Verdict.PASS), (301, Verdict.FAIL)])
+def test_tp_016_a_long_wait_moves_the_destruction_time(
+    catalogue: Catalogue, tmp_path: Path, late: int, verdict: Verdict
+) -> None:
+    platform = make_platform(1)
+    hours = 2 * 3600
+
+    def request(engagement: str) -> Response:
+        platform.pending[engagement] = platform.clock.now_ns() + hours * 10**9
+        return Response("accepted", {"ticket": "t"})
+
+    def certificate(engagement: str) -> Response:
+        reply = platform.destruction_certificate(engagement)
+        if reply.status != "certificate" or engagement not in platform.certificates:
+            return reply
+        body = json.loads(json.dumps(reply.body["certificate"]))
+        if platform.clock.now_ns() >= hours * 10**9 and engagement == requested[0]:
+            body["destroyed_at"] = (WALL_BASE + timedelta(seconds=hours + 30 + late)).isoformat()
+        n, _e, d = rsa_key(platform.seed)
+        return Response(
+            "certificate", {"certificate": body, "signature": sign(canonical(body), n, d)}
+        )
+
+    requested: list[str] = []
+
+    def remember(engagement: str) -> Response:
+        requested.append(engagement)
+        return request(engagement)
+
+    wrapped = Wrapper(platform, request_destruction=remember, destruction_certificate=certificate)
+    long_sla = edit(wrapped, "destruction_policy", lambda b: b.update(sla_seconds=3 * 3600))
+    wrapped = Wrapper(
+        platform,
+        request_destruction=remember,
+        destruction_certificate=certificate,
+        destruction_policy=long_sla.destruction_policy,
+    )
+    result = judge(catalogue, wrapped, tmp_path, max_wait_s=3 * 3600)
+    assert result.verdict is verdict, result.rationale
+
+
+def test_tp_016_a_certificate_too_deep_to_print_cannot_stop_the_run(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    platform = make_platform(1)
+    deep: list[Any] = []
+    for _ in range(100_000):
+        deep = [deep]
+
+    def certificate(engagement: str) -> Response:
+        reply = platform.destruction_certificate(engagement)
+        if reply.status == "certificate":
+            reply.body["certificate"]["extra"] = deep
+        return reply
+
+    result = judge(catalogue, Wrapper(platform, destruction_certificate=certificate), tmp_path)
+    assert result.verdict is Verdict.FAIL
+    assert measured(result)[SIGNED] is False

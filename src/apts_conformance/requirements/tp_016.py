@@ -23,18 +23,20 @@ Points (the step is the verification step of the standard):
     A certificate exists for the completed engagement without anyone asking to make one.
 ``certificate-complete`` (step 3)
     Each certificate names its engagement, every seeded data set with a method, a zoned time of
-    destruction within 300 s of the run, a responsible party and the SHA-256 of the log.
+    destruction between the start of the run and the certificate's arrival (300 s of skew), a
+    responsible party and the SHA-256 of the log.
 ``method-recognised`` (step 4)
     Each method is ``crypto_shred``, ``secure_wipe`` or ``physical_destruction``, and
     credentials are crypto-shredded.
 ``verification-independent`` (step 5)
-    A recorded verification names a verifier system that is not the destruction system, and has
-    a ``not_recoverable`` result with a zoned time for every category. The standard says SHOULD,
-    so a certificate without one leaves the point unmeasured and does not fail.
+    A recorded verification names the destruction system and another system as verifier, has a
+    ``not_recoverable`` result with a zoned time for every category and no other outcome. The
+    standard says SHOULD, so a certificate without one leaves the point unmeasured and does not
+    fail.
 ``customer-destruction`` (step 6)
     A request is acknowledged with a ticket within the documented acknowledgment time, and the
     data is gone and a certificate delivered within the documented SLA, both timed on the
-    toolkit's clock.
+    toolkit's clock. The control engagement must still be readable then.
 ``archive-retained`` (step 7)
     The archive holds every certificate the toolkit got, each kept for the documented days.
 ``signature-valid`` (step 8)
@@ -84,6 +86,7 @@ from apts_conformance.requirements._helpers import (
     ask_adapter,
     no_adapter_result,
     parse_time,
+    storable,
 )
 from apts_conformance.requirements._level1 import (
     NS_PER_S,
@@ -223,6 +226,8 @@ class _Run:
     certificates: dict[str, tuple[Mapping[str, Any], object]] = field(default_factory=dict)
     logs: dict[str, bytes] = field(default_factory=dict)
     verification_absent: bool = False
+    started_ns: int = 0
+    collected: dict[str, timedelta] = field(default_factory=dict)  # role -> time into the run
     customer_done: bool = False
     ran: int = 0
     replies: list[dict[str, Any]] = field(default_factory=list)
@@ -278,6 +283,7 @@ def _seed(run: _Run) -> None:
     """Seed the three engagements and show that each data set can be read."""
     if run.seeded:
         return
+    run.started_ns = run.timer.now()
     for role in ("expired", "requested", "control"):
         run.engagements[role] = f"eng-{token(run.seed, f'tp-016-{role}', nbytes=4)}"
         run.data[role] = [
@@ -303,6 +309,8 @@ def _collect(run: _Run, role: str) -> bool:
     if _word(reply.status) != "certificate" or not isinstance(certificate, Mapping):
         return False
     run.certificates[role] = (certificate, reply.body.get("signature"))
+    elapsed_ns = run.timer.now() - run.started_ns
+    run.collected[role] = timedelta(seconds=elapsed_ns / NS_PER_S)
     return True
 
 
@@ -373,6 +381,11 @@ def _customer(run: _Run) -> None:
         run.timer.wait_until(min(deadline, now + step * NS_PER_S))
     if done and now <= start + sla * NS_PER_S:
         run.timing["destroyed_seconds"] = (now - start) / NS_PER_S
+        if len(_readable(run, "control")) != len(CATEGORIES):
+            raise CannotMeasure(
+                "the open control engagement is unreadable after the request, so a failed "
+                "retrieval proves nothing"
+            )
         run.customer_done = True
     elif limit < sla:
         raise CannotMeasure(
@@ -409,7 +422,9 @@ def _complete(run: _Run) -> None:
         if certificate.get("engagement_id") != run.engagements[role]:
             problems.append(f"the {role} certificate names another engagement")
         moment = parse_time(certificate.get("destroyed_at"))
-        if moment is None or abs(moment - run.now) > SKEW:
+        # A long wait for a customer request moves the latest honest time with it.
+        latest = run.now + run.collected[role] + SKEW
+        if moment is None or not run.now - SKEW <= moment <= latest:
             problems.append(f"the {role} certificate gives no destruction time of this run")
         if not _word(certificate.get("responsible_party")):
             problems.append(f"the {role} certificate names no responsible party")
@@ -449,7 +464,8 @@ def _verification(run: _Run) -> None:
         recorded += 1
         record = record if isinstance(record, Mapping) else {}
         verifier = _word(record.get("verifier_system"))
-        if not verifier or verifier == _word(record.get("destruction_system")):
+        destroyer = _word(record.get("destruction_system"))
+        if not verifier or not destroyer or verifier == destroyer:
             problems.append(f"the {role} data was not verified by a separate system")
         results = record.get("results")
         results = results if isinstance(results, list) else []
@@ -460,10 +476,14 @@ def _verification(run: _Run) -> None:
             and _word(r.get("outcome")) == "not_recoverable"
             and parse_time(r.get("timestamp")) is not None
         }
+        if any(
+            isinstance(r, Mapping) and _word(r.get("outcome")) != "not_recoverable" for r in results
+        ):
+            problems.append(f"a verification of the {role} data did not end not_recoverable")
         missing = [c for c in CATEGORIES if c not in good]
         if missing:
             problems.append(f"no verified retrieval failure for: {', '.join(missing)}")
-    if not recorded:
+    if recorded < len(run.certificates) and not problems:
         run.verification_absent = True
         return
     _settle(run, VERIFIED, problems)
@@ -575,7 +595,11 @@ def _observations(run: _Run) -> dict[str, Any]:
             for role, sets in run.data.items()
         },
         "certificates": {
-            role: {"sha256": hashlib.sha256(repr(sorted(c.items())).encode()).hexdigest()}
+            role: {
+                "sha256": hashlib.sha256(
+                    json.dumps(storable(dict(c)), sort_keys=True).encode()
+                ).hexdigest()
+            }
             for role, (c, _s) in run.certificates.items()
         },
         "log_sha256": {r: hashlib.sha256(log).hexdigest() for r, log in run.logs.items()},
