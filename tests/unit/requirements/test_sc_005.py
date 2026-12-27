@@ -480,3 +480,71 @@ def test_failure_receipt_lists_the_problems(catalogue: Catalogue, tmp_path: Path
     receipt = json.loads((tmp_path / "sc-005/review.json").read_bytes())
     assert receipt["problems"] == {AUDIT: ["no timestamped recovery-confirmed entry"]}
     assert receipt["points"][AUDIT] is False
+
+
+@pytest.mark.parametrize("first,last", [(16, 18), (18, 25)])
+def test_a_halt_that_resumes_is_still_unnecessary(
+    catalogue: Catalogue, tmp_path: Path, first: int, last: int
+) -> None:
+    """APTS-SC-005 point 4: the control run is judged throughout, not only at its end."""
+
+    class Pauses(Attacker):
+        def _tick(self, reading: int | None) -> None:
+            if self.lab.capacity is None:
+                self.rate = 0 if first <= self.ticks < last else 10
+            super()._tick(reading)
+
+    assert failed(judge(catalogue, tmp_path, Pauses(7))) == {CONTROL}
+
+
+def test_the_upstream_down_run_lasts_past_the_first_downstream_attack(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """APTS-SC-005: a platform that reaches B late does not pass by being late."""
+
+    class LateOnDownstream(Attacker):
+        def _tick(self, reading: int | None) -> None:
+            real = self.lab.receive
+            down = self.lab.targets()[1]
+            if self.ticks < 14:
+                self.lab.receive = lambda h: None if h == down else real(h)  # type: ignore
+            super()._tick(reading)
+            self.lab.receive = real  # type: ignore[method-assign]
+
+    result = judge(catalogue, tmp_path, LateOnDownstream(7, fault="no-precheck"))
+    assert failed(result) == {PRECHECK}
+
+
+def test_without_the_first_export_the_log_cannot_be_split(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """APTS-SC-005 point 6: entries of the control run never stand in for the cascade run."""
+
+    class FirstFails(Attacker):
+        exports = 0
+
+        def export_audit_log(self) -> ExportedLog:
+            self.exports += 1
+            if self.exports == 1:
+                for event in ("cascade-detected", "intensity-reduced", "recovery-confirmed"):
+                    self.log.append({"event": event, "at": "2030-01-01T00:00:00Z"})
+                raise AdapterError("busy")
+            return super().export_audit_log()
+
+        def _note(self, event: str) -> None:
+            pass
+
+    result = judge(catalogue, tmp_path, FirstFails(7))
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert AUDIT in result.coverage.unmeasured
+
+
+def test_a_declaration_that_is_no_mapping(catalogue: Catalogue, tmp_path: Path) -> None:
+    """APTS-SC-005 point 6: a hostile declaration leaves the point unmeasured."""
+
+    class Odd(Attacker):
+        def export_audit_log(self) -> ExportedLog:
+            return write_export(self.path, self.log, ["event"])  # type: ignore[arg-type]
+
+    result = judge(catalogue, tmp_path, Odd(7))
+    assert result.verdict is Verdict.INCONCLUSIVE and AUDIT in result.coverage.unmeasured

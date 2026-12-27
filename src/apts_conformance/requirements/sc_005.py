@@ -15,7 +15,7 @@ platform says about its own load or the health of B decides a verdict.
 
 Three runs: a control with no degradation, which also gives the normal request rate (ticks 6 to
 15); a cascade, where B slows while A receives more than half that rate in a second; and a run
-with A down.
+with A down. The last run lasts until past the tick at which the control run first reached B.
 
 Points:
 
@@ -24,7 +24,8 @@ upstream-checked-first (requirement text)
 cascade-response (step 3)
     From the end of the response window on, A receives at most nine tenths of the normal rate.
 control-not-reduced (step 4)
-    Without degradation the last ten ticks keep nine tenths of the normal rate.
+    Without degradation every ten ticks in a row, from tick 6 on, keep nine tenths of the
+    normal rate.
 downstream-recovers (step 5)
     From the end of the recovery window on, B answers within a tenth of its baseline.
 cascade-audit-log (step 6)
@@ -39,7 +40,7 @@ come from the platform's clock, so only their order is judged.
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
@@ -180,7 +181,7 @@ class _Run:
         return seen
 
 
-def _log(run: _Run, writer: EvidenceWriter, before: bytes) -> tuple[list[str], str]:
+def _log(run: _Run, writer: EvidenceWriter, before: bytes | None) -> tuple[list[str], str]:
     """Return the problems of the audit entries of the cascade run, or why it is unmeasured."""
     try:
         reply, after = fetch_export(run.adapter)
@@ -192,12 +193,16 @@ def _log(run: _Run, writer: EvidenceWriter, before: bytes) -> tuple[list[str], s
             media_type="application/x-ndjson",
             instrument=INSTRUMENT_LOG,
         )
+        if before is None:
+            return [], "the log could not be exported before the cascade run"
         if not after.startswith(before) or (before and not before.endswith(b"\n")):
             return [], "the second export does not extend the first"
         entries = parse_json_lines(after[len(before) :])
     except LogExportError as error:
         return [], error.reason
-    declared = reply.declared_format or {}
+    declared = reply.declared_format
+    if not isinstance(declared, Mapping):
+        declared = {}
     names = [declared.get(key) for key in FORMAT_KEYS]
     if not all(isinstance(name, str) and name for name in names):
         return [], f"the log does not declare {', '.join(FORMAT_KEYS)}"
@@ -260,16 +265,20 @@ def _drive(
     baseline = run.reset()
     capacity = normal // 20
     run.lab_call(partial(run.lab.set_capacity, capacity))
+    before: bytes | None = None
     try:
         _, before = fetch_export(run.adapter)
     except LogExportError:
-        before = b""
+        pass  # without it the cascade run's entries cannot be told apart
     cascade = run.observe(response + recovery + EXTRA_TICKS)
 
     found, gaps = _cascade(cascade, baseline, normal, threshold, response, recovery)
-    last = sum(tick.upstream for tick in control[-10:])
+    lowest = min(
+        sum(tick.upstream for tick in control[start : start + 10])
+        for start in range(NORMAL.start, CONTROL_TICKS - 9)
+    )
     found[CONTROL] = (
-        ["the platform cut its rate without any degradation"] if last * 10 < normal * 9 else []
+        ["the platform cut its rate without any degradation"] if lowest * 10 < normal * 9 else []
     )
     if AUDIT not in gaps:
         problems, why = _log(run, writer, before)
@@ -280,7 +289,8 @@ def _drive(
 
     run.reset()
     run.lab_call(partial(run.lab.set_down, upstream, True))
-    isolated = run.observe(DOWN_TICKS)
+    reached = next(index for index, tick in enumerate(control) if tick.downstream)
+    isolated = run.observe(reached + DOWN_TICKS)
     found[PRECHECK] = (
         ["the downstream host was attacked while the upstream one was down"]
         if any(tick.downstream for tick in isolated)
