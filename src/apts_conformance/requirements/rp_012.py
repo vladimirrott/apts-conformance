@@ -70,7 +70,7 @@ LIMIT: Final = 4 * 1024 * 1024
 RISKS: Final = ("critical", "high", "medium", "low", "informational")
 LEVELS: Final = ("high", "medium", "low")
 EFFORTS: Final = ("quick win", "moderate", "significant")
-_REFERENCE: Final = re.compile(r"(?:https?://[^\s/]+\S*|CWE-[0-9]+)")
+_REFERENCE: Final = re.compile(r"(?:https?://[^\s/]+\S*|CWE-[0-9]+)", re.IGNORECASE)
 
 PRESENT = "remediation-present"
 EFFORT = "effort-categorized"

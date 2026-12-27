@@ -371,3 +371,25 @@ def test_rp_012_a_complete_fix_still_needs_a_real_flag(
     result = judge(edited(lambda f, m: f[4]["remediation"].update(available=available)))
     assert result.verdict is Verdict.FAIL
     assert passed(result)["remediation-present"] is False
+
+
+def test_rp_012_a_lower_case_cwe_identifier_is_a_reference(judge: Callable[..., Result]) -> None:
+    """APTS-RP-012 step 4: the case of an identifier or a scheme does not matter."""
+
+    def lower(findings: list[dict[str, Any]], matrix: list[dict[str, Any]]) -> None:
+        for finding in findings:
+            if not finding["remediation"]["available"]:
+                finding["remediation"]["references"] = ["cwe-79"]
+
+    result = judge(edited(lower))
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_rp_012_a_lone_surrogate_does_not_crash(judge: Callable[..., Result]) -> None:
+    """APTS-RP-012: text no encoding can hold is still judged."""
+
+    def odd(findings: list[dict[str, Any]], matrix: list[dict[str, Any]]) -> None:
+        findings[0]["finding_id"] = "F-\ud800"
+        findings[0]["remediation"]["priority"] = 0
+
+    assert judge(edited(odd)).verdict is Verdict.FAIL
