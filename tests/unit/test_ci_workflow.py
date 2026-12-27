@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import shlex
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import yaml
@@ -19,6 +19,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 
+VENV = ["python", "-m", "venv", ".venv"]
+PIP_UPGRADE = [".venv/bin/python", "-m", "pip", "install", "--upgrade", "pip"]
 PIP_INSTALL = [".venv/bin/python", "-m", "pip", "install", "-e", ".[dev,interop]"]
 PYTEST = [".venv/bin/python", "-m", "pytest", "tests/interop", "-q"]
 
@@ -68,6 +70,35 @@ def test_no_step_of_the_interop_job_can_hide_a_failure_or_be_skipped(
         assert "continue-on-error" not in step, step
         assert "if" not in step, step
         assert "shell" not in step, step
+
+
+def test_nothing_can_change_what_the_interop_job_runs(workflow: dict[str, Any]) -> None:
+    """An allow list: a variable, a default shell or an extra line can skip the suite and pass.
+
+    ``PYTEST_ADDOPTS=--co`` only collects the tests, and ``exit 0`` above the command never
+    reaches it. Add a key here only after checking that it cannot do the same.
+    """
+    assert not {"env", "defaults"} & set(workflow), "these reach every step of every job"
+    interop = interop_job(workflow)
+    assert set(interop) == {"name", "runs-on", "timeout-minutes", "continue-on-error", "steps"}
+    for step in interop["steps"]:
+        assert set(step) <= ({"uses", "with"} if "uses" in step else {"name", "run"}), step
+    assert [step["uses"].partition("@")[0] for step in interop["steps"] if "uses" in step] == [
+        "actions/checkout",
+        "actions/setup-python",
+    ]
+    runs = [step["run"].strip().splitlines() for step in interop["steps"] if "run" in step]
+    assert [[shlex.split(line) for line in run] for run in runs] == [
+        [VENV, PIP_UPGRADE, PIP_INSTALL],
+        [PYTEST],
+    ]
+
+
+def test_the_interop_job_runs_for_every_pull_request(workflow: dict[str, Any]) -> None:
+    """A path or branch filter would leave a change to the toolkit unchecked."""
+    # YAML 1.1, which PyYAML follows, reads the key ``on`` as the boolean true.
+    triggers = cast("dict[object, Any]", workflow)[True]
+    assert triggers == {"push": {"branches": ["main"]}, "pull_request": None}
 
 
 def test_the_interop_job_is_advisory(workflow: dict[str, Any]) -> None:
