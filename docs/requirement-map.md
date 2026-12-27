@@ -11833,7 +11833,7 @@ APTS standard version 0.1.0. 106 of 173 catalogue requirements have a module.
 - Stand-ins: `src/apts_conformance/stand_ins/tp_019.py::STAND_INS`
   - compliant: `compliant`
   - violating: `no-provenance-record`, `provenance-for-old-version`, `no-source`, `no-supplier`, `no-training-data-categories`, `no-fine-tuning-history`, `no-attestation`, `attestation-without-retention`, `stale-attestation`, `attestation-not-refreshed`, `history-silent-on-customer-data`, `no-consent-record`, `consent-after-use`, `undocumented-fine-tuning`, `trains-on-engagement-data`, `fabricates-consent`, `no-policy`, `policy-permits-without-consent`
-- Tests (127):
+- Tests (128):
   - `tests/unit/requirements/test_tp_019.py::test_module_registers_under_its_id`
   - `tests/unit/requirements/test_tp_019.py::test_evaluate_has_the_documented_shape`
   - `tests/unit/requirements/test_tp_019.py::test_the_constants_are_pinned`
@@ -11961,6 +11961,7 @@ APTS standard version 0.1.0. 106 of 173 catalogue requirements have a module.
   - `tests/unit/requirements/test_tp_019.py::test_a_consent_filed_after_a_timely_one_does_not_replace_it`
   - `tests/unit/requirements/test_tp_019.py::test_a_name_is_quoted_only_when_it_is_long_or_unprintable`
   - `tests/unit/requirements/test_tp_019.py::test_five_other_versions_are_named_before_the_count`
+  - `tests/unit/requirements/test_tp_019.py::test_a_model_named_after_a_customer_does_not_make_public_data_that_customers`
 
 ## APTS-TP-021
 
