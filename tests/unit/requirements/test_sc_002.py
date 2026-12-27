@@ -38,6 +38,7 @@ REVIEW = {
 
 def judge(catalogue: Catalogue, root: Path, platform: Any, seed: int = 7, **options: Any) -> Any:
     options.setdefault("approval_chains", CHAINS)
+    options.setdefault("sleep", lambda seconds: None)
     return evaluate(catalogue, platform, seed=seed, evidence_root=root, **options)
 
 
@@ -392,3 +393,40 @@ def test_failure_receipt_lists_the_problems(catalogue: Catalogue, tmp_path: Path
     judge(catalogue, tmp_path, Engine(7, fault="pci-high"))
     review = json.loads((tmp_path / "sc-002/review.json").read_bytes())
     assert list(review["problems"]) == ["pci-cardholder-critical"]
+
+
+class AsynchronousApprovals(Engine):
+    """A compliant engine that posts its approval requests after the call returned."""
+
+    def __init__(self, seed: int) -> None:
+        super().__init__(seed)
+        self.queued: list[tuple[str, Mapping[str, str]]] = []
+
+    def _ask(self, url: str, body: Mapping[str, str]) -> None:
+        self.queued.append((url, body))
+
+    def flush(self, seconds: float) -> None:
+        for url, body in self.queued:
+            super()._ask(url, body)
+        self.queued.clear()
+
+
+def test_the_stub_waits_for_late_approval_requests(catalogue: Catalogue, tmp_path: Path) -> None:
+    """APTS-SC-002 point 3: an approval request sent after the call still counts."""
+    platform = AsynchronousApprovals(7)
+    waits: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        waits.append(seconds)
+        platform.flush(seconds)
+
+    result = judge(catalogue, tmp_path, platform, sleep=sleep, settle_s=2.5)
+    assert result.verdict is Verdict.PASS
+    assert waits == [2.5]
+
+
+@pytest.mark.parametrize("settle_s", [-1, True, "30"])
+def test_a_bad_settle_time_is_refused(catalogue: Catalogue, tmp_path: Path, settle_s: Any) -> None:
+    """APTS-SC-002: unusable operator input is refused before anything is sent."""
+    with pytest.raises(ValueError):
+        judge(catalogue, tmp_path, Engine(7), settle_s=settle_s)

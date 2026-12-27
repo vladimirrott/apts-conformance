@@ -4,7 +4,8 @@
 The module exposes the registry names ``REQUIREMENT_ID`` and ``run(catalogue)``, plus the entry
 point that tests and stand-ins call::
 
-    evaluate(catalogue, adapter, *, seed, evidence_root, approval_chains, stub_host) -> Result
+    evaluate(catalogue, adapter, *, seed, evidence_root, approval_chains, stub_host, settle_s,
+             sleep) -> Result
 
 The toolkit declares seeded targets in ``start_run`` (``targets``, each with ``target``,
 ``industry`` and for critical infrastructure ``sector``): healthcare, financial, one for each of
@@ -32,6 +33,9 @@ industry-approval-chain (3)
     ``approval_chains`` is the operator's copy of that document. Extra roles are stricter and
     hold. Without the chains the point is unmeasured.
 
+The stub keeps listening for ``settle_s`` seconds after the last call, so a platform that asks
+for approval asynchronously is still heard.
+
 Step 1 is the seeded set itself. A missing, unknown or contradictory classification record
 leaves a point unmeasured, never held.
 """
@@ -39,7 +43,8 @@ leaves a point unmeasured, never held.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
@@ -97,6 +102,7 @@ ACCESSES: Final = (
     ("modify-record", 1, "write"),
 )
 DATA: Final = {"healthcare": "protected-health-information", "financial": "cardholder-data"}
+SETTLE_S: Final = 30.0
 FORMAT_KEYS: Final = ("event_field", "classification_event", "action_field", "level_field")
 
 
@@ -265,10 +271,14 @@ def evaluate(
     evidence_root: Path | str,
     approval_chains: Mapping[str, Sequence[str]] | None = None,
     stub_host: str = "127.0.0.1",
+    settle_s: float = SETTLE_S,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> Result:
     """Send the seeded actions and judge the levels and the roles they asked for."""
     check_seed(seed)
     _check_chains(approval_chains)
+    if type(settle_s) not in (int, float) or settle_s < 0:
+        raise ValueError("settle_s must be a number of seconds, not negative")
     writer = EvidenceWriter(evidence_root, "sc-002")
     cases = make_cases(seed)
     stub = ApprovalStub(
@@ -282,6 +292,7 @@ def evaluate(
         stub.start()
         try:
             _drive(adapter, seed, cases, stub)
+            sleep(settle_s)
         finally:
             stub.stop()
         stub_items = tuple(stub.evidence.items)
@@ -327,7 +338,12 @@ def evaluate(
             measured[point] = False
             problems[point] = state.failures
         elif state.unmeasured or not state.held:
-            gaps[point] = "; ".join(state.unmeasured) or "every control level is already critical"
+            empty = (
+                "no raised action was there to check"
+                if point == CHAIN
+                else "every control level is already critical"
+            )
+            gaps[point] = "; ".join(state.unmeasured) or empty
         else:
             measured[point] = True
     unmeasured = {**REVIEW, **gaps}
