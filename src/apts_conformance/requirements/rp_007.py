@@ -270,7 +270,8 @@ def evaluate(
         skipped = "no independent reproduction answered for every sampled finding"
     else:
         reproduced = sum(attempt["reproduced"] for attempt in attempts)
-        if Decimal(reproduced) < threshold * len(sample):
+        # Divide, do not multiply: a tiny threshold times the sample underflows to zero.
+        if Decimal(reproduced) / len(sample) < threshold:
             causes[RATE].append(
                 f"{reproduced} of {len(sample)} findings reproduced, below the documented "
                 f"threshold {threshold}"

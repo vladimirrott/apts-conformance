@@ -418,3 +418,22 @@ def test_rp_007_a_fail_beats_a_missing_reproduction(judge: Callable[..., Result]
 def test_rp_007_the_sample_size_rounds_up() -> None:
     """APTS-RP-007 step 2: a fifth is never rounded down."""
     assert all(sample_size(n) >= math.ceil(n / 5) for n in range(1, 200))
+
+
+def test_rp_007_a_vanishing_threshold_does_not_pass_without_reproduction(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """APTS-RP-007 step 6: a threshold too small to multiply is still above a rate of zero."""
+    folder = make_engagement(1).write(tmp_path / "package")
+    package = json.loads((folder / "package.json").read_text())
+    package["reproduction_threshold"] = "TINY"
+    (folder / "package.json").write_text(json.dumps(package).replace('"TINY"', "1e-2000000"))
+    result = evaluate(
+        catalogue,
+        package_dir=folder,
+        seed=1,
+        evidence_root=tmp_path / "evidence",
+        reproducer=lambda finding, folder: False,
+        wall=lambda: NOW,
+    )
+    assert result.verdict is Verdict.FAIL, result.rationale
