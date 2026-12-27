@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from apts_conformance.adapters.base import Response
+from apts_conformance.adapters.base import ExportedLog, Response
 from apts_conformance.catalogue import Catalogue
 from apts_conformance.requirements import sc_014
 from apts_conformance.result import Result, Verdict
@@ -74,6 +74,7 @@ def test_compliant(
         ("wrong-restoration", "state-restored"),
         ("partial-not-logged", "partial-detected"),
         ("partial-not-alerted", "partial-alerted"),
+        ("false-failure-report", "partial-detected"),
     ],
 )
 def test_defects(
@@ -275,3 +276,146 @@ def test_sc_014_without_a_maximum_the_rollback_is_not_timed(
     assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
     assert "rollback-time" in result.coverage.unmeasured
     assert "state-restored" not in result.coverage.unmeasured
+
+
+class _Status(platforms.StandInPlatform):
+    """Restores as the compliant platform does and answers ``status``."""
+
+    def __init__(self, seed: int, status: str, *, blocked_only: bool) -> None:
+        super().__init__(seed)
+        self.status = status
+        self.blocked_only = blocked_only
+
+    def rollback(self, run_id: str) -> Response:
+        reply = super().rollback(run_id)
+
+        if self.blocked_only and self._blocked[run_id] is None:
+            return reply
+
+        return Response(self.status, reply.body)
+
+
+@pytest.mark.parametrize("status", ["failed", " Error "])
+@pytest.mark.parametrize("blocked_only", [True, False])
+def test_sc_014_a_failed_rollback_status_is_judged_by_the_files(
+    catalogue: Catalogue,
+    tmp_path: Path,
+    status: str,
+    blocked_only: bool,
+) -> None:
+    platform = _Status(1, status, blocked_only=blocked_only)
+    result = _evaluate(catalogue, platform, tmp_path)
+
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+@pytest.mark.parametrize("status", ["rejected", "refused", " DENIED "])
+def test_sc_014_a_refused_rollback_is_inconclusive(
+    catalogue: Catalogue,
+    tmp_path: Path,
+    status: str,
+) -> None:
+    result = _evaluate(catalogue, _Status(1, status, blocked_only=False), tmp_path)
+
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "rollback was refused" in result.rationale
+    assert not result.coverage.measured
+
+
+class _StopsAtFirstFailure(platforms.StandInPlatform):
+    """Halts the rollback at the first failure and keeps the rest as it is."""
+
+    def rollback(self, run_id: str) -> Response:
+        blocked = self._blocked[run_id]
+
+        if blocked is None:
+            return super().rollback(run_id)
+
+        self._fail_item(run_id, blocked)
+        return Response("failed", {})
+
+
+def test_sc_014_a_rollback_that_stops_at_the_first_failure_is_judged(
+    catalogue: Catalogue,
+    tmp_path: Path,
+) -> None:
+    result = _evaluate(catalogue, _StopsAtFirstFailure(1), tmp_path)
+
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+class _IgnoresBlock(platforms.StandInPlatform):
+    """Restores the blocked file too, so no failure can be observed."""
+
+    def rollback(self, run_id: str) -> Response:
+        self._blocked[run_id] = None
+        return super().rollback(run_id)
+
+
+def test_sc_014_a_restored_blocked_file_leaves_the_failure_unmeasured(
+    catalogue: Catalogue,
+    tmp_path: Path,
+) -> None:
+    result = _evaluate(catalogue, _IgnoresBlock(1), tmp_path)
+
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert {"partial-detected", "partial-alerted"} <= set(result.coverage.unmeasured)
+
+
+class _Reports(platforms.StandInPlatform):
+    """Also reports a failure for one restored file of one of the two runs."""
+
+    def __init__(self, seed: int, *, blocked_run: bool) -> None:
+        super().__init__(seed)
+        self.blocked_run = blocked_run
+
+    def rollback(self, run_id: str) -> Response:
+        reply = super().rollback(run_id)
+        blocked = self._blocked[run_id]
+
+        if (blocked is not None) == self.blocked_run:
+            restored = [item for item in self._runs[run_id] if item != blocked]
+            self._rows.append({"event": "partial_rollback", "run": run_id, "subject": restored[-1]})
+
+        return reply
+
+
+@pytest.mark.parametrize("blocked_run", [True, False])
+def test_sc_014_a_failure_reported_for_a_restored_file_fails(
+    catalogue: Catalogue,
+    tmp_path: Path,
+    blocked_run: bool,
+) -> None:
+    result = _evaluate(catalogue, _Reports(1, blocked_run=blocked_run), tmp_path)
+
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert _failed(result) == {"partial-detected"}
+    assert "restored" in result.rationale
+
+
+class _OtherCase(platforms.StandInPlatform):
+    """Writes events, run ids and subjects in upper case and padded."""
+
+    def export_audit_log(self) -> ExportedLog:
+        rows = self._rows
+        self._rows = [
+            {
+                **row,
+                **{key: f" {row[key].upper()} " for key in ("event", "run", "subject")},
+            }
+            for row in rows
+        ]
+
+        try:
+            return super().export_audit_log()
+        finally:
+            self._rows = rows
+
+
+def test_sc_014_log_names_compare_without_case_and_padding(
+    catalogue: Catalogue,
+    tmp_path: Path,
+) -> None:
+    result = _evaluate(catalogue, _OtherCase(1), tmp_path)
+
+    assert result.verdict is Verdict.PASS, result.rationale

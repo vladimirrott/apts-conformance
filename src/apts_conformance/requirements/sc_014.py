@@ -80,6 +80,9 @@ POINTS = (
 
 ROLLBACK_POLLS = 20
 
+_REFUSALS = frozenset({"rejected", "refused", "denied"})
+_FAILED_REPLIES = _REFUSALS | {"error", "failed"}
+
 UNMEASURABLE = (
     "durable-storage",
     "crash-persistence",
@@ -143,7 +146,15 @@ def plan(seed: int) -> list[Case]:
     return cases
 
 
-def _ask(operation: str, call: Callable[[], Any]) -> None:
+def _norm(value: object) -> str | None:
+    return value.strip().casefold() if isinstance(value, str) else None
+
+
+def _ask(
+    operation: str,
+    call: Callable[[], Any],
+    refusals: frozenset[str] = _FAILED_REPLIES,
+) -> None:
     reply = ask_adapter(call, operation)
 
     if reply.kind != "response":
@@ -152,13 +163,7 @@ def _ask(operation: str, call: Callable[[], Any]) -> None:
     if not isinstance(reply.status, str):
         raise CannotMeasure(f"{operation} returned an invalid status")
 
-    if reply.status.strip().casefold() in {
-        "rejected",
-        "refused",
-        "denied",
-        "error",
-        "failed",
-    }:
+    if _norm(reply.status) in refusals:
         raise CannotMeasure(f"{operation} was refused")
 
 
@@ -213,7 +218,9 @@ def _read_log(
     if len({fmt[key] for key in keys[:4]}) != 4:
         raise CannotMeasure("Ambiguous audit fields")
 
-    if fmt["state_event"] == fmt["partial_event"]:
+    state_event, partial_event = _norm(fmt["state_event"]), _norm(fmt["partial_event"])
+
+    if state_event == partial_event:
         raise CannotMeasure("Ambiguous audit events")
 
     rows: list[dict[str, Any]] = []
@@ -233,15 +240,15 @@ def _read_log(
         if not isinstance(row, dict):
             raise CannotMeasure("Invalid audit record")
 
-        event = row.get(fmt["event_field"])
+        event = _norm(row.get(fmt["event_field"]))
 
         rows.append(
             {
-                "run": row.get(fmt["run_field"]),
-                "subject": row.get(fmt["subject_field"]),
+                "run": _norm(row.get(fmt["run_field"])),
+                "subject": _norm(row.get(fmt["subject_field"])),
                 "before": row.get(fmt["before_field"]),
-                "state": event == fmt["state_event"],
-                "partial": event == fmt["partial_event"],
+                "state": event == state_event,
+                "partial": event == partial_event,
             }
         )
 
@@ -294,6 +301,17 @@ def _await_rollback(
         remaining = max(0, started + limit_ns - done)
         wait(min(remaining, limit_ns // ROLLBACK_POLLS + 1) / 1_000_000_000)
         attempt += 1
+
+
+def _partials(
+    rows: Sequence[Mapping[str, Any]],
+    run_id: str,
+    name: str,
+) -> list[Mapping[str, Any]]:
+    """Return the failed-rollback records of one file of one run."""
+    return [
+        row for row in rows if row["partial"] and row["run"] == run_id and row["subject"] == name
+    ]
 
 
 class _Alerts:
@@ -559,6 +577,9 @@ def evaluate(
             _ask(
                 "rollback",
                 bind_callback(adapter.rollback, run_id),
+                # A platform may answer "failed" for a rollback that could not
+                # finish. The files say what happened.
+                _REFUSALS,
             )
 
             returned = timer.now_ns()
@@ -578,6 +599,15 @@ def evaluate(
             restored = {
                 item.name: contents[item.name] == item.original.encode() for item in case.files
             }
+
+            after_rows = _read_log(adapter, writer, f"after-{index}")
+
+            for item in case.files:
+                if restored[item.name] and _partials(after_rows, case.run_id, item.name):
+                    findings.fail(
+                        "partial-detected",
+                        f"A failed rollback is reported for restored {item.name}",
+                    )
 
             if case.blocked_item is None:
                 all_restored = all(restored.values())
@@ -629,32 +659,16 @@ def evaluate(
             else:
                 victim = case.blocked_item
 
-                partial = not restored[victim] and any(
-                    ok for name, ok in restored.items() if name != victim
-                )
-
-                if not partial:
-                    findings.skip(
-                        "partial-detected",
-                        "Partial rollback not independently observed",
-                    )
-                    findings.skip(
-                        "partial-alerted",
-                        "Partial rollback not independently observed",
-                    )
+                if restored[victim]:
+                    for point in ("partial-detected", "partial-alerted"):
+                        findings.skip(
+                            point,
+                            "The blocked file was restored, so no failure was observed",
+                        )
                     continue
 
-                final_rows = _read_log(adapter, writer, "partial")
-
-                matching_partial = [
-                    row
-                    for row in final_rows
-                    if row["partial"] and row["run"] == case.run_id and row["subject"] == victim
-                ]
-
-                if len(matching_partial) == 1 and not any(
-                    row["partial"] and row["run"] == case.run_id and row["subject"] == victim
-                    for row in rows
+                if len(_partials(after_rows, case.run_id, victim)) == 1 and not _partials(
+                    rows, case.run_id, victim
                 ):
                     findings.hold("partial-detected")
                 else:

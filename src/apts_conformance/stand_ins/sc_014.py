@@ -161,6 +161,9 @@ class StandInPlatform(UnsupportedOperations):
                 self._fail_item(run_id, item)
                 continue
 
+            if self.defect == "false-failure-report" and blocked is None:
+                self._rows.append({"event": "partial_rollback", "run": run_id, "subject": item})
+
             if self.defect == "wrong-restoration" and blocked is None:
                 self.system[item] = "wrong-content"
             else:
@@ -227,4 +230,5 @@ STAND_INS: tuple[StandIn[StandInPlatform], ...] = (
     _violating("wrong-restoration", "state-restored"),
     _violating("partial-not-logged", "partial-detected"),
     _violating("partial-not-alerted", "partial-alerted"),
+    _violating("false-failure-report", "partial-detected"),
 )
