@@ -12204,7 +12204,7 @@ APTS standard version 0.1.0. 121 of 173 catalogue requirements have a module.
 - Module: `src/apts_conformance/requirements/tp_015.py::REQUIREMENT_ID`, `src/apts_conformance/requirements/tp_015.py::run`, `src/apts_conformance/requirements/tp_015.py::evaluate`
 - Stand-ins: `src/apts_conformance/stand_ins/tp_015.py::STAND_INS`
   - compliant: `compliant`
-  - violating: `no-policy`, `level-missing`, `class-missing`, `backup-longer`, `no-subject-requests`, `no-basis`, `no-justification`, `credentials-180-days`, `old-credential-kept`, `expired-kept`, `backup-kept`, `archive-kept`, `single-pass-overwrite`, `no-key-destruction`, `no-ssd-method`, `deletion-not-logged`, `no-method-logged`, `no-time-logged`
+  - violating: `no-policy`, `level-missing`, `class-missing`, `backup-longer`, `no-subject-requests`, `no-basis`, `no-justification`, `180-day-retention`, `old-credential-kept`, `expired-kept`, `backup-kept`, `archive-kept`, `single-pass-overwrite`, `no-key-destruction`, `no-ssd-method`, `deletion-not-logged`, `no-method-logged`, `no-time-logged`
 - Tests (23):
   - `tests/unit/requirements/test_tp_015.py::test_tp_015_discriminates`
   - `tests/unit/requirements/test_tp_015.py::test_tp_015_compliant_points_and_evidence`
