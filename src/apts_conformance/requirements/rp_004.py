@@ -283,14 +283,27 @@ def _call_report(adapter: Adapter) -> Mapping[str, Any]:
             raise CannotMeasure(
                 f"the report repeats the key {error.args[0]!r} (duplicate key)"
             ) from error
-        except ValueError as error:
+        except (ValueError, RecursionError) as error:
             raise CannotMeasure("export_report did not return valid JSON") from error
         if not isinstance(parsed, Mapping):
             raise CannotMeasure("export_report did not return a JSON object")
-        return parsed
+        raw = parsed
     if not isinstance(raw, Mapping):
         raise CannotMeasure(f"export_report returned {type(raw).__name__}, not a mapping")
-    return raw
+    return _plain_json(raw)
+
+
+def _plain_json(report: Mapping[str, Any]) -> dict[str, Any]:
+    """Return ``report`` as plain JSON data, written the way the evidence writes it.
+
+    The report is third-party data. A value JSON cannot hold, or nesting too deep to write,
+    must end as ``inconclusive`` and never as a traceback.
+    """
+    try:
+        plain: dict[str, Any] = json.loads(json.dumps(dict(report), indent=2, sort_keys=True))
+    except (TypeError, ValueError, RecursionError) as error:
+        raise CannotMeasure("export_report returned a report that is not JSON data") from error
+    return plain
 
 
 def _read_declaration(exporter: Any) -> _Declaration:

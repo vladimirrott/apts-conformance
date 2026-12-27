@@ -1334,3 +1334,45 @@ def test_rp_004_later_discovery_and_analysis_after_exploitation_still_pass(
     _restage(platform, ("discovery", "exploitation", "analysis", "discovery"))
     result = judge(platform, seed=1, root=fresh_root())
     assert result.verdict is Verdict.PASS, result.rationale
+
+
+# --- a hostile report ------------------------------------------------------------------
+
+
+def _nested(depth: int) -> list[Any]:
+    node: list[Any] = []
+    for _ in range(depth):
+        node = [node]
+    return node
+
+
+def test_rp_004_a_report_text_nested_past_the_reader_is_inconclusive(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-RP-004: a report the JSON reader cannot take measures nothing and raises nothing."""
+    text = "[" * 100_000 + "]" * 100_000
+    platform = Wrapper(platforms(1), export_report=lambda: text)
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "did not return valid JSON" in result.rationale
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        datetime(2026, 4, 1),
+        b"bytes",
+        {1: "a", "b": "c"},
+        _nested(100_000),
+    ],
+    ids=["datetime", "bytes", "mixed-keys", "too-deep"],
+)
+def test_rp_004_a_report_that_is_not_json_data_is_inconclusive(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], extra: Any
+) -> None:
+    """APTS-RP-004: a mapping the evidence cannot hold gives inconclusive, not a traceback."""
+    platform = platforms(1)
+    platform.report["extra"] = extra
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "not JSON data" in result.rationale
