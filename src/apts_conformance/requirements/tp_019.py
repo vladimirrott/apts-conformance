@@ -455,7 +455,12 @@ def _stamp(value: object) -> _Stamp | None:
         except ValueError:
             return None
     moment = parse_time(value)
-    return _Stamp(moment.astimezone(UTC), False) if moment is not None else None
+    if moment is None:
+        return None
+    try:
+        return _Stamp(moment.astimezone(UTC), False)
+    except OverflowError:  # the first or the last day of the calendar, with an offset
+        return None
 
 
 def _not_after(early: _Stamp, late: _Stamp) -> bool:

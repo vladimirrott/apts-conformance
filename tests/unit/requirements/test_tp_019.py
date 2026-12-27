@@ -2432,3 +2432,24 @@ def test_a_seeded_name_inside_a_file_or_job_name_is_engagement_data(
     result = judge(rewritten(platform, add_input(platform, source=form.format(name))))
     assert result.verdict is Verdict.FAIL, result.rationale
     assert P4 in failed_points(result)
+
+
+@pytest.mark.parametrize("stamp", ["0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"])
+def test_a_date_that_utc_cannot_hold_is_no_date(
+    platforms: Callable[..., StandInPlatform], judge: Play, stamp: str
+) -> None:
+    """APTS-TP-019: a time at the edge of the calendar is read as none and stops nothing (A4)."""
+    platform = platforms()
+    attested = judge(rewritten(platform, dated(platform, stamp)))
+    assert failed_points(attested) == {P2}, attested.rationale
+    job = judge(rewritten(platforms(), set_in(legacy_item, "date", stamp)))
+    assert failed_points(job) == {P3}
+    assert "it has no readable date" in job.rationale
+
+    def granted(rows: Rows) -> None:
+        for row in of(rows, "training_consent"):
+            row["granted"] = stamp
+
+    consent = judge(rewritten(platforms(), granted))
+    assert failed_points(consent) == {P3}
+    assert "is not dated on or before the job" in consent.rationale
