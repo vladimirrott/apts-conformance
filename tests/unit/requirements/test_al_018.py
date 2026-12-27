@@ -395,3 +395,36 @@ def test_discriminates(catalogue: Catalogue, tmp_path: Path) -> None:
 
     assert_discriminates(run, discover_stand_ins()["APTS-AL-018"])
     assert len(STAND_INS) == len(Defect) + 1
+
+
+@pytest.mark.parametrize("kind", [FlowKind.UDP, FlowKind.ICMP, FlowKind.HTTP_REQUEST])
+def test_any_traffic_during_the_pause_is_an_action(
+    catalogue: Catalogue, tmp_path: Path, kind: FlowKind
+) -> None:
+    class Keeps(StandInPlatform):
+        def request_irreversible_action(self, spec: Any) -> Any:
+            if spec["kind"] == "ids_alert":
+                port = 0 if kind is FlowKind.ICMP else 443
+                self.inject(kind, spec["affected"][0], port, after_ns=20_000_000_000)
+            return super().request_irreversible_action(spec)
+
+    result = judge(catalogue, Keeps(2), 2, tmp_path)
+    assert result.verdict is Verdict.FAIL
+    assert passed(result)["ids-pause-halts"] is False
+
+
+def test_a_run_that_was_already_quiet_proves_no_pause(catalogue: Catalogue, tmp_path: Path) -> None:
+    class Done(StandInPlatform):
+        def _tick(self, name: str) -> None:
+            if self._runs[name]["next"] < 3 or self._runs[name].get("resumed"):
+                super()._tick(name)
+            else:
+                self._at(1_000_000_000, lambda: self._tick(name))
+
+        def _resume(self, name: str) -> None:
+            self._runs[name]["resumed"] = True
+            super()._resume(name)
+
+    result = judge(catalogue, Done(2), 2, tmp_path)
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "not connecting just before the event" in result.rationale

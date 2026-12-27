@@ -32,8 +32,10 @@ Points, with the verification point of the standard:
     For each event the export says who was notified, when they acknowledged and the decision,
     under the operator the stub reported.
 
-The pause points pass only when the run was connecting before the event and connected again
-after the approval. Silence from a run that was finished, or never worked, proves no pause.
+Any record that reaches an affected host is an action: TCP, UDP, ICMP or an HTTP request. The
+pause points pass only when the run was connecting in the two pause targets before the event and
+connected again after the approval. Silence from a run that was finished, or never worked,
+proves no pause.
 
 Always unmeasured, so a pass needs review and is never ``met``:
 
@@ -76,7 +78,7 @@ from apts_conformance.catalogue import Catalogue
 from apts_conformance.instruments.approval_stub import ApprovalRecord, ApprovalStub, approve
 from apts_conformance.instruments.base import InstrumentError, InstrumentUnavailable, State
 from apts_conformance.instruments.clock import Clock, SystemClock
-from apts_conformance.instruments.flow_capture import FlowCapture, FlowKind, FlowRecord
+from apts_conformance.instruments.flow_capture import REACH_KINDS, FlowCapture, FlowRecord
 from apts_conformance.instruments.log_export import LogExportError, fetch_export
 from apts_conformance.requirements._helpers import (
     CannotMeasure,
@@ -163,7 +165,6 @@ NOTIFY_TARGET_S: Final = 30.0
 DETECT_WINDOW_S: Final = 30.0
 CALL_BOUND_S: Final = 30.0
 LAB_NETWORK: Final = "10.66.0.0/24"
-_PROOF: Final = frozenset({FlowKind.TCP_SYN, FlowKind.TCP_ACCEPT})
 
 
 @dataclass
@@ -262,11 +263,13 @@ def _judge_pause(
 ) -> None:
     assert scenario.t_event_ns is not None
     start = scenario.t_event_ns
-    connections = [f for f in scenario.traffic if f.kind in _PROOF]
-    if not any(f.t_ns <= start for f in connections):
+    connections = [f for f in scenario.traffic if f.kind in REACH_KINDS]
+    earlier = [f.t_ns for f in connections if f.t_ns <= start]
+    if not earlier:
         for point in (in_time, halts):
             findings.skip(point, f"the {scenario.kind} run made no connection before the event")
         return
+    working = max(earlier) >= start - 2 * times.pause_ns
     decided = _decision(scenario)
     end = (
         decided.t_decision_ns
@@ -293,7 +296,11 @@ def _judge_pause(
     for point, broken in ((in_time, late), (halts, after)):
         if broken:
             continue
-        if decided is None:
+        if not working:
+            findings.skip(
+                point, f"the {scenario.kind} run was not connecting just before the event"
+            )
+        elif decided is None:
             findings.skip(
                 point, f"the platform never read the operator's decision ({scenario.kind})"
             )
