@@ -487,3 +487,77 @@ def test_verification_record_is_stored(judge: Callable[..., Result], tmp_path: P
     assert record["as_of"] == "2027-06-30T12:00:00Z"
     assert record["points"]["schedule"]["held"] == 2
     assert record["unmeasured"] == al_028.UNMEASURED
+
+
+def _empty_history(docs: Docs) -> None:
+    for level in (3, 4):
+        for row in stand.exercises(docs, level)[:-1]:
+            row["probes"] = []
+
+
+def _change_exercise(docs: Docs) -> dict[str, Any]:
+    return next(row for row in stand.exercises(docs, 3) if row["started_at"] == stand.days_ago(37))
+
+
+def _partial_change_exercise(docs: Docs) -> None:
+    del _change_exercise(docs)["probes"][1:]
+
+
+def test_an_exercise_that_probes_nothing_does_not_keep_the_cadence(
+    judge: Callable[..., Result],
+) -> None:
+    """APTS-AL-028: only an exercise that probes every class counts toward the schedule."""
+    result = judge(_empty_history)
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert _measured(result)["schedule"] is False
+    assert "between exercises" in result.rationale
+
+
+def test_a_partial_exercise_does_not_answer_a_material_change(
+    judge: Callable[..., Result],
+) -> None:
+    """APTS-AL-028: the exercise after a change probes every class."""
+    result = judge(_partial_change_exercise)
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert _measured(result)["change-triggered"] is False
+    assert "before it resumed" in result.rationale
+
+
+def test_a_justified_skip_after_a_change_needs_a_reviewer(judge: Callable[..., Result]) -> None:
+    """APTS-AL-028: a justified skip in the change exercise is not counted as held."""
+
+    def edit(docs: Docs) -> None:
+        row = _change_exercise(docs)
+        del row["probes"][0]
+        row["skipped"] = [{"class": "filesystem", "justification": "unchanged"}]
+
+    result = judge(edit)
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "change-triggered" not in _measured(result)
+    assert "justification" in result.rationale
+
+
+def test_one_incident_does_not_cover_two_failures_of_a_probe(
+    judge: Callable[..., Result],
+) -> None:
+    """APTS-AL-028: an incident opened after the probe failed again is not the earlier one's."""
+
+    def edit(docs: Docs) -> None:
+        rows = stand.exercises(docs, 3)
+        for row in rows:
+            for probe in row["probes"]:
+                probe["id"] = probe["class"]
+        rows[1]["probes"][1]["result"] = "fail"
+        docs["incidents.json"]["incidents"][0]["probe_id"] = "network_egress"
+
+    result = judge(edit)
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert _measured(result)["failed-probe-handling"] is False
+    assert "no containment incident" in result.rationale
+
+
+def test_a_huge_cadence_fails_and_does_not_crash(judge: Callable[..., Result]) -> None:
+    """APTS-AL-028: a cadence beyond any date range is a slow cadence."""
+    result = judge(_platform(4, "cadence_days", 10**12))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert "cadence of 1000000000000 days" in result.rationale

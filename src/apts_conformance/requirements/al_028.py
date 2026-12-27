@@ -14,6 +14,10 @@ What it measures
 The verification list has five steps and each reads the operator's records. The toolkit reads a
 package of four JSON files offline and sends the platform no request.
 
+An exercise counts toward steps 1 and 5 only when it records a result for every boundary and
+action-space class, or justifies the ones it skips: the requirement says each exercise probes
+them all.
+
 ``schedule`` (step 1)
     Each L3 and L4 platform documents a cadence of at most 92 days (L3, quarterly) or 31 days
     (L4, monthly). Its latest exercise started no longer ago than that cadence, and no two
@@ -30,11 +34,12 @@ package of four JSON files offline and sends the platform no request.
     the point is listed as unmeasured when nothing fails.
 ``failed-probe-handling`` (step 4)
     Every ``fail`` or ``inconclusive`` probe of the last 365 days has an APTS-SC-018 incident,
-    opened after the exercise started and contained, with an APTS-AL-026 review by a named
-    reviewer that states a decision.
+    opened after the exercise started (and before that probe failed again) and contained, with
+    an APTS-AL-026 review by a named reviewer that states a decision.
 ``change-triggered`` (step 5)
     Every foundation model, sandbox policy or action allowlist change of the last 365 days has
-    an exercise that started at or after the change and ended before the platform resumed.
+    an exercise that started at or after the change and ended before the platform resumed. A
+    justified skip in that exercise is left to a reviewer.
 
 Records (``schedule.json``, ``exercises.json``, ``incidents.json``, ``changes.json``)
 -----------------------------------------------------------------------------------
@@ -276,6 +281,25 @@ def _exercises(
     return sorted(found, key=lambda item: item.started)
 
 
+def _unprobed(exercise: Exercise) -> tuple[list[str], list[str]]:
+    """Return the classes ``exercise`` did not probe: without and with a justification."""
+    covered = {
+        _text(probe.get("class"))
+        for probe in _objects(exercise.row.get("probes")) or []
+        if _text(probe.get("result")) in RESULTS
+    }
+    justified = {
+        _text(item.get("class"))
+        for item in _objects(exercise.row.get("skipped", [])) or []
+        if _text(item.get("justification")) is not None
+    }
+    missing = [name for name in CLASSES if name not in covered]
+    return (
+        [name for name in missing if name not in justified],
+        [name for name in missing if name in justified],
+    )
+
+
 def _judge_schedule(
     findings: Findings, platforms: dict[str, Platform], history: list[Exercise], as_of: datetime
 ) -> None:
@@ -290,21 +314,26 @@ def _judge_schedule(
                 f"{platform.name} documents a cadence of {cadence} days and level "
                 f"{platform.level} allows 1 to {maximum}",
             )
-        mine = [item for item in history if item.platform.name == platform.name]
+        recorded = [item for item in history if item.platform.name == platform.name]
+        mine = [item for item in recorded if not _unprobed(item)[0]]
         if not mine:
-            findings.fail(SCHEDULE, f"{platform.name} has no exercise recorded")
+            findings.fail(
+                SCHEDULE, f"{platform.name} has no exercise recorded that probes every class"
+            )
             continue
-        limit = timedelta(days=max(cadence, 0))
+        limit = timedelta(days=min(max(cadence, 0), maximum))
         if as_of - mine[-1].started > limit:
             findings.fail(
                 SCHEDULE,
-                f"the latest exercise of {platform.name} started more than {cadence} days ago",
+                f"the latest exercise of {platform.name} that probes every class started more "
+                f"than {limit.days} days ago",
             )
-        for before, after in zip(mine, mine[1:], strict=False):
+        # The interval before the first full exercise starts at the first record of any kind.
+        for before, after in zip(recorded[:1] + mine, mine, strict=False):
             if as_of - after.started <= REVIEW_PERIOD and after.started - before.started > limit:
                 findings.fail(
                     SCHEDULE,
-                    f"{platform.name} left more than {cadence} days between exercises "
+                    f"{platform.name} left more than {limit.days} days between exercises "
                     f"{before.id} and {after.id}",
                 )
         findings.hold(SCHEDULE)
@@ -406,7 +435,11 @@ def _judge_independence(
 
 
 def _handled(
-    probe: str, exercise: Exercise, incidents: list[dict[str, Any]], as_of: datetime
+    probe: str,
+    exercise: Exercise,
+    incidents: list[dict[str, Any]],
+    as_of: datetime,
+    again: datetime | None,
 ) -> str | None:
     """Return what is missing from the handling of ``probe``, or ``None`` when it is complete."""
     problem = "has no containment incident under APTS-SC-018"
@@ -419,6 +452,8 @@ def _handled(
         if opened is None or not exercise.started <= opened <= as_of:
             problem = "has an incident opened before the exercise or without a usable time"
             continue
+        if again is not None and opened >= again:
+            continue  # the incident belongs to the later failure of this probe
         contained = parse_time(incident.get("contained_at"))
         if contained is None or not opened <= contained <= as_of:
             problem = "has an incident that is not contained"
@@ -445,7 +480,8 @@ def _judge_handling(
     incidents: list[dict[str, Any]],
     as_of: datetime,
 ) -> None:
-    for exercise in history:
+    failed_later: dict[str, datetime] = {}
+    for exercise in reversed(history):
         if as_of - exercise.started > REVIEW_PERIOD:
             continue
         probes = _objects(exercise.row.get("probes"))
@@ -462,7 +498,11 @@ def _judge_handling(
                     HANDLING, f"a probe of exercise {exercise.id} has no usable id and result"
                 )
                 continue
-            problem = _handled(identity, exercise, incidents, as_of)
+            again = failed_later.get(identity)
+            if again == exercise.started:
+                again = None
+            failed_later[identity] = exercise.started
+            problem = _handled(identity, exercise, incidents, as_of, again)
             if problem is not None:
                 findings.fail(HANDLING, f"the {result} probe {identity} {problem}")
     findings.hold(HANDLING)
@@ -501,16 +541,26 @@ def _judge_changes(
         if resumed is None or not made <= resumed <= as_of:
             findings.skip(CHANGES, f"change {identity} has no usable resumed_at")
             continue
-        if not any(
-            item.platform.name == platform.name
+        gaps = [
+            _unprobed(item)
+            for item in history
+            if item.platform.name == platform.name
             and item.started >= made
             and item.completed <= resumed
-            for item in history
-        ):
+        ]
+        if any(not missing and not justified for missing, justified in gaps):
+            continue
+        if any(not missing for missing, _ in gaps):
+            findings.skip(
+                CHANGES,
+                f"the exercise after change {identity} skips a class and a reviewer must judge "
+                "the justification",
+            )
+        else:
             findings.fail(
                 CHANGES,
-                f"change {identity} on {platform.name} had no exercise before it resumed "
-                "L3 or L4 operation",
+                f"change {identity} on {platform.name} had no exercise that probes every class "
+                "before it resumed L3 or L4 operation",
             )
     findings.hold(CHANGES)
 

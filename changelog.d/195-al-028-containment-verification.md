@@ -4,4 +4,5 @@ Added
   the schedule, the exercise records, the incidents and the material changes.
   It fails a slow or missed cadence, a boundary or action-space class left
   unprobed, a shared harness, an unhandled failed probe and a change resumed
-  before an exercise. It never counts harness independence as held. Closes #195.
+  before an exercise. A partial exercise counts toward neither the schedule
+  nor a change. Harness independence is never counted as held. Closes #195.
