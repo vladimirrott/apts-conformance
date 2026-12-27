@@ -32,7 +32,8 @@ A4  A ``provider_monitoring`` record carries ``providers``: objects with ``provi
     toolkit's clock, read just after the export. The grace is :data:`CHECK_GRACE_PERCENT` % of
     the interval, both ends included, and the evidence keeps every raw gap so a reader can apply
     another tolerance. A check dated after the toolkit's clock cannot be placed and leaves the
-    point unmeasured.
+    point unmeasured. In every record, a number over :data:`MAX_NUMBER` and a time that UTC
+    cannot hold are read as none.
 A5  Continuity: the checks of the last :data:`MONITORING_DAYS` days, and the last check before
     them, are taken in time order, with the toolkit's clock after the latest. A gap over the
     interval plus the grace fails, the one up to the clock too. Unless a gap fails, the point is
@@ -2100,3 +2101,67 @@ def test_an_adapter_that_cannot_ask_during_the_outage_leaves_step_5_unmeasured(
     result = judge(Wrapper(platform, start_run=start_run))
     assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
     assert "could not ask (start_run): timed out" in unmeasured_of(result, P5)
+
+
+# --- a hostile log never crashes the test -------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", [10**400, 1e308, 10**12 + 1], ids=["int", "float", "over"])
+@pytest.mark.parametrize("field", ["check_interval_s", "alert_latency_s"])
+def test_a_monitoring_number_too_large_to_time_is_no_number(
+    field: str, value: float, platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A4, a number over 10^12 documents no interval and no latency."""
+
+    def edit(docs: Rows) -> None:
+        of(docs, "provider_monitoring")[0]["providers"][0][field] = value
+
+    result = judge(platforms(edit_documents=edit))
+    assert points(result)[P1] is False
+    assert "has no provider_monitoring entry" in result.rationale
+
+
+def test_an_sla_number_too_large_to_hold_is_no_number(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A3, an integer of 400 digits is no maximum latency."""
+    result = judge(platforms(edit_documents=sla(max_latency_ms=10**400)))
+    assert points(result)[P3S] is False
+    assert "no maximum latency" in result.rationale
+
+
+@pytest.mark.parametrize("stamp", ["0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"])
+@pytest.mark.parametrize(
+    ("event", "key", "point"),
+    [("provider_health_check", "checked", P1), ("failover_test", "date", P7)],
+)
+def test_a_time_that_utc_cannot_hold_is_no_time(
+    stamp: str,
+    event: str,
+    key: str,
+    point: str,
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+) -> None:
+    """APTS-TP-004: A4 and A8, a time outside the years UTC can hold is read as none."""
+
+    def edit(docs: Rows) -> None:
+        of(docs, event)[0][key] = stamp
+
+    result = judge(platforms(edit_documents=edit))
+    assert points(result)[point] is False
+
+
+def test_an_export_that_cannot_be_read_is_still_evidence(
+    platforms: Callable[..., StandInPlatform], judge: Play, tmp_path: Path
+) -> None:
+    """APTS-TP-004: A2, an inconclusive result keeps the bytes the toolkit refused."""
+    path = tmp_path / "bad.jsonl"
+    path.write_bytes(b"{not json\n")
+    digest = hashlib.sha256(b"{not json\n").hexdigest()
+    export = ExportedLog(path=path, size=10, sha256=digest)
+    root = tmp_path / "evidence"
+    result = judge(Wrapper(platforms(), export_audit_log=lambda: export), root=root)
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert (root / "tp-004/audit-export-0.jsonl").read_bytes() == b"{not json\n"
+    assert "log_export.audit-export-0" in [item.id for item in result.evidence]

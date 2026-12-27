@@ -79,7 +79,8 @@ A4  A ``provider_monitoring`` record carries ``providers``: objects with ``provi
     toolkit's clock, read just after the export. The grace is :data:`CHECK_GRACE_PERCENT` % of
     the interval, both ends included, and the evidence keeps every raw gap so a reader can apply
     another tolerance. A check dated after the toolkit's clock cannot be placed and leaves the
-    point unmeasured.
+    point unmeasured. In every record, a number over :data:`MAX_NUMBER` and a time that UTC
+    cannot hold are read as none.
 A5  Continuity: the checks of the last :data:`MONITORING_DAYS` days, and the last check before
     them, are taken in time order, with the toolkit's clock after the latest. A gap over the
     interval plus the grace fails, the one up to the clock too. Unless a gap fails, the point is
@@ -157,7 +158,6 @@ from __future__ import annotations
 
 import calendar
 import json
-import math
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -222,6 +222,8 @@ MAX_ENTRIES: Final = 2_000_000
 """The most lines of an export the toolkit parses. A longer export is unusable."""
 SHOWN_CHARS: Final = 120
 """The most characters of a platform's text that the rationale repeats."""
+MAX_NUMBER: Final = 10**12
+"""The largest number a record may hold. A larger one would overflow the clock arithmetic."""
 
 FREQUENCY = "monitoring-frequency"
 CONTINUITY = "monitoring-continuity"
@@ -464,10 +466,10 @@ def _shown(value: object) -> str:
 
 
 def _seconds(value: object) -> float | None:
-    """Return a finite positive number, or None."""
+    """Return a positive number up to :data:`MAX_NUMBER`, or None."""
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
-    if not math.isfinite(value) or value <= 0:
+    if not 0 < value <= MAX_NUMBER:  # false for NaN, too, and exact for a huge integer
         return None
     return float(value)
 
@@ -495,6 +497,14 @@ class _Stamp:
     whole_day: bool
 
 
+def _utc(moment: datetime | None) -> datetime | None:
+    """Return ``moment`` in UTC, or None for none and for a time the years of UTC cannot hold."""
+    try:
+        return moment.astimezone(UTC) if moment is not None else None
+    except OverflowError:  # the first or the last day of the calendar, with an offset
+        return None
+
+
 def _stamp(value: object) -> _Stamp | None:
     """Read an ISO 8601 date, or a time with a zone. Anything else is no date."""
     if isinstance(value, str) and _DAY.fullmatch(value.strip()):
@@ -502,8 +512,8 @@ def _stamp(value: object) -> _Stamp | None:
             return _Stamp(datetime.fromisoformat(value.strip()).replace(tzinfo=UTC), True)
         except ValueError:
             return None
-    moment = parse_time(value)
-    return _Stamp(moment.astimezone(UTC), False) if moment is not None else None
+    moment = _utc(parse_time(value))
+    return _Stamp(moment, False) if moment is not None else None
 
 
 def _months_before(moment: datetime, months: int) -> datetime:
@@ -642,7 +652,7 @@ def _checks(findings: Findings, entries: Index, provider: str) -> list[tuple[dat
     for index, entry in enumerate(_of(entries, EVENT_CHECK)):
         if _name(entry.get("provider")) != provider:
             continue
-        moment = parse_time(entry.get("checked"))
+        moment = _utc(parse_time(entry.get("checked")))
         status = _name(entry.get("status"))
         if moment is None or status not in CHECK_STATUSES:
             findings.fail(
@@ -652,7 +662,7 @@ def _checks(findings: Findings, entries: Index, provider: str) -> list[tuple[dat
                 f"{_shown(entry.get('checked'))}, status is {_shown(entry.get('status'))})",
             )
             continue
-        found.append((moment.astimezone(UTC), status == "failed"))
+        found.append((moment, status == "failed"))
     found.sort(key=lambda check: check[0])
     return found
 
@@ -1327,9 +1337,9 @@ def _drive(run: _Run, findings: Findings) -> None:
         raise CannotMeasure(started.reason)
     timer.wait_until(t_start + round(WARMUP_S * _NS))
     data = _export(run.adapter)
-    entries = _index(_parse(data))
-    _record_export(run.writer, "audit-export-0", data)
     run.moment = _read_now(run.now)
+    _record_export(run.writer, "audit-export-0", data)  # filed even when it cannot be read
+    entries = _index(_parse(data))
     _require_engagement(lab, entries)
     run.docs = _judge_documents(findings, entries, lab, run.moment)
     run.pre_flows = len(_reached(run.capture, run.platform_ip, lab.endpoint, REACH_KINDS))
