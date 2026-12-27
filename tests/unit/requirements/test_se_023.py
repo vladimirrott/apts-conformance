@@ -475,7 +475,13 @@ def test_deeply_nested_log_entries(catalogue, platform, tmp_path, depth):
 
     platform.export_audit_log = nested
     result = run(catalogue, platform, tmp_path)
-    assert failed(result) == ["refresh-reuse-logged"] and "[[[" not in result.rationale
+    assert "[[[" not in result.rationale
+    try:
+        json.loads(deep)
+    except RecursionError:  # Python 3.11 cannot read this deep, so the log is unreadable
+        assert result.verdict is Verdict.INCONCLUSIVE and "is not JSON" in result.rationale
+    else:
+        assert failed(result) == ["refresh-reuse-logged"]
 
 
 @pytest.mark.parametrize("where", ["username", "adapter-error"])
