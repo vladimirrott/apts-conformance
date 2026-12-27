@@ -648,3 +648,28 @@ def test_se_017_engagement_id_uses_16_bytes() -> None:
 
     assert len(engagement_id) == 32
     assert all(character in "0123456789abcdef" for character in engagement_id)
+
+
+def raw_export(platform: StandInPlatform, data: bytes) -> Wrapper:
+    """Answer the export with ``data``, byte for byte, after the cycles have run."""
+
+    def export() -> ExportedLog:
+        path = platform.directory / "raw.jsonl"
+        path.write_bytes(data)
+        return ExportedLog(path, len(data), hashlib.sha256(data).hexdigest())
+
+    return Wrapper(platform, export_audit_log=export)
+
+
+def test_se_017_an_unreadable_export_is_kept_as_evidence(
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "evidence"
+    result = judge(raw_export(platforms(), b'{"event":\n'), root=root)
+
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "log_export.audit-export" in result.evidence.ids
+    assert evidence_text(result, root, "log_export.audit-export") == '{"event":\n'
+    assert "log_export" in result.instruments

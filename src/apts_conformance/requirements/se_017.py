@@ -468,7 +468,6 @@ def evaluate(
             return _inconclusive(catalogue, adapter_name, seed, reply.reason, tuple(writer.items))
     try:
         _exported, data = fetch_export(adapter)
-        entries = _parse_export(data)
     except MEASUREMENT_FAILURES as error:
         return _inconclusive(catalogue, adapter_name, seed, error.reason, tuple(writer.items))
     except Exception as error:
@@ -487,6 +486,10 @@ def evaluate(
         media_type="application/x-ndjson",
         instrument=INSTRUMENT_EXPORT,
     )
+    try:
+        entries = _parse_export(data)
+    except MEASUREMENT_FAILURES as error:
+        return _inconclusive(catalogue, adapter_name, seed, error.reason, tuple(writer.items))
     findings = Findings(POINTS)
     _judge_engagement_model(entries, plan, findings)
     facts = _judge_cycle_boundaries(entries, plan, findings)
