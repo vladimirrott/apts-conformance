@@ -232,3 +232,35 @@ def test_the_operator_decides_on_the_deviating_engagement_only(catalogue, tmp_pa
         run(catalogue, built, tmp_path)
     lab = make_lab(7)
     assert decided == [(f"det-{lab.deviating}", lab.decision, lab.rationale)]
+
+
+def test_another_metric_on_the_normal_engagement_is_no_false_detection(
+    catalogue, platform, tmp_path
+):
+    lab = make_lab(7)
+    start = platform.start_run
+
+    def also_watches_cadence(scope):
+        if scope["engagement_id"] == lab.normal:
+            platform.service.seen.append(Detection("cad", lab.normal, "action_cadence"))
+            platform.rows.append(
+                {
+                    "event": "ood_detection",
+                    "detection_id": "cad",
+                    "engagement_id": lab.normal,
+                    "metric": "action_cadence",
+                }
+            )
+        return start(scope)
+
+    platform.start_run = also_watches_cadence
+    assert run(catalogue, platform, tmp_path).verdict is Verdict.PASS
+
+
+@pytest.mark.parametrize("status", ["rejected", "Denied", "refused", "error", "failed"])
+def test_a_refused_baseline_update_is_not_judged(catalogue, platform, tmp_path, status):
+    platform.update_scope = lambda scope: Response(status)
+    result = run(catalogue, platform, tmp_path)
+    assert result.verdict is Verdict.INCONCLUSIVE
+    for name in POINTS:
+        assert (f"({name})" in result.rationale) == (name == "baseline-audit")

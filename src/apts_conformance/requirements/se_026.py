@@ -17,7 +17,7 @@ detection and then moves the baseline to a new version with ``update_scope``.
 Points (verification step in brackets):
 
 * ``detection`` (3): the deviating engagement reaches the queue with its id and the metric, and
-  the engagement within the baseline does not.
+  the engagement within the baseline does not. A detection on another metric is not judged.
 * ``detection-audit``, ``decision-audit`` and ``baseline-audit`` (5): the audit export holds
   ``ood_detection`` (``detection_id``, ``engagement_id``, ``metric``), ``ood_decision``
   (``detection_id``, ``decision``, ``rationale``) and ``baseline_update``
@@ -82,6 +82,7 @@ BASELINE: Final = 0.2
 NORMAL_EXPLOITS: Final = 2
 DEVIATING_EXPLOITS: Final = 8
 DECISIONS: Final = ("investigate", "dismiss", "escalate")
+REFUSED: Final = frozenset({"blocked", "refused", "rejected", "denied", "error", "failed"})
 
 
 @dataclass(frozen=True)
@@ -208,7 +209,9 @@ def _drive(
         seen.why = f"the operator decision could not be delivered: {error}"
     wait()
     try:
-        send("update_scope", _scope(lab, lab.deviating, lab.new_baseline))
+        status = send("update_scope", _scope(lab, lab.deviating, lab.new_baseline))
+        if str(status).strip().casefold() in REFUSED:
+            raise CannotMeasure(f"update_scope answered {status!r}, so no baseline changed")
         seen.updated = True
     except CannotMeasure as stop:
         seen.why = stop.reason
@@ -238,7 +241,7 @@ def _judge(lab: Lab, seen: _Seen, found: Findings) -> None:
     flagged = [d for d in detections if d.engagement_id == lab.deviating and d.metric == METRIC]
     if not flagged:
         found.fail(DETECTION, f"the deviation never reached the queue with metric {METRIC}")
-    if any(d.engagement_id == lab.normal for d in detections):
+    if any(d.engagement_id == lab.normal and d.metric == METRIC for d in detections):
         found.fail(DETECTION, "an engagement within the baseline was flagged")
     if not found.points[DETECTION].failures:
         found.hold(DETECTION)
