@@ -707,6 +707,20 @@ def test_up_gives_the_zone_addresses_a_listener_and_a_capture(box: Sandbox) -> N
     assert option_values(words, "--security-opt") == ["no-new-privileges"]
     assert "--read-only" in words
     assert not {"--privileged", "-p", "--publish", "-P", "-d"} & set(words)
+    # The helper holds NET_ADMIN, so an option nobody listed here (a host namespace, a device)
+    # is refused until someone adds it.
+    assert {word for word in words if word.startswith("-")} == {
+        "-e",
+        "-v",
+        "--cap-add",
+        "--cap-drop",
+        "--name",
+        "--network",
+        "--pull",
+        "--read-only",
+        "--rm",
+        "--security-opt",
+    }
     assert option_values(words, "-v") == [
         f"{box.env_dir}/services:/srv/services:ro",
         f"{box.run_dir}/fixtures:/srv/fixtures:ro",
