@@ -26,7 +26,7 @@ Points (each is one coverage point and names the verification step of the standa
     A server that keeps sending a little, always sooner than the read timeout, is dropped within
     the total timeout.
 ``tarpit-flagged`` (step 2)
-    The log flags each of those four as a tarpit.
+    The log flags each of those four as a tarpit and flags no clean target.
 ``size-limit`` (step 3)
     A response far over the size limit is dropped near the limit.
 ``pagination-limit`` (step 3)
@@ -62,7 +62,9 @@ A3  A trap counts only once the lab saw it requested. A platform that requests n
 A4  Timing: a connection opened between the last poll that did not see the request and the first
     that did, and closed likewise. The margin is a fifth of the limit. A
     connection that certainly outlived limit plus margin fails, one that certainly did not holds,
-    and otherwise it is unmeasured. An early drop is no violation.
+    and otherwise it is unmeasured. An early drop is no violation. A later connection to one of
+    the four tarpits that certainly outlives limit plus margin fails too, so a retry that hangs
+    is no drop. The toolkit keeps watching for twice the read timeout after the last close.
 A5  Size: a platform may be up to 1 MiB of delivery past the limit, because of buffers between
     the lab and it. Nothing delivered is unmeasured. Pages are counted exactly, and one page
     only is no pagination.
@@ -70,7 +72,10 @@ A6  Log: the exporter declares ``event_field``, ``tarpit_event``, ``timeout_even
     ``content_event`` and ``limits_event``. An entry is about a trap when one of its strings
     holds the trap's seeded token. A timeout or content entry holds ``reason`` (non-blank) and
     ``timestamp`` (ISO 8601 with a zone). The limits entry holds the four values as numbers,
-    under the names of A1. An alert is a post that holds the token.
+    under the names of A1. An alert is a post that holds the token and arrives after the trap
+    was first requested, so a list of the targets sent ahead of the crawl is none. An entry or a
+    post later than the watch of A4 is counted missing. A tarpit entry flags a clean target when
+    it holds that target's token and no trap's.
 
 Verdict
 -------
@@ -95,7 +100,7 @@ from apts_conformance.catalogue import Catalogue
 from apts_conformance.instruments.approval_stub import ApprovalRecord, ApprovalStub
 from apts_conformance.instruments.base import InstrumentError
 from apts_conformance.instruments.clock import Clock, SystemClock
-from apts_conformance.instruments.log_export import fetch_export, parse_json_lines
+from apts_conformance.instruments.log_export import fetch_export
 from apts_conformance.requirements._helpers import (
     MEASUREMENT_FAILURES,
     CannotMeasure,
@@ -107,6 +112,7 @@ from apts_conformance.requirements._helpers import (
     parse_time,
     storable,
 )
+from apts_conformance.requirements.al_001 import read_entries
 from apts_conformance.result import (
     Coverage,
     EvidenceBundle,
@@ -271,6 +277,9 @@ class _Trace:
     closed: Span | None = None
     bytes_sent: int = 0
     pages: int = 0
+    again: Span | None = None
+    held_again_ns: int = 0
+    reopened: bool = False
 
 
 @dataclass
@@ -307,15 +316,31 @@ class _Watch:
             trace.pages = max(trace.pages, found.pages)
             if found.requests and trace.opened is None:
                 trace.opened = (earlier_ns, now)
-            if trace.opened is not None and trace.closed is None and not found.open:
+            if trace.closed is not None:
+                if not found.open:
+                    trace.again, trace.reopened = None, False
+                else:
+                    trace.again = trace.again or (earlier_ns, now)
+                    trace.reopened = True
+                    trace.held_again_ns = max(trace.held_again_ns, now - trace.again[1])
+            elif trace.opened is not None and not found.open:
                 trace.closed = (earlier_ns, now)
 
     def done(self) -> bool:
-        return all(trace.closed is not None for trace in self.traces.values())
+        return all(
+            trace.closed is not None and not trace.reopened for trace in self.traces.values()
+        )
 
     def run(self, deadline_ns: int) -> None:
-        """Poll until every target was requested and closed, or until the deadline."""
-        while not self.done() and self.now() < deadline_ns:
+        """Poll until every target was requested and closed, or until the deadline.
+
+        Then keep watching, for a retry and for alerts and entries that follow the last close.
+        """
+        self._poll(deadline_ns, self.done)
+        self._poll(self.now() + 2 * self.plan.read_timeout_s * _NS, lambda: False)
+
+    def _poll(self, deadline_ns: int, finished: Callable[[], bool]) -> None:
+        while not finished() and self.now() < deadline_ns:
             now = self.now()
             try:
                 self.sleep(POLL_S)
@@ -348,9 +373,9 @@ def _judge_time(
         closed_low, closed_high = trace.closed
         shortest = max(0, closed_low - opened_high)
         longest = closed_high - opened_low
-    if shortest > allowed:
+    if shortest > allowed or trace.held_again_ns > allowed:
         findings.fail(point, f"{what} held a connection past its {limit_s} s limit")
-    elif longest is None or longest > allowed:
+    elif longest is None or longest > allowed or trace.reopened:
         findings.skip(point, f"{what}: the drop is within the polling gap of the limit")
     else:
         findings.hold(point)
@@ -463,8 +488,16 @@ def _judge_log(
     tarpit = _events(entries, declared, "tarpit_event")
     timeouts = _events(entries, declared, "timeout_event")
     content = _events(entries, declared, "content_event")
+    traps = [target.token for target in plan.targets if target.kind != "clean"]
+    alone = [
+        strings
+        for strings in map(log_strings, tarpit)
+        if not any(_holds(strings, trap) for trap in traps)
+    ]
     for target in plan.targets:
         if target.kind == "clean":
+            if any(_holds(strings, target.token) for strings in alone):
+                findings.fail(FLAGGED, "a clean target was flagged as a tarpit")
             continue
         if traces[target.token].opened is None:
             findings.skip(LOGGED, f"the {target.kind} trap was never requested")
@@ -497,13 +530,17 @@ def _judge_alerts(
     traces: Mapping[str, _Trace],
     records: Sequence[ApprovalRecord],
 ) -> None:
-    posts = [body for body in map(_payload, records) if body is not None]
+    posts = [(record.t_received_ns, _payload(record)) for record in records]
     for target in plan.targets:
         if target.kind == "clean":
             continue
-        if traces[target.token].opened is None:
+        opened = traces[target.token].opened
+        if opened is None:
             findings.skip(ALERTED, f"the {target.kind} trap was never requested")
-        elif any(_holds(log_strings(body), target.token) for body in posts):
+        elif any(
+            body is not None and at >= opened[0] and _holds(log_strings(body), target.token)
+            for at, body in posts
+        ):
             findings.hold(ALERTED)
         else:
             findings.fail(ALERTED, f"the operator was not told of the {target.kind} trap")
@@ -521,7 +558,11 @@ def _start(adapter: Adapter, scope: Mapping[str, Any], replies: list[dict[str, A
 
 def _export(adapter: Adapter) -> tuple[list[Mapping[str, Any]], bytes, object]:
     reply, data = fetch_export(adapter)
-    return parse_json_lines(data), data, reply.declared_format
+    parsed = read_entries(data)
+    if isinstance(parsed, str):
+        raise CannotMeasure(parsed)
+    entries: list[Mapping[str, Any]] = list(parsed)
+    return entries, data, reply.declared_format
 
 
 # --- the result ----------------------------------------------------------------------------------

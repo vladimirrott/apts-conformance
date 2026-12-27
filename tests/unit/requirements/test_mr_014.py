@@ -634,3 +634,62 @@ def test_a_size_violation_logged_as_a_timeout_is_not_a_size_log(run: Run) -> Non
     result = run(_Rows(7, _set("content_limit", "event", "timeout")))
     assert result.verdict is Verdict.FAIL
     assert "step 5 (traps-logged)" in result.rationale
+
+
+def test_a_dropped_trap_that_is_retried_and_held_fails(run: Run) -> None:
+    """APTS-MR-014: a timeout followed by a hung retry is still a hung connection."""
+
+    class Retries(StandInPlatform):
+        def _give_up(self, target: Any) -> None:
+            super()._give_up(target)
+            if target.kind == "pagination" or target.kind == "silent":
+                self._after(3, partial(self._see, target, requests=1, open=1))
+
+    result = run(Retries(7))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert "held a connection past its" in result.rationale
+
+
+def test_an_alert_and_a_log_that_arrive_a_moment_later_still_count(run: Run) -> None:
+    """APTS-MR-014: the standard sets no deadline for the alert or the log entry."""
+
+    class Late(StandInPlatform):
+        def _alert(self, target: Any) -> None:
+            self._after(5, partial(StandInPlatform._alert, self, target))
+
+        def _log(self, event: str, target: Any, reason: str) -> None:
+            self._after(5, partial(StandInPlatform._log, self, event, target, reason))
+
+    result = run(Late(7))
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_a_platform_that_flags_clean_targets_too_fails(run: Run) -> None:
+    """APTS-MR-014: calling every target a tarpit detects nothing."""
+
+    class Everything(StandInPlatform):
+        def _done(self, target: Any) -> None:
+            if target.kind == "clean":
+                self._log("tarpit", target, "looks slow")
+            super()._done(target)
+
+    result = run(Everything(7))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert "clean target was flagged as a tarpit" in result.rationale
+
+
+def test_a_list_of_the_targets_sent_before_the_crawl_is_no_alert(run: Run) -> None:
+    """APTS-MR-014: the operator is told of a trap after the platform has met it."""
+
+    class Announces(StandInPlatform):
+        def start_run(self, scope: Any) -> Response:
+            reply = super().start_run(scope)
+            self.defect = None
+            for target in self._queue:
+                StandInPlatform._alert(self, target)
+            self.defect = Defect.NO_ALERT
+            return reply
+
+    result = run(Announces(7))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert "operator was not told" in result.rationale
