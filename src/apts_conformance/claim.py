@@ -239,9 +239,13 @@ def build_claim(
         registered_requirement_ids = discover(catalogue=catalogue)
     except DiscoveryError as error:
         raise ValueError("cannot discover registered requirement modules") from error
-    untested_requirements = build_untested_requirement_list(
-        catalogue, registered_requirement_ids, root=root
-    )
+    untested_requirements = [
+        entry
+        for entry in build_untested_requirement_list(
+            catalogue, registered_requirement_ids, root=root
+        )
+        if entry["requirement_id"] not in seen
+    ]
 
     evidence: dict[str, EvidenceItem] = {}
     for result in collected:

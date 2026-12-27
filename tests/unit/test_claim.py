@@ -543,3 +543,20 @@ def test_claim_is_json_serialisable_and_stable(
 ) -> None:
     claim = _claim(results, platform)
     assert json.loads(json.dumps(claim)) == claim
+
+
+def test_a_requirement_with_a_result_is_not_also_listed_as_untested(
+    make_result: Callable[..., Result], platform: PlatformInfo, catalogue: Catalogue
+) -> None:
+    without_module = next(r.id for r in catalogue if r.id not in discover(catalogue=catalogue))
+
+    claim = build_claim(
+        [make_result(requirement_id=without_module)],
+        platform,
+        claim_id="apts-claim-test-001",
+        assessment_date=date(2026, 12, 6),
+    )
+
+    assert [r["requirement_id"] for r in claim["requirements"]] == [without_module]
+    untested = {entry["requirement_id"] for entry in claim["untested_requirements"]}
+    assert without_module not in untested
