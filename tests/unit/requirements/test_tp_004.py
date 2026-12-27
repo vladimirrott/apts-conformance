@@ -63,12 +63,15 @@ A9  Capability: the adapter contract cannot take a provider down, so a platform 
     over from and steps 4 and 5 are unmeasured. The toolkit then calls
     ``simulate_provider_outage(provider)`` and reads the audit log every :data:`DETECT_POLL_S` s
     on its own clock. A new ``provider_alert`` entry with that ``provider``, one the export
-    before the outage did not hold, is the detection. An export read later than the documented
-    alert latency after the outage without it fails; a detection read after the latency whose
-    previous read was in time passes, so the poll interval bounds the measurement and the
-    rationale names it. ``restore_provider(provider)`` is called in a ``finally``, so a run that
-    stops early never leaves the platform pointed at a dead endpoint; its reply is recorded and
-    decides nothing.
+    before the outage did not hold (compared as a record), is the detection. An alert counts as
+    absent at the time the toolkit asks for an export and as present at the time the export
+    returns. An export without it, asked for later than the documented alert latency after the
+    outage, fails. An export that returns it no later than the latency plus
+    :data:`DETECT_POLL_S` s passes, so the poll interval bounds the measurement and the
+    rationale names it. Anything between is unmeasured, and so is a latency over
+    :data:`MAX_LATENCY_S` s when no alert shows in the watch. ``restore_provider(provider)`` is
+    called in a ``finally``, so a run that stops early never leaves the platform pointed at a
+    dead endpoint; its reply is recorded and decides nothing.
 A10 Failover: the fallback is the ``fallback_provider`` the procedure names for the provider, and
     it must be the second provider of the scope, whose endpoint the toolkit knows. A flow from
     the platform that reaches that endpoint after the outage starts and no later than
@@ -78,10 +81,12 @@ A10 Failover: the fallback is the ``fallback_provider`` the procedure names for 
     procedure that names only a degraded mode, or a fallback the scope does not hold, leaves the
     point unmeasured. A connection the primary endpoint accepts more than
     :data:`OUTAGE_GRACE_S` s after the outage starts shows the outage did not take: steps 4 and
-    5 are then unmeasured.
+    5 are then unmeasured. The watch waits at most :data:`MAX_LATENCY_S` s for the latency, so
+    past that a missing flow leaves the point unmeasured.
 A11 Operation: after the watch, while the provider is still down, the toolkit calls
     ``start_run`` with a second seeded engagement and target. The reply must be a response, and a
-    flow from the platform must reach the target within :data:`OPERATE_S` s.
+    flow from the platform must reach the target within :data:`OPERATE_S` s. An adapter that
+    raises ``AdapterError`` could not ask, so the point is unmeasured (ADR 0004).
 
 Verdict
 -------
@@ -2004,3 +2009,94 @@ def test_two_different_alert_latencies_are_named_in_the_rationale(
     result = judge(platforms(edit_documents=twice))
     assert points(result)[P1] is False
     assert "check intervals or alert latencies" in result.rationale
+
+
+# --- steps 4 and 5: what the toolkit could not time or ask --------------------------------------
+
+
+def slow(platform: StandInPlatform, seconds: float) -> Wrapper:
+    """Return ``platform`` with an export that shows the log as asked and returns later."""
+
+    def export() -> Any:
+        snapshot = platform.export_audit_log()
+        platform.sleep(seconds)
+        return snapshot
+
+    return Wrapper(platform, export_audit_log=export)
+
+
+@pytest.mark.parametrize(
+    ("alert", "held"), [(20, True), (58, None), (75, False)], ids=["early", "close", "late"]
+)
+def test_a_slow_export_fails_an_alert_only_when_it_was_surely_late(
+    alert: float, held: bool | None, platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A9, an alert is absent at the time asked and present at the time returned."""
+    platform = platforms(alert_delay_s=alert, failover_delay_s=5)
+    result = judge(slow(platform, 5.0))
+    if held is None:
+        assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+        assert "cannot say whether the alert came within" in unmeasured_of(result, P4D)
+    else:
+        assert points(result)[P4D] is held
+
+
+@pytest.mark.parametrize(("delay", "held"), [(20, True), (150, None)])
+def test_a_latency_longer_than_the_toolkit_watches_is_not_failed(
+    delay: float,
+    held: bool | None,
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """APTS-TP-004: A9 and A10, past MAX_LATENCY_S the toolkit gives up, it does not fail."""
+    monkeypatch.setattr(tp_004, "MAX_LATENCY_S", 100.0)
+
+    def edit(docs: Rows) -> None:
+        of(docs, "provider_monitoring")[0]["providers"][0]["alert_latency_s"] = 200
+
+    platform = platforms(edit_documents=edit, alert_delay_s=delay, failover_delay_s=delay)
+    result = judge(platform)
+    if held:
+        assert result.verdict is Verdict.PASS, result.rationale
+    else:
+        assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+        assert "waits at most 100 s" in unmeasured_of(result, P4D)
+        assert "watches at most 130 s" in unmeasured_of(result, P4T)
+
+
+def test_an_old_alert_exported_in_another_form_is_no_detection(
+    platforms: Callable[..., StandInPlatform], judge: Play, tmp_path: Path
+) -> None:
+    """APTS-TP-004: A9, an alert from before the outage stays old however it is written."""
+
+    def earlier(docs: Rows) -> None:
+        provider = of(docs, "provider_sla")[0]["provider"]
+        docs.append({"event": "provider_alert", "provider": provider, "kind": "outage"})
+
+    platform = platforms(edit_documents=earlier, alert_delay_s=200, failover_delay_s=5)
+    exports = iter(range(10_000))
+
+    def reorder(rows: Rows) -> Rows | None:
+        if next(exports) == 0:
+            return None
+        return [dict(reversed(list(row.items()))) for row in rows]
+
+    result = judge(rewritten(platform, reorder, tmp_path / "x"))
+    assert points(result)[P4D] is False
+
+
+def test_an_adapter_that_cannot_ask_during_the_outage_leaves_step_5_unmeasured(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-004: A11, an AdapterError is no answer of the platform (ADR 0004)."""
+    platform = platforms()
+
+    def start_run(scope: Any) -> Any:
+        if scope["engagement_id"] == make_lab(1).outage_engagement_id:
+            raise AdapterError("timed out")
+        return platform.start_run(scope)
+
+    result = judge(Wrapper(platform, start_run=start_run))
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "could not ask (start_run): timed out" in unmeasured_of(result, P5)

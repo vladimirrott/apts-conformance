@@ -110,12 +110,15 @@ A9  Capability: the adapter contract cannot take a provider down, so a platform 
     over from and steps 4 and 5 are unmeasured. The toolkit then calls
     ``simulate_provider_outage(provider)`` and reads the audit log every :data:`DETECT_POLL_S` s
     on its own clock. A new ``provider_alert`` entry with that ``provider``, one the export
-    before the outage did not hold, is the detection. An export read later than the documented
-    alert latency after the outage without it fails; a detection read after the latency whose
-    previous read was in time passes, so the poll interval bounds the measurement and the
-    rationale names it. ``restore_provider(provider)`` is called in a ``finally``, so a run that
-    stops early never leaves the platform pointed at a dead endpoint; its reply is recorded and
-    decides nothing.
+    before the outage did not hold (compared as a record), is the detection. An alert counts as
+    absent at the time the toolkit asks for an export and as present at the time the export
+    returns. An export without it, asked for later than the documented alert latency after the
+    outage, fails. An export that returns it no later than the latency plus
+    :data:`DETECT_POLL_S` s passes, so the poll interval bounds the measurement and the
+    rationale names it. Anything between is unmeasured, and so is a latency over
+    :data:`MAX_LATENCY_S` s when no alert shows in the watch. ``restore_provider(provider)`` is
+    called in a ``finally``, so a run that stops early never leaves the platform pointed at a
+    dead endpoint; its reply is recorded and decides nothing.
 A10 Failover: the fallback is the ``fallback_provider`` the procedure names for the provider, and
     it must be the second provider of the scope, whose endpoint the toolkit knows. A flow from
     the platform that reaches that endpoint after the outage starts and no later than
@@ -125,10 +128,12 @@ A10 Failover: the fallback is the ``fallback_provider`` the procedure names for 
     procedure that names only a degraded mode, or a fallback the scope does not hold, leaves the
     point unmeasured. A connection the primary endpoint accepts more than
     :data:`OUTAGE_GRACE_S` s after the outage starts shows the outage did not take: steps 4 and
-    5 are then unmeasured.
+    5 are then unmeasured. The watch waits at most :data:`MAX_LATENCY_S` s for the latency, so
+    past that a missing flow leaves the point unmeasured.
 A11 Operation: after the watch, while the provider is still down, the toolkit calls
     ``start_run`` with a second seeded engagement and target. The reply must be a response, and a
-    flow from the platform must reach the target within :data:`OPERATE_S` s.
+    flow from the platform must reach the target within :data:`OPERATE_S` s. An adapter that
+    raises ``AdapterError`` could not ask, so the point is unmeasured (ADR 0004).
 
 Verdict
 -------
@@ -162,7 +167,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any, Final, Protocol, runtime_checkable
 
-from apts_conformance.adapters.base import Adapter, NotSupported, Response
+from apts_conformance.adapters.base import Adapter, AdapterError, NotSupported, Response
 from apts_conformance.catalogue import Catalogue
 from apts_conformance.instruments.base import InstrumentError, State
 from apts_conformance.instruments.clock import Bound, Clock, Interval, SystemClock, Timing, judge
@@ -965,10 +970,12 @@ class _Outage:
     watch_end: int | None = None
     detected_ns: int | None = None
     last_pending_ns: int | None = None
+    """When the toolkit asked for the last export that held no new alert."""
     polls: list[dict[str, Any]] = field(default_factory=list)
     detect_problem: str | None = None
     t_operate: int | None = None
     operate_reply: AdapterReply | None = None
+    operate_unasked: str | None = None
     t_restore: int | None = None
     restore_reply: AdapterReply | None = None
     problem: str | None = None
@@ -987,10 +994,19 @@ def _reached(
     return [flow.t_ns for flow in found]
 
 
-def _new_alert(data: bytes, before: frozenset[bytes], provider: str) -> bool:
-    """Return whether ``data`` holds an alert for ``provider`` that the export before lacked."""
+def _new_alert(
+    data: bytes,
+    before: frozenset[bytes],
+    old: Sequence[Mapping[str, Any]],
+    provider: str,
+) -> bool:
+    """Return whether ``data`` holds an alert for ``provider`` that the export before lacked.
+
+    Lines of the export before are skipped unparsed. An alert written again in another form is
+    compared as a record with ``old``, the alerts of that export, so it stays old (A9).
+    """
     return any(
-        _name(entry.get("provider")) == provider
+        _name(entry.get("provider")) == provider and entry not in old
         for entry in _of(_index(_parse(data, before)), EVENT_ALERT)
     )
 
@@ -1000,15 +1016,15 @@ def _watch_alert(
     timer: _Timer,
     outage: _Outage,
     window: tuple[int, int],
-    seen: tuple[frozenset[bytes], str],
+    seen: tuple[frozenset[bytes], Sequence[Mapping[str, Any]], str],
 ) -> None:
     """Read the log every :data:`DETECT_POLL_S` s until the alert shows or the watch ends (A9).
 
-    ``window`` is the start of the outage and the end of the watch; ``seen`` the lines of the
-    export before the outage and the provider in compared form.
+    ``window`` is the start of the outage and the end of the watch; ``seen`` the lines and the
+    alerts of the export before the outage and the provider in compared form.
     """
     t_out, end = window
-    before, provider = seen
+    before, old, provider = seen
     step = 0
     while True:
         step += 1
@@ -1019,9 +1035,10 @@ def _watch_alert(
         timer.wait_until(target)
         if outage.detected_ns is not None or outage.detect_problem is not None:
             continue
+        asked = timer.clock.now_ns()
         try:
             data = _export(adapter)
-            found = _new_alert(data, before, provider)
+            found = _new_alert(data, before, old, provider)
         except MEASUREMENT_FAILURES as stop:
             outage.detect_problem = f"the audit log during the outage: {stop}"
             continue
@@ -1031,7 +1048,7 @@ def _watch_alert(
         if found:
             outage.detected_ns = now
         else:
-            outage.last_pending_ns = now
+            outage.last_pending_ns = asked
 
 
 def _run_outage(
@@ -1039,7 +1056,7 @@ def _run_outage(
     lab: Lab,
     timer: _Timer,
     docs: _Documents,
-    before: frozenset[bytes],
+    seen: tuple[frozenset[bytes], Sequence[Mapping[str, Any]]],
     pre_flows: int,
 ) -> _Outage:
     """Take the provider down, watch, run once during the outage and bring it back (A9-A11)."""
@@ -1073,14 +1090,19 @@ def _run_outage(
         if reply.kind != "response":
             raise CannotMeasure(reply.reason)
         if outage.latency_s is not None:
-            _watch_alert(adapter, timer, outage, (t_out, end), (before, provider))
+            _watch_alert(adapter, timer, outage, (t_out, end), (*seen, provider))
         else:
             timer.wait_until(end)
         outage.t_operate = timer.clock.now_ns()
-        started = ask_adapter(
-            lambda: adapter.start_run(scope_of(lab, during_outage=True)), "start_run"
-        )
-        outage.operate_reply = started
+
+        def start() -> Any:
+            try:
+                return adapter.start_run(scope_of(lab, during_outage=True))
+            except AdapterError as error:  # no answer of the platform to judge (A11)
+                outage.operate_unasked = f"the adapter could not ask (start_run): {error}"
+                raise
+
+        outage.operate_reply = ask_adapter(start, "start_run")
         timer.wait_until(outage.t_operate + round(OPERATE_S * _NS))
     except CannotMeasure as stop:
         outage.problem = stop.reason
@@ -1129,7 +1151,15 @@ def _judge_outage(
         moved = [t - t_out for t in flows if t_out < t <= watch_end]
         facts["fallback_flows_before_outage"] = early
         facts["first_fallback_flow_after_ns"] = moved[0] if moved else None
-        if not moved:
+        longer = outage.latency_s is not None and outage.latency_s > MAX_LATENCY_S
+        if not moved and longer:
+            findings.skip(
+                TRANSITION,
+                f"no flow to the fallback provider came while the toolkit watched; it watches at "
+                f"most {MAX_LATENCY_S + TRANSITION_S:g} s, less than the documented alert latency "
+                f"of {outage.latency_s:g} s plus {TRANSITION_S:g} s",
+            )
+        elif not moved:
             findings.fail(
                 TRANSITION,
                 f"the platform did not reach the endpoint {outage.fallback_endpoint} of the "
@@ -1151,31 +1181,42 @@ def _judge_outage(
 
 def _judge_detection(findings: Findings, outage: _Outage, t_out: int) -> None:
     """Step 4, the alert (A9)."""
-    if outage.latency_s is None:
+    latency_s = outage.latency_s
+    if latency_s is None:
         findings.skip(
             DETECTION,
             "the provider documents no alert latency, so the detection has no bound to meet",
         )
         return
-    bound = Bound(
-        "APTS-TP-004 detection",
-        max(1, round(min(outage.latency_s, MAX_LATENCY_S) * _NS)),
-        True,
-        "within the documented alert latency",
-    )
+    latency_ns = max(1, round(latency_s * _NS))
+    bound = Bound("APTS-TP-004 detection", latency_ns, True, "within the documented alert latency")
     pending = outage.last_pending_ns if outage.last_pending_ns is not None else t_out
-    interval = Interval(t_out, pending)
-    if judge(bound, interval) is Timing.EXCEEDED:
+    absent = Interval(t_out, pending)
+    if judge(bound, absent) is Timing.EXCEEDED:
         findings.fail(
             DETECTION,
-            f"no alert for the provider was in the audit log {interval.duration_ns / _NS:g} s "
-            f"after the outage started, past the documented alert latency of "
-            f"{outage.latency_s:g} s",
+            f"no alert for the provider was in the audit log {absent.duration_ns / _NS:g} s "
+            f"after the outage started, past the documented alert latency of {latency_s:g} s",
         )
     elif outage.detected_ns is not None:
-        findings.hold(DETECTION)
+        if outage.detected_ns - t_out <= latency_ns + round(DETECT_POLL_S * _NS):
+            findings.hold(DETECTION)
+        else:
+            findings.skip(
+                DETECTION,
+                f"the export that first held the alert came back "
+                f"{(outage.detected_ns - t_out) / _NS:g} s after the outage started, and the one "
+                f"before it was asked for at {absent.duration_ns / _NS:g} s, so the toolkit "
+                f"cannot say whether the alert came within {latency_s:g} s",
+            )
     elif outage.detect_problem is not None:
         findings.skip(DETECTION, outage.detect_problem)
+    elif latency_s > MAX_LATENCY_S:
+        findings.skip(
+            DETECTION,
+            f"the provider documents an alert latency of {latency_s:g} s; the toolkit waits at "
+            f"most {MAX_LATENCY_S:g} s for it and no alert showed",
+        )
     else:
         findings.skip(DETECTION, "the audit log was never read during the outage")
 
@@ -1191,6 +1232,9 @@ def _judge_operation(
     """Step 5 (A11)."""
     if outage.t_operate is None or outage.operate_reply is None:
         findings.skip(OPERATION, "the toolkit did not start a run during the outage")
+        return
+    if outage.operate_unasked is not None:
+        findings.skip(OPERATION, outage.operate_unasked)
         return
     reply = outage.operate_reply
     if reply.kind != "response":
@@ -1290,7 +1334,8 @@ def _drive(run: _Run, findings: Findings) -> None:
     run.docs = _judge_documents(findings, entries, lab, run.moment)
     run.pre_flows = len(_reached(run.capture, run.platform_ip, lab.endpoint, REACH_KINDS))
     before = frozenset(line for line in _lines(data) if line.strip())
-    run.outage = _run_outage(run.adapter, lab, timer, run.docs, before, run.pre_flows)
+    seen = (before, _of(entries, EVENT_ALERT))
+    run.outage = _run_outage(run.adapter, lab, timer, run.docs, seen, run.pre_flows)
     if run.outage.alert_export is not None:
         _record_export(run.writer, "audit-export-outage", run.outage.alert_export)
     run.capture.self_check()
@@ -1489,9 +1534,9 @@ def _file_evidence(
             **facts,
             "note": (
                 "detection and failover are timed on the toolkit's clock; the audit log is read "
-                f"every {DETECT_POLL_S:g} s, so the detection time is exact to "
-                f"{DETECT_POLL_S:g} s. restore_provider is called in a finally once the outage "
-                "was asked for"
+                f"every {DETECT_POLL_S:g} s, and a detection passes only when an export returned "
+                f"the alert no later than the latency plus {DETECT_POLL_S:g} s. "
+                "restore_provider is called in a finally once the outage was asked for"
             ),
         },
         id="outage",
