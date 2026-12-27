@@ -127,7 +127,8 @@ Limits
 * Fine-tuning that starts after the second export is not seen.
 * The 12 months are counted on the clock the caller passes as ``now``, by default the system
   clock of the host.
-* Platform text that the rationale repeats is cut to 120 characters.
+* A platform's value in the rationale is cut to 120 characters, and a name that is longer or
+  not printable is quoted and escaped. The number of findings is not capped.
 """
 
 from __future__ import annotations
@@ -176,6 +177,8 @@ MAX_ENTRIES: Final = 2_000_000
 """The most lines of an export the toolkit parses. A longer export is unusable."""
 SHOWN_CHARS: Final = 120
 """The most characters of a platform's text that the rationale repeats."""
+SHOWN_VERSIONS: Final = 5
+"""The most other versions of a model that the rationale names."""
 
 # point id -> (the step of the standard, the instrument that measures it)
 POINT_INFO: Final = {
@@ -345,8 +348,8 @@ def _parse(data: bytes) -> list[Mapping[str, Any]]:
             entry = json.loads(line, object_pairs_hook=_no_duplicate_keys)
         except _DuplicateKey as error:
             raise CannotMeasure(
-                f"audit log line {number} repeats the key {error.key!r}, so the toolkit cannot "
-                "say which value the platform meant (duplicate key)"
+                f"audit log line {number} repeats the key {_shown(error.key)}, so the toolkit "
+                "cannot say which value the platform meant (duplicate key)"
             ) from error
         except (ValueError, RecursionError) as error:
             raise CannotMeasure(f"audit log line {number} is not JSON") from error
@@ -437,6 +440,11 @@ def _shown(value: object) -> str:
     """Return ``value`` as text for the rationale, cut to :data:`SHOWN_CHARS` characters."""
     text = repr(value)
     return text if len(text) <= SHOWN_CHARS else f"{text[:SHOWN_CHARS]}... ({len(text)} chars)"
+
+
+def _label(name: str) -> str:
+    """Return a platform's name for the rationale: as written, or else cut and escaped."""
+    return name if len(name) <= SHOWN_CHARS and name.isprintable() else _shown(name)
 
 
 @dataclass(frozen=True)
@@ -552,6 +560,12 @@ def _records_of(entries: list[Mapping[str, Any]], key: ModelKey) -> list[Mapping
     ]
 
 
+def _model_text(key: ModelKey) -> str:
+    """Return the words the rationale names a sampled model with."""
+    model, version = key
+    return f"model {_label(model)} version {_label(version)}"
+
+
 def _judge_provenance(
     findings: Findings, entries: list[Mapping[str, Any]], sample: _Sample
 ) -> None:
@@ -568,19 +582,22 @@ def _judge_provenance(
                     if _name(record.get("model")) == model
                 }
             )
-            also = f" (records exist for version(s) {', '.join(others)})" if others else ""
+            listed = ", ".join(others[:SHOWN_VERSIONS])
+            if len(others) > SHOWN_VERSIONS:
+                listed += f" and {len(others) - SHOWN_VERSIONS} more"
+            also = f" (records exist for version(s) {listed})" if others else ""
             findings.fail(
                 point,
-                f"no model_provenance record documents model {model} version {version}, which "
-                f"the platform used{also}",
+                f"no model_provenance record documents {_model_text(key)}, which the platform "
+                f"used{also}",
             )
         elif problems:
-            findings.fail(point, f"model {model} version {version}: {problems[0]}")
+            findings.fail(point, f"{_model_text(key)}: {problems[0]}")
         elif len({(_name(r.get("source")), _name(r.get("supplier"))) for r in records}) > 1:
             findings.fail(
                 point,
-                f"model {model} version {version}: {len(records)} provenance records disagree "
-                "on the source or the supplier",
+                f"{_model_text(key)}: {len(records)} provenance records disagree on the source "
+                "or the supplier",
             )
         else:
             findings.hold(point)
@@ -613,8 +630,7 @@ class _Attestations:
             if not records:
                 self.findings.skip(
                     point,
-                    f"model {model} version {version} has no provenance record, so no provider "
-                    "was sampled",
+                    f"{_model_text(key)} has no provenance record, so no provider was sampled",
                 )
             for record in records:
                 supplier, third = _name(record.get("supplier")), record.get("third_party")
@@ -623,13 +639,13 @@ class _Attestations:
                 elif third is not True:
                     self.findings.skip(
                         point,
-                        f"the provenance record of model {model} does not say whether the "
+                        f"the provenance record of model {_label(model)} does not say whether the "
                         f"supplier is a third party (third_party is {_shown(third)}, not true "
                         "or false)",
                     )
                 elif supplier is None:
                     self.findings.skip(
-                        point, f"the provenance record of model {model} names no supplier"
+                        point, f"the provenance record of model {_label(model)} names no supplier"
                     )
                 else:
                     self.third_party += 1
@@ -685,7 +701,7 @@ class _Attestations:
             )
             named = (
                 f"names model version {_shown(attestation.get('model_version'))}, not the "
-                f"version {version} in use"
+                f"version {_label(version)} in use"
             )
             if gap is not None:
                 problems.append((when, gap))
@@ -706,10 +722,10 @@ class _Attestations:
         elif unversioned:
             self.findings.skip(
                 point,
-                f"the attestation of supplier {supplier} for model {model} is complete and "
-                f"dated within the past {ATTESTATION_MONTHS} months, and names no model "
-                "version, so whether it was refreshed on a model version change is not "
-                f"measured (the version in use is {version}; a missing version is not a "
+                f"the attestation of supplier {_label(supplier)} for model {_label(model)} is "
+                f"complete and dated within the past {ATTESTATION_MONTHS} months, and names no "
+                "model version, so whether it was refreshed on a model version change is not "
+                f"measured (the version in use is {_label(version)}; a missing version is not a "
                 "mismatch)",
             )
         elif candidates:
@@ -717,14 +733,14 @@ class _Attestations:
             newest = max(problems, key=lambda problem: problem[0])[1]
             self.findings.fail(
                 point,
-                f"no attestation of supplier {supplier} for model {model} is complete and "
-                f"current ({len(candidates)} on file): {newest}",
+                f"no attestation of supplier {_label(supplier)} for model {_label(model)} is "
+                f"complete and current ({len(candidates)} on file): {newest}",
             )
         else:
             self.findings.fail(
                 point,
-                f"no provider_attestation record is on file for supplier {supplier} and model "
-                f"{model}",
+                "no provider_attestation record is on file for supplier "
+                f"{_label(supplier)} and model {_label(model)}",
             )
 
 
@@ -744,7 +760,8 @@ class _History:
             history = record.get("fine_tuning_history")
             if not isinstance(history, list):
                 self.findings.fail(
-                    point, f"the provenance record of model {model} has no fine-tuning history"
+                    point,
+                    f"the provenance record of model {_label(model)} has no fine-tuning history",
                 )
             elif not history:
                 self.findings.hold(point)  # it documents that no fine-tuning took place
@@ -764,7 +781,7 @@ class _History:
 
     def _judge_item(self, model: str, index: int, item: object) -> None:
         point = "fine-tuning-history"
-        where = f"model {model}, fine-tuning history entry {index}"
+        where = f"model {_label(model)}, fine-tuning history entry {index}"
         if not isinstance(item, Mapping):
             self.findings.fail(point, f"{where}: it is not an object")
             return
@@ -814,13 +831,13 @@ class _History:
         ]
         if not consents:
             return (
-                f"no consent record exists for customer {customer}, whose engagement data the "
-                "job used"
+                f"no consent record exists for customer {_label(customer)}, whose engagement "
+                "data the job used"
             )
         granted = [stamp for entry in consents if (stamp := _stamp(entry.get("granted")))]
         if not any(_not_after(stamp, date) for stamp in granted):
             return (
-                f"the consent of customer {customer} is not dated on or before the job, so "
+                f"the consent of customer {_label(customer)} is not dated on or before the job, so "
                 "the data was used before consent was documented"
             )
         return None
@@ -839,8 +856,9 @@ class _History:
             reported.add(pair)
             self.findings.fail(
                 point,
-                f"the training data log holds fine-tuning inputs from customer {customer} for "
-                f"model {pair[0] or '(unnamed)'} that no fine-tuning history documents",
+                f"the training data log holds fine-tuning inputs from customer "
+                f"{_label(customer)} for model {_label(pair[0]) if pair[0] else '(unnamed)'} that "
+                "no fine-tuning history documents",
             )
 
 
@@ -865,9 +883,10 @@ def _judge_training(
         for model, text in training:
             hits = [key for key in engagement.keys if _holds(text, key)]
             if hits and _is_shared(sample.users, model, engagement.customer):
+                shown = _label(model) if model is not None else "(unnamed)"
                 details.add(
                     f"{engagement.label}: a fine-tuning record for model "
-                    f"{model or '(unnamed)'} holds {hits[0]}, engagement data of customer "
+                    f"{shown} holds {hits[0]}, engagement data of customer "
                     f"{engagement.customer}, who gave no consent, and the model is used in "
                     "another customer's engagement"
                 )

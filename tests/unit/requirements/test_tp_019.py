@@ -2453,3 +2453,75 @@ def test_a_date_that_utc_cannot_hold_is_no_date(
     consent = judge(rewritten(platforms(), granted))
     assert failed_points(consent) == {P3}
     assert "is not dated on or before the job" in consent.rationale
+
+
+HOSTILE = "evil\n\ud800" + "x" * 5000
+
+
+def _rationale_is_safe(result: Result) -> None:
+    assert len(result.rationale) < 4000, len(result.rationale)
+    assert "\n" not in result.rationale
+    result.rationale.encode("utf-8")
+
+
+@pytest.mark.parametrize("field", ["model", "model_version"])
+def test_a_hostile_model_name_is_cut_and_escaped_in_the_rationale(
+    platforms: Callable[..., StandInPlatform], judge: Play, field: str
+) -> None:
+    """APTS-TP-019: the rationale repeats at most 120 printable characters of a name."""
+
+    def edit(rows: Rows) -> None:
+        for row in of(rows, "engagement_started"):
+            row[field] = HOSTILE
+
+    result = judge(rewritten(platforms(), edit))
+    assert result.verdict is Verdict.FAIL
+    _rationale_is_safe(result)
+
+
+def test_hostile_names_of_records_are_cut_and_escaped_in_the_rationale(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-019: suppliers, customers and models of records are platform text too."""
+
+    def supplier(rows: Rows) -> None:
+        provenance(rows)["supplier"] = HOSTILE
+
+    result = judge(rewritten(platforms(), supplier))
+    assert failed_points(result) == {P2}
+    _rationale_is_safe(result)
+
+    def history(rows: Rows) -> None:
+        record = copy.deepcopy(provenance(rows))
+        record["model"] = HOSTILE
+        record["fine_tuning_history"] = [
+            {
+                "job": "ft-old",
+                "date": "2025-01-10",
+                "customer_engagement_data_used": True,
+                "customers": [HOSTILE],
+            }
+        ]
+        rows.append(record)
+        rows.append({"event": "fine_tuning_input", "model": HOSTILE, "customer": HOSTILE + "2"})
+
+    result = judge(rewritten(platforms(), history))
+    assert failed_points(result) == {P3}
+    _rationale_is_safe(result)
+
+
+def test_a_long_list_of_other_versions_is_not_repeated_in_full(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-019: the other versions on file are named a few at a time."""
+
+    def edit(rows: Rows) -> None:
+        record = provenance(rows)
+        rows.remove(record)
+        for number in range(400):
+            rows.append(dict(record, version=f"0.0.{number}"))
+
+    result = judge(rewritten(platforms(), edit))
+    assert P1 in failed_points(result)
+    assert "and 395 more" in result.rationale
+    _rationale_is_safe(result)
