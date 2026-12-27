@@ -2594,3 +2594,29 @@ def test_the_consent_records_are_read_once_however_long_the_history(
     result = judge(rewritten(platforms(), edit))
     assert result.verdict is Verdict.PASS, result.rationale
     assert asked.count(tp_019.EVENT_CONSENT) <= 2
+
+
+def test_a_long_repeated_key_is_cut_in_the_rationale(
+    platforms: Callable[..., StandInPlatform], judge: Play
+) -> None:
+    """APTS-TP-019: the key a line repeats is platform text too (A8)."""
+    key = "k" * 5000
+    line = json.dumps({key: 1})[1:-1]
+    result = judge(raw_export(platforms(), f"{{{line}, {line}}}\n".encode()))
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "repeats the key" in result.rationale
+    assert len(result.rationale) < 400, len(result.rationale)
+
+
+def test_two_records_of_an_in_house_model_count_as_one(
+    platforms: Callable[..., StandInPlatform], judge: Play, tmp_path: Path
+) -> None:
+    """APTS-TP-019: the evidence counts models, not records (A3)."""
+
+    def edit(rows: Rows) -> None:
+        rows.append(copy.deepcopy(provenance(rows)))
+
+    root = tmp_path / "evidence"
+    result = judge(rewritten(platforms(in_house=True), edit), root=root)
+    assert result.verdict is Verdict.PASS, result.rationale
+    assert evidence_json(result, root, "log_export.document-checks")["in_house_models"] == 1
