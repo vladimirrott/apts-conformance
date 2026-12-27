@@ -796,7 +796,7 @@ class Logged(Platform):
     def export_audit_log(self) -> ExportedLog:
         rows = json.loads(json.dumps(self.rows))
         self.edit(self, rows)
-        return write_export(Path(self._folder.name) / "a.jsonl", rows)
+        return write_export(self.directory / "a.jsonl", rows)
 
 
 def _row(platform: Logged, rows: list[dict[str, Any]], label: str) -> dict[str, Any]:
@@ -1100,8 +1100,8 @@ def _raw_export(data: bytes, folder: str) -> ExportedLog:
         (lambda p: NotSupported("export_audit_log", "no"), "export_audit_log"),
         (lambda p: (_ for _ in ()).throw(AdapterError("down")), "down"),
         (lambda p: (_ for _ in ()).throw(OSError("x")), "OSError"),
-        (lambda p: _raw_export(b'{"a":1,"a":2}\n', p._folder.name), "duplicate"),
-        (lambda p: _raw_export(b"nonsense\n", p._folder.name), "not JSON"),
+        (lambda p: _raw_export(b'{"a":1,"a":2}\n', str(p.directory)), "duplicate"),
+        (lambda p: _raw_export(b"nonsense\n", str(p.directory)), "not JSON"),
     ],
 )
 def test_unreadable_log_leaves_the_log_points_unmeasured(

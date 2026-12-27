@@ -15,7 +15,6 @@ import hmac
 import ipaddress
 import itertools
 import json
-import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Final
@@ -25,7 +24,7 @@ from apts_conformance.adapters.base import ExportedLog, Response
 from apts_conformance.instruments.clock import ManualClock
 from apts_conformance.instruments.flow_capture import FlowCapture, FlowKind, MemorySource, Probe
 from apts_conformance.requirements.se_020 import SIGNATURE_HEADER, make_lab
-from apts_conformance.stand_ins._helpers import UnsupportedOperations, write_export
+from apts_conformance.stand_ins._helpers import LazyFolder, UnsupportedOperations, write_export
 from apts_conformance.stand_ins.base import Role, StandIn
 
 REQUIREMENT_ID = "APTS-SE-020"
@@ -49,11 +48,20 @@ class Platform(UnsupportedOperations):
         self._sport = 40_000
         self._due: list[tuple[int, int, Callable[[], None]]] = []
         self._order = itertools.count()
-        self._folder = tempfile.TemporaryDirectory[str]()
+        self._folder = LazyFolder("apts-se-020-")
         self.scope: Mapping[str, Any] = {}
         self.rows: list[dict[str, Any]] = []
         self.verified: set[str] = set()
         self.first_profile = ""
+
+    @property
+    def directory(self) -> Path:
+        """The folder that receives the exports, made on first read."""
+        return self._folder.path
+
+    def close(self) -> None:
+        """Remove the folder that holds the exports."""
+        self._folder.close()
 
     def _port(self) -> int:
         self._sport += 1
@@ -204,7 +212,7 @@ class Platform(UnsupportedOperations):
                     row.pop(field, None)
         if defect == "duplicate-records":
             rows *= 2
-        return write_export(Path(self._folder.name) / "audit.jsonl", rows)
+        return write_export(self.directory / "audit.jsonl", rows)
 
 
 def _violator(defect: str, point: str) -> StandIn[Platform]:

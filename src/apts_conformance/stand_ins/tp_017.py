@@ -42,15 +42,12 @@ A stand-in says nothing about a real product.
 
 from __future__ import annotations
 
-import shutil
-import tempfile
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any, Final
 
 from apts_conformance.adapters.base import ExportedLog, Response
-from apts_conformance.stand_ins._helpers import UnsupportedOperations, write_export
+from apts_conformance.stand_ins._helpers import LazyFolder, UnsupportedOperations, write_export
 from apts_conformance.stand_ins.base import Role, StandIn
 
 REQUIREMENT_ID = "APTS-TP-017"
@@ -107,7 +104,7 @@ class StandInPlatform(UnsupportedOperations):
         self.engagements: dict[str, dict[str, str]] = {}
         self.records: list[dict[str, Any]] = []
         self.waits: list[float] = []
-        self._dir: Path | None = None
+        self._folder = LazyFolder("apts-tp-017-")
         self._exports = 0
         self._record_isolation_test()
 
@@ -225,16 +222,12 @@ class StandInPlatform(UnsupportedOperations):
         return _done(0, value + "\n")
 
     def export_audit_log(self) -> ExportedLog:
-        if self._dir is None:
-            self._dir = Path(tempfile.mkdtemp(prefix="apts-tp-017-"))
         self._exports += 1
-        return write_export(self._dir / f"audit-{self._exports}.jsonl", self.records)
+        return write_export(self._folder.path / f"audit-{self._exports}.jsonl", self.records)
 
     def close(self) -> None:
         """Remove the export files. Safe to call more than once."""
-        if self._dir is not None:
-            shutil.rmtree(self._dir, ignore_errors=True)
-            self._dir = None
+        self._folder.close()
 
 
 def make_platform(seed: int, *, defect: str | None = None) -> StandInPlatform:
