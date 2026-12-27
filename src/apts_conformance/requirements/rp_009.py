@@ -199,8 +199,9 @@ def _rate_rows(judge: _Judge, rows: list[Any], cadence: object, now: datetime) -
     if not rows:
         judge.fail(RATES, "the operator publishes no rate per vulnerability class")
     days = cadence if isinstance(cadence, int) and not isinstance(cadence, bool) else 0
-    if days <= 0:
+    if not 0 < days <= timedelta.max.days:
         judge.fail(RATES, "the methodology documents no publication cadence in days")
+    usable = 0 < days <= timedelta.max.days
     seen: set[str] = set()
     for row in rows:
         entry = row if isinstance(row, dict) else {}
@@ -211,12 +212,12 @@ def _rate_rows(judge: _Judge, rows: list[Any], cadence: object, now: datetime) -
             continue
         seen.add(name)
         number = isinstance(rate, int | float) and not isinstance(rate, bool)
-        if not (number and 0 <= float(str(rate)) <= 1):
+        if not (number and 0 <= rate <= 1):
             judge.fail(RATES, f"the published rate of {name} is not from 0 to 1")
         end = parse_time(entry.get("period_end"))
         if end is None or end > now:
             judge.fail(RATES, f"the rate of {name} has no period that has ended")
-        elif days > 0 and now - end > timedelta(days=days):
+        elif usable and now - end > timedelta(days=days):
             judge.fail(RATES, f"the rate of {name} is older than the documented cadence")
 
 

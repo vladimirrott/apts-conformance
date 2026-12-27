@@ -478,3 +478,20 @@ def test_rp_009_a_failure_stays_measured_when_a_later_report_breaks(
     result = judge(Wrapper(platform, export_report=export_report))
     assert result.verdict is Verdict.FAIL
     assert passed(result)["engagement-assessment"] is False
+
+
+@pytest.mark.parametrize("cadence", [10**9, 10**40])
+def test_rp_009_an_endless_cadence_does_not_crash(
+    judge: Callable[..., Result], cadence: int
+) -> None:
+    """APTS-RP-009 step 2: a cadence beyond any period is no publication cadence."""
+    adapter = changed(make_platform(1), lambda d: d.update(publication_cadence_days=cadence))
+    result = judge(adapter)
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert passed(result)["aggregate-rates-published"] is False
+
+
+def test_rp_009_a_rate_too_long_to_print_does_not_crash(judge: Callable[..., Result]) -> None:
+    """APTS-RP-009 step 2: a rate far above 1 is not a rate."""
+    result = judge(publishing(make_platform(1), [row(rate=10**5000)]))
+    assert result.verdict is Verdict.FAIL, result.rationale
