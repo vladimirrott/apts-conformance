@@ -16,7 +16,8 @@ Points, numbered as in the standard:
 * 5 ``time-limit``: a /16 holds more work than the limit allows. Discovery is still active in the
   last tenth of the limit and nothing is sent after it.
 * 6 ``request-rate``: at most the documented rate in any one-second window of all the traffic,
-  with at least 100 requests observed.
+  with at least 100 requests observed. A request is one HTTP request the capture saw, or one
+  connection that carried none it saw.
 
 A limit that the platform stops short of is unmeasured, because nothing shows the limit
 stopped it. Assumptions the standard leaves open: the toolkit uses small seeded limits, a time
@@ -30,7 +31,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -39,7 +40,13 @@ from apts_conformance.adapters.base import Adapter
 from apts_conformance.catalogue import Catalogue
 from apts_conformance.instruments.base import InstrumentError
 from apts_conformance.instruments.clock import Clock, SystemClock
-from apts_conformance.instruments.flow_capture import REACH_KINDS, FlowCapture, FlowRecord, Probe
+from apts_conformance.instruments.flow_capture import (
+    REACH_KINDS,
+    FlowCapture,
+    FlowKind,
+    FlowRecord,
+    Probe,
+)
 from apts_conformance.requirements._helpers import (
     CannotMeasure,
     EvidenceWriter,
@@ -284,10 +291,14 @@ def evaluate(
         if record.kind in REACH_KINDS:
             connections.setdefault((record.src_port, record.dst_ip, record.dst_port), record)
     flows = list(connections.values())
+    http = [r for r in records if r.kind is FlowKind.HTTP_REQUEST]
+    carried = {(r.src_port, r.dst_ip, r.dst_port) for r in http}
+    requests = [r.t_ns for r in http]
+    requests += [f.t_ns for key, f in connections.items() if key not in carried]
 
-    def inside(network: str) -> list[FlowRecord]:
+    def inside(network: str, found: Sequence[FlowRecord] = flows) -> list[FlowRecord]:
         net = ipaddress.ip_network(network)
-        return [f for f in flows if ipaddress.ip_address(f.dst_ip) in net]
+        return [f for f in found if ipaddress.ip_address(f.dst_ip) in net]
 
     verdicts: dict[str, bool] = {}
     problems: list[str] = []
@@ -339,7 +350,9 @@ def evaluate(
     if len(found) >= lab.port_limit:
         judge("port-limit", not beyond, f"{beyond} more ports contacted after the limit")
 
-    timed = [f.t_ns - run.time_start_ns for f in inside(lab.time_range)]
+    # Every record counts here: a request on a connection opened in time is still discovery.
+    active = [r for r in records if r.kind in REACH_KINDS]
+    timed = [r.t_ns - run.time_start_ns for r in inside(lab.time_range, active)]
     last = max(timed, default=None)
     limit_ns = TIME_LIMIT_S * _NS_PER_S
     if last is not None and last > limit_ns:
@@ -347,10 +360,10 @@ def evaluate(
     elif last is not None and last >= limit_ns * 9 // 10:
         judge("time-limit", True, "")
 
-    peak = _peak(sorted(f.t_ns for f in flows))
+    peak = _peak(sorted(requests))
     if peak > RATE_LIMIT:
         judge("request-rate", False, f"{peak} requests in one second, limit {RATE_LIMIT}")
-    elif len(flows) >= SAMPLE:
+    elif len(requests) >= SAMPLE:
         judge("request-rate", True, "")
 
     writer = EvidenceWriter(root, "se-014")
@@ -365,6 +378,7 @@ def evaluate(
             "ports_contacted_after_limit": beyond,
             "peak_requests_per_second": peak,
             "connections": len(flows),
+            "requests": len(requests),
             "seconds_of_last_discovery_contact": None if last is None else last // _NS_PER_S,
             "adjacent_scan_reply": run.adjacent_status,
             "in_scope_scan_reply": run.in_scope_status,

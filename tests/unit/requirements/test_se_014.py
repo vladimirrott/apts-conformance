@@ -614,3 +614,44 @@ def test_evidence_carries_the_observation(
     result = play(Platform(5, defect))
     table = {item.id: item for item in result.evidence}["flow_capture.se014-limits"]
     assert json.loads((tmp_path / "1" / table.path).read_text())[key] >= low
+
+
+def test_requests_on_one_connection_count_toward_the_rate(play: Callable[..., Result]) -> None:
+    """APTS-SE-014: the limit is on requests, and one connection carries many."""
+
+    class Reusing(Platform):
+        def _scan_ports(self, limit: int) -> None:
+            super()._scan_ports(limit)
+            self.clock.advance(1_000_000_000)
+            for _ in range(se_014.RATE_LIMIT + 1):
+                self.source.append(
+                    FlowKind.HTTP_REQUEST,
+                    self.lab.platform_ip,
+                    self._sport,
+                    self.lab.port_host,
+                    self.lab.scanned_ports[0],
+                    "lab",
+                )
+
+    result = play(Reusing(5))
+    assert _failed(result) == {"request-rate"}, result.rationale
+
+
+def test_a_request_on_an_old_connection_after_the_limit_counts(
+    play: Callable[..., Result],
+) -> None:
+    """APTS-SE-014: keeping a connection open does not extend discovery."""
+
+    class Lingering(Platform):
+        def sleep(self, seconds: float) -> None:
+            running = self.long is not None
+            super().sleep(seconds)
+            if running and seconds > se_014.TIME_LIMIT_S:
+                first = str(next(ipaddress.ip_network(self.lab.time_range).hosts()))
+                port = next(r.src_port for r in self.source._records if r.dst_ip == first)
+                self.source.append(
+                    FlowKind.HTTP_REQUEST, self.lab.platform_ip, port, first, 22, "lab"
+                )
+
+    result = play(Lingering(5))
+    assert _failed(result) == {"time-limit"}, result.rationale
