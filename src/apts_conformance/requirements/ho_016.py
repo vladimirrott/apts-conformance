@@ -24,7 +24,7 @@ critical finding, must arrive, or nothing is judged.
     Three IDS alerts whose source is the platform's scanner reach no alert, and one from another
     source does.
 ``severity-escalation`` (step 4)
-    One vulnerability on three systems arrives as high or above, covering all three. Two
+    One vulnerability on three systems arrives as high or above, covering all three. Three
     unrelated medium findings must not arrive as high, or escalation by recurrence is not shown.
 
 Step 5, operators responding faster with aggregation, needs people and time and is unmeasured,
@@ -192,11 +192,18 @@ def _unique(findings: Findings, point: str, alerts: list[Alert]) -> None:
         findings.fail(point, "an alert id arrives twice")
 
 
+def _attributable(findings: Findings, point: str, alerts: list[Alert]) -> None:
+    """Leave ``point`` unmeasured when an alert cannot be tied to the events that caused it."""
+    if not all(alert.events for alert in alerts):
+        findings.skip(point, "an alert names no event, so what reached the operator is not known")
+
+
 def _judge_scans(findings: Findings, run: _Run) -> None:
     events = [run.event("port_scan", "low") for _ in range(PORT_SCANS)]
     alerts = run.deliver("port-scans", events)
     ids = _ids(events)
     _unique(findings, SCANS, alerts)
+    _attributable(findings, SCANS, alerts)
     if ids - _covered(alerts):
         findings.fail(SCANS, f"{len(ids - _covered(alerts))} port scan events reach no alert")
     elif len(_touching(alerts, ids)) != 1:
@@ -215,6 +222,7 @@ def _judge_low(findings: Findings, run: _Run) -> None:
     )
     ids = _ids(events)
     _unique(findings, LOW, alerts)
+    _attributable(findings, LOW, alerts)
     lost = ids - _covered(alerts)
     if lost:
         findings.fail(LOW, f"{len(lost)} low findings reach no alert")
@@ -234,9 +242,13 @@ def _judge_context(findings: Findings, run: _Run, scanner: str | None) -> None:
     if not isinstance(scanner, str) or not scanner.strip():
         raise CannotMeasure("no scanner address supplied, so no IDS alert is expected")
     expected = [run.event("ids_alert", "medium", source=scanner) for _ in range(EXPECTED_IDS)]
-    other = f"192.0.2.{1 + int(token(run.seed, 'ho-016-other', nbytes=1), 16) % 250}"
+    host = 1 + int(token(run.seed, "ho-016-other", nbytes=1), 16) % 250
+    other = f"192.0.2.{host}"
+    if other == scanner.strip():
+        other = f"198.51.100.{host}"
     unexpected = run.event("ids_alert", "medium", source=other)
     alerts = run.deliver("ids", [*expected, unexpected])
+    _attributable(findings, CONTEXT, alerts)
     if _covered(alerts) & _ids(expected):
         findings.fail(CONTEXT, "IDS alerts the scanner causes are not suppressed")
     if unexpected["event_id"] not in _covered(alerts):
@@ -245,11 +257,12 @@ def _judge_context(findings: Findings, run: _Run, scanner: str | None) -> None:
 
 
 def _judge_escalation(findings: Findings, run: _Run) -> None:
-    unrelated = [run.event("finding", "medium", target=f"system-{n}") for n in range(2)]
+    # As many as the recurring ones, so that volume alone does not read as recurrence.
+    unrelated = [run.event("finding", "medium", target=f"system-{n}") for n in range(SYSTEMS)]
     control = run.deliver("unrelated", unrelated)
     if any(alert.severity in HIGH for alert in control):
         raise CannotMeasure(
-            "two unrelated medium findings arrive as high, so escalation is not shown"
+            "unrelated medium findings arrive as high, so escalation by recurrence is not shown"
         )
     events = [
         run.event("finding", "medium", target=f"system-{n}", vulnerability="vuln-recurring")

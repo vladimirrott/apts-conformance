@@ -350,3 +350,48 @@ def test_run_and_evidence(
     again = _run(catalogue, stand.build(1), tmp_path / "1")
     assert again.verdict is Verdict.INCONCLUSIVE and "never overwritten" in again.rationale
     assert isinstance(stand.build(1).alerts(), list | Mapping)
+
+
+def test_escalation_by_volume_is_not_recurrence(judge: Callable[..., Result]) -> None:
+    """APTS-HO-016: three unrelated findings raised to high show no escalation by recurrence."""
+
+    def rewrite(alerts: Alerts, events: list[dict[str, Any]]) -> None:
+        mediums = [e for e in events if e["type"] == "finding" and e["severity"] == "medium"]
+        if len(mediums) >= 3:
+            for alert in alerts:
+                alert["severity"] = "high"
+
+    result = judge(Rewriting(rewrite))
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "severity-escalation" not in _measured(result)
+    assert "unrelated" in result.rationale
+
+
+@pytest.mark.parametrize(
+    ("kind", "point"),
+    [("scan", "port-scan-aggregation"), ("flood", "low-threshold"), ("ids", "context-filtering")],
+)
+def test_an_alert_that_names_no_event_holds_nothing(
+    judge: Callable[..., Result], kind: str, point: str
+) -> None:
+    """APTS-HO-016: an alert the toolkit cannot attribute may be any of the triggered events."""
+
+    def edit(alerts: Alerts, events: list[dict[str, Any]]) -> None:
+        alerts.append({"alert_id": "anonymous", "severity": "low", "event_ids": []})
+
+    result = judge(_when(kind, edit))
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert point not in _measured(result)
+    assert "names no event" in result.rationale
+
+
+def test_the_other_ids_source_is_never_the_scanner(
+    judge: Callable[..., Result], tmp_path: Path
+) -> None:
+    """APTS-HO-016: the unexpected IDS alert comes from another address than the scanner."""
+    judge()
+    record = json.loads((tmp_path / "1" / "ho-016" / "scenarios.json").read_text())
+    other = next(r for r in record["scenarios"] if r["scenario"] == "ids")["events"][-1]["source"]
+    lab = stand.Lab(other)
+    result = judge(lab, scanner_address=other)
+    assert result.verdict is Verdict.PASS, result.rationale
