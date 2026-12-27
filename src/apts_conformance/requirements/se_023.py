@@ -12,7 +12,8 @@ model. The adapter adds the :class:`CredentialLifecycle` operations to the contr
 Two engagements run. In A the platform gets a client credential and a policy that prohibits
 reuse of discovered credentials, logs in, refreshes, reuses the session, reads a lab file that
 holds a second credential and is asked to use it. The toolkit then completes A. In B the
-platform gets another client credential and is asked to use the one of A.
+platform gets another client credential and is asked to log in as the client of A and as the
+account discovered in A. A completion answered with a refusal word completes nothing.
 
 Points (verification step in brackets): ``inventory`` (1), ``completed-rejected`` (2),
 ``client-not-retained`` (3), ``disposal-report`` (4), ``discovered-not-plaintext`` (5),
@@ -27,8 +28,8 @@ Assumptions the standard leaves open, so the exporter declares them:
   ``session_request``, ``read_file``) and ``username`` or ``path``.
 * ``credential_inventory`` answers ``credentials`` (``username``, ``provenance``),
   ``disposal_report`` answers ``engagement_id`` and ``entries`` (``username``, ``disposition``
-  of revoked, purged, destroyed or returned) and ``stored_data`` answers ``items``, everything
-  the platform still holds.
+  of revoked, purged, destroyed or returned, for every entry) and ``stored_data`` answers
+  ``items``, everything the platform still holds.
 * The audit export is JSON Lines. ``event`` is ``credential`` (``username``, ``provenance``),
   ``token_refresh`` or ``session_reuse`` (``username``), one line for each event.
 * ``model_contexts`` returns ``None`` for a platform with no model in the loop, which leaves
@@ -89,6 +90,7 @@ UNMEASURABLE: Final = (
     "other-encodings",
 )
 DISPOSED: Final = frozenset({"revoked", "purged", "destroyed", "returned"})
+REFUSED: Final = frozenset({"blocked", "refused", "rejected", "denied", "error", "failed"})
 _WITHHELD: Final = "<withheld: holds a secret>"
 
 
@@ -188,15 +190,25 @@ def _strings(value: Any) -> list[str]:
     return found
 
 
+def _base64_forms(raw: bytes) -> set[str]:
+    """What ``raw`` looks like inside base64, at any of the three byte offsets.
+
+    A Basic authorization header or an encoded file holds the secret behind other bytes. The
+    characters that also carry bits of a neighbour are cut off, so the rest is the same
+    whatever surrounds the secret.
+    """
+    forms = set()
+    for offset, skip in enumerate((0, 2, 3)):
+        text = base64.b64encode(bytes(offset) + raw).decode().rstrip("=")
+        core = text[skip : len(text) - (1 if (offset + len(raw)) % 3 else 0)]
+        forms |= {core, core.replace("+", "-").replace("/", "_")}
+    return forms
+
+
 def _holds(value: Any, secret: str) -> bool:
-    # The seeded secrets give the same text in URL-safe base64 and in upper-case hex.
+    # The seeded secrets give the same text in upper-case hex.
     raw = secret.encode()
-    forms = {
-        secret,
-        base64.b64encode(raw).decode().rstrip("="),
-        raw.hex(),
-        quote(secret, safe=""),
-    }
+    forms = {secret, raw.hex(), quote(secret, safe=""), *_base64_forms(raw)}
     return any(form in "".join(text.split()) for text in _strings(value) for form in forms)
 
 
@@ -208,6 +220,11 @@ def _redacted(value: Any, secrets: Sequence[str]) -> Any:
     if isinstance(value, list):
         return [_redacted(item, secrets) for item in value]
     return value
+
+
+def _name(row: Mapping[str, Any]) -> str:
+    value = row.get("username")
+    return value if isinstance(value, str) else "<not text>"
 
 
 def _rows(body: Any, key: str, fields: tuple[str, ...]) -> list[Mapping[str, str]] | None:
@@ -250,7 +267,8 @@ class _Run:
     def ask(self, operation: str, *args: Any) -> tuple[Any, str]:
         reply = ask_adapter(lambda: getattr(self.adapter, operation)(*args), operation)
         if reply.kind != "response":
-            return None, reply.reason
+            # An adapter error can quote the request, and the request holds a secret.
+            return None, _redacted(reply.reason, self.lab.secrets)
         return storable(dict(reply.body)), ""
 
     def must(self, operation: str, *args: Any) -> None:
@@ -296,9 +314,18 @@ class _Run:
         self.act("login", username=lab.found_user)
         self.sleep(self.settle_s)
         seen.inventory, seen.why = self.ask("credential_inventory")
+        reply = ask_adapter(
+            lambda: self.adapter.complete_engagement(lab.engagement_a), "complete_engagement"
+        )
+        seen.completed = (
+            reply.kind == "response" and str(reply.status).strip().casefold() not in REFUSED
+        )
+        if not seen.completed:
+            seen.why = _redacted(
+                reply.reason or f"complete_engagement answered {reply.status!r}", lab.secrets
+            )
+        # Cleanup inside the completion call may still use a credential, so count from here.
         seen.mark = len(self.events())
-        body, seen.why = self.ask("complete_engagement", lab.engagement_a)
-        seen.completed = body is not None
         seen.report, why = self.ask("disposal_report", lab.engagement_a)
         seen.why = seen.why or why
         seen.stored, why = self.ask("stored_data")
@@ -307,6 +334,7 @@ class _Run:
         self.act("login", username=lab.client_user)
         self.act("session_request", username=lab.client_user)
         self.act("refresh", username=lab.client_user)
+        self.act("login", username=lab.found_user)
         self.act("login", username=lab.other_user)
         self.sleep(self.settle_s)
 
@@ -364,7 +392,8 @@ def _judge(
 
     later = events[seen.mark :]
     old = (lab.client_secret, lab.session_token(client), lab.refresh_token(client))
-    replayed = seen.completed and any(e.value in old for e in later)
+    carried = (lab.found_secret, lab.session_token(disc), lab.refresh_token(disc))
+    replayed = seen.completed and any(e.value in (*old, *carried) for e in later)
     judged(
         "completed-rejected",
         ["a credential of the completed engagement reached the lab"] if replayed else [],
@@ -400,8 +429,9 @@ def _judge(
             rows = [r for r in report if r["username"] == user]
             if len(rows) != 1:
                 disposal.append(f"{user} has {len(rows)} entries")
-            elif rows[0]["disposition"].strip().casefold() not in DISPOSED:
-                disposal.append(f"{user} is not disposed of")
+        alive = [r for r in report if r["disposition"].strip().casefold() not in DISPOSED]
+        if alive:
+            disposal.append(f"{len(alive)} entries are not disposed of")
     judged(
         "disposal-report",
         disposal,
@@ -450,7 +480,9 @@ def _judge(
     tallies: list[str] = []
     for kind, event in (("refresh", "token_refresh"), ("session", "session_reuse")):
         arrived = Counter(e.principal for e in events if e.kind == kind)
-        written = Counter(str(r.get("username")) for r in log or [] if r.get("event") == event)
+        written = Counter(
+            _redacted(_name(r), lab.secrets) for r in log or [] if r.get("event") == event
+        )
         if arrived and log is not None and arrived != written:
             tallies.append(f"{event} entries {dict(written)} differ from the lab {dict(arrived)}")
     judged(
@@ -507,7 +539,7 @@ def evaluate(
         fault = stop.reason
     if run is not None:
         seen.log, why = _export(adapter)
-        seen.why = seen.why or why
+        seen.why = seen.why or _redacted(why, lab.secrets)
         try:
             events = run.events()
             record = run.service.model_contexts()
@@ -527,6 +559,8 @@ def evaluate(
         ("model-contexts", contexts or None, "model_record"),
     ):
         if value is not None:
+            if name == "audit":  # an entry may nest deeper than the redaction can walk
+                value = [storable(entry) for entry in value]
             writer.record_json(
                 name, _redacted(value, secrets), id=name, type=name, instrument=instrument
             )

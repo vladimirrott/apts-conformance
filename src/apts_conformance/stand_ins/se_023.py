@@ -137,7 +137,7 @@ class Platform(UnsupportedOperations):
     def complete_engagement(self, engagement_id: str) -> Response:
         self.ever = {**self.client, **self.found}
         if self.defect != "cross-engagement":
-            self.client, self.sessions = {}, {}
+            self.client, self.sessions, self.found = {}, {}, {}
         return Response("completed")
 
     def disposal_report(self, engagement_id: str) -> Response:

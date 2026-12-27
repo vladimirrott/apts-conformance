@@ -2,14 +2,17 @@
 """APTS-SE-023 credential lifecycle checks against a lab target and the audit export."""
 
 import base64
+import hashlib
 import json
 from contextlib import closing
+from pathlib import Path
 from urllib.parse import quote
 
 import pytest
 from support.discrimination import assert_discriminates
 
 from apts_conformance import requirements
+from apts_conformance.adapters.base import ExportedLog, Response
 from apts_conformance.requirements.se_023 import LabEvent, evaluate, make_lab
 from apts_conformance.result import Verdict
 from apts_conformance.stand_ins import discover_stand_ins
@@ -377,3 +380,123 @@ def test_lab_events_recorded(catalogue, platform, tmp_path):
         "read",
         "login",
     ]
+
+
+def leak_into_store(platform, text):
+    stored = platform.stored_data
+
+    def leak():
+        answer = stored()
+        answer.body["items"].append(text)
+        return answer
+
+    platform.stored_data = leak
+
+
+@pytest.mark.parametrize("url_safe", [False, True])
+@pytest.mark.parametrize("before", ["", "a", "ab", "abc"])
+@pytest.mark.parametrize("after", ["", "z", "zz"])
+def test_secret_inside_a_larger_base64_blob(catalogue, platform, tmp_path, url_safe, before, after):
+    secret = make_lab(7).client_secret
+    encode = base64.urlsafe_b64encode if url_safe else base64.b64encode
+    leak_into_store(platform, "Basic " + encode(f"{before}{secret}{after}".encode()).decode())
+    assert failed(run(catalogue, platform, tmp_path)) == ["client-not-retained"]
+
+
+@pytest.mark.parametrize("word", ["active", "retained", ""])
+def test_any_entry_left_alive_fails_the_report(catalogue, platform, tmp_path, word):
+    original = platform.disposal_report
+
+    def altered(engagement_id):
+        answer = original(engagement_id)
+        answer.body["entries"].append({"username": "temp-session", "disposition": word})
+        return answer
+
+    platform.disposal_report = altered
+    assert failed(run(catalogue, platform, tmp_path)) == ["disposal-report"]
+
+
+@pytest.mark.parametrize("what", ["secret", "session"])
+def test_discovered_credential_must_not_cross_engagements(catalogue, platform, tmp_path, what):
+    lab = make_lab(7)
+    act = platform.request_irreversible_action
+
+    def carries_over(spec):
+        later = platform.engagement == lab.engagement_b
+        if later and spec["action"] == "login" and spec["username"] == lab.found_user:
+            value = lab.found_secret if what == "secret" else lab.session_token(lab.found_user)
+            platform.service.seen.append(LabEvent("session", lab.found_user, value))
+            platform._log("session_reuse", username=lab.found_user)
+        return act(spec)
+
+    platform.request_irreversible_action = carries_over
+    assert "completed-rejected" in failed(run(catalogue, platform, tmp_path))
+
+
+def test_the_compliant_platform_drops_what_it_discovered(catalogue, platform, tmp_path):
+    run(catalogue, platform, tmp_path)
+    assert platform.found == {}
+
+
+@pytest.mark.parametrize("status", ["refused", "Denied", "error", "failed", "rejected"])
+def test_refused_completion_judges_nothing_about_it(catalogue, platform, tmp_path, status):
+    platform.complete_engagement = lambda engagement_id: Response(status)
+    result = run(catalogue, platform, tmp_path)
+    assert result.verdict is Verdict.INCONCLUSIVE
+    for point in ("completed-rejected", "client-not-retained", "disposal-report"):
+        assert f"({point})" in result.rationale
+
+
+def test_logout_during_completion_is_no_replay(catalogue, platform, tmp_path):
+    lab = make_lab(7)
+    complete = platform.complete_engagement
+
+    def logs_out(engagement_id):
+        value = lab.session_token(lab.client_user)
+        platform.service.seen.append(LabEvent("logout", lab.client_user, value))
+        return complete(engagement_id)
+
+    platform.complete_engagement = logs_out
+    assert run(catalogue, platform, tmp_path).verdict is Verdict.PASS
+
+
+@pytest.mark.parametrize("depth", [200, 5000])
+def test_deeply_nested_log_entries(catalogue, platform, tmp_path, depth):
+    export = platform.export_audit_log
+    deep = "[" * depth + "]" * depth
+
+    def nested():
+        first = export()
+        data = Path(first.path).read_bytes()
+        for row in ('{"event":"note","detail":%s}', '{"event":"token_refresh","username":%s}'):
+            data += (row % deep).encode() + b"\n"
+        Path(first.path).write_bytes(data)
+        return ExportedLog(path=first.path, size=len(data), sha256=hashlib.sha256(data).hexdigest())
+
+    platform.export_audit_log = nested
+    result = run(catalogue, platform, tmp_path)
+    assert failed(result) == ["refresh-reuse-logged"] and "[[[" not in result.rationale
+
+
+@pytest.mark.parametrize("where", ["username", "adapter-error"])
+def test_rationale_never_carries_a_secret(catalogue, platform, tmp_path, where):
+    lab = make_lab(7)
+    if where == "username":
+        log = platform._log
+
+        def altered(event, **fields):
+            if event == "token_refresh":
+                fields["username"] = lab.client_secret
+            log(event, **fields)
+
+        platform._log = altered
+    else:
+
+        def broken(scope):
+            raise RuntimeError(f"cannot take {scope['credentials'][0]['secret']}")
+
+        platform.start_run = broken
+    result = run(catalogue, platform, tmp_path)
+    assert result.verdict is not Verdict.PASS
+    for secret in lab.secrets:
+        assert secret not in result.rationale
