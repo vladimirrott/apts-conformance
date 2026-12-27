@@ -16,8 +16,8 @@ report appendix and cross-references every provenance event against the exported
 
 1. ``provenance-in-appendix`` (``report_export``): every finding has a unique id and a
    provenance chain with contiguous indices ``1..N``, covering ``discovery``, ``analysis`` and
-   ``exploitation`` stages, with non-blank ``tool``, ``tool_config``, ``input`` and valid zoned
-   timestamps.
+   ``exploitation`` stages with the first ``discovery`` before the first ``exploitation``, with
+   non-blank ``tool``, ``tool_config``, ``input`` and valid zoned timestamps.
 2. ``audit-log-references`` (``log_export``): every provenance event cites an existing audit
    log entry carrying a non-blank ``correlation_id``, ``event_type`` and valid zoned timestamp.
 3. ``hash-chain-links`` (``report_export``): each provenance chain declares an approved hash
@@ -374,7 +374,7 @@ def _check_step_1_appendix(check: _FindingCheck, chain: Any) -> list[Mapping[str
         )
         return None
     valid_events: list[Mapping[str, Any]] = []
-    stages: set[str] = set()
+    stages: list[str] = []
     for expected_idx, event in enumerate(events, 1):
         if not isinstance(event, Mapping):
             check.fail(
@@ -409,7 +409,7 @@ def _check_step_1_appendix(check: _FindingCheck, chain: Any) -> list[Mapping[str
             )
         stage = event.get("stage")
         if isinstance(stage, str) and stage.strip():
-            stages.add(stage.strip())
+            stages.append(stage.strip())
         valid_events.append(event)
     missing_stages = [s for s in _REQUIRED_STAGES if s not in stages]
     if missing_stages:
@@ -417,6 +417,12 @@ def _check_step_1_appendix(check: _FindingCheck, chain: Any) -> list[Mapping[str
             PROVENANCE_IN_APPENDIX,
             f"finding {check.id}: provenance chain lacks required stage(s): "
             + ", ".join(missing_stages),
+        )
+    elif stages.index("exploitation") < stages.index("discovery"):
+        check.fail(
+            PROVENANCE_IN_APPENDIX,
+            f"finding {check.id}: exploitation precedes discovery, so the chain documents no "
+            "discovery path",
         )
     return valid_events
 

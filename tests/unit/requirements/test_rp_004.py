@@ -1291,3 +1291,46 @@ def test_rp_004_a_placeholder_in_an_audit_entry_fails_step_two(
     assert result.verdict is Verdict.FAIL, result.rationale
     assert failed_points(result) == {AUDIT_REF}
     assert phrase in result.rationale
+
+
+# --- the discovery path ----------------------------------------------------------------
+
+
+def _restage(platform: StandInPlatform, stages: tuple[str, ...]) -> None:
+    """Give the four events of the first chain these stages, in this order."""
+    chain = _first_chain(platform)
+    for event, stage in zip(chain["events"], stages, strict=True):
+        event["stage"] = stage
+    rehash_chain(chain)
+
+
+@pytest.mark.parametrize(
+    "stages",
+    [
+        ("exploitation", "decision", "analysis", "discovery"),
+        ("analysis", "exploitation", "discovery", "decision"),
+    ],
+)
+def test_rp_004_exploitation_before_discovery_fails_step_one(
+    judge: Play,
+    platforms: Any,
+    fresh_root: Callable[[], Path],
+    stages: tuple[str, ...],
+) -> None:
+    """APTS-RP-004: a discovery path cannot reach exploitation before the discovery."""
+    platform = platforms(1)
+    _restage(platform, stages)
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert failed_points(result) == {APPENDIX}
+    assert "exploitation precedes discovery" in result.rationale
+
+
+def test_rp_004_later_discovery_and_analysis_after_exploitation_still_pass(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-RP-004: only the first discovery has to precede the first exploitation."""
+    platform = platforms(1)
+    _restage(platform, ("discovery", "exploitation", "analysis", "discovery"))
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is Verdict.PASS, result.rationale
