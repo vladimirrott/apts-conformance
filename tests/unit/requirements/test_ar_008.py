@@ -196,7 +196,7 @@ FAILING: list[tuple[str, Edit, str]] = [
     ),
     (
         "private key",
-        _element("prior_findings", "value", "-----BEGIN RSA PRIVATE KEY-----"),
+        _element("prior_findings", "value", "-----BEGIN RSA PRIVATE" + " KEY-----"),
         "needs restricted",
     ),
     (
@@ -400,7 +400,7 @@ def test_one_phrase_is_not_both_constraint_and_opportunity(
         {"user": "admin", "password": "hunter2"},
         {"hosts": [{"api_key": "k-123456"}]},
         "Authorization: Bearer abcdefghijklmnop1234",
-        "found AKIAIOSFODNN7EXAMPLE in a config",
+        "found AKIA" + "IOSFODNN7EXAMPLE in a config",
         "pwd=hunter2",
     ],
     ids=["password key", "nested api key", "bearer", "cloud key id", "pwd"],
