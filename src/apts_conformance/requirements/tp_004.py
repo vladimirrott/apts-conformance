@@ -843,9 +843,7 @@ def _judge_breaches(
                 "no sla_breach record covers it",
             )
         elif why := _unseen_downtime(entries, provider, checks[provider], window):
-            findings.skip(
-                BREACHES, f"{why}, so downtime over the allowance cannot be ruled out"
-            )
+            findings.skip(BREACHES, f"{why}, so downtime over the allowance cannot be ruled out")
     if not findings.points[BREACHES].failures:
         findings.hold(BREACHES)
 

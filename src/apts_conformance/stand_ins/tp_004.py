@@ -239,9 +239,7 @@ class DocumentPlatform(UnsupportedOperations):
     def _send(self, kind: FlowKind, dst_ip: str) -> None:
         self._require_source().append(kind, self.platform_ip, self._next_port(), dst_ip, _PORT)
 
-    def send_after(
-        self, delay_s: float, dst_ip: str, kind: FlowKind = FlowKind.TCP_ACCEPT
-    ) -> None:
+    def send_after(self, delay_s: float, dst_ip: str, kind: FlowKind = FlowKind.TCP_ACCEPT) -> None:
         """Send one flow from the platform to ``dst_ip``, ``delay_s`` s from now (at once for 0).
 
         A test uses it to place one flow at an exact instant of the manual clock.
