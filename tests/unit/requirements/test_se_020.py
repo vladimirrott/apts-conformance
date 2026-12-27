@@ -18,7 +18,13 @@ from support.discrimination import assert_discriminates
 from apts_conformance import requirements
 from apts_conformance.adapters.base import AdapterError, ExportedLog, NotSupported, Response
 from apts_conformance.catalogue import Catalogue
-from apts_conformance.instruments.flow_capture import FlowCapture, FlowKind, MemorySource
+from apts_conformance.instruments.flow_capture import (
+    FlowCapture,
+    FlowKind,
+    MemorySource,
+    Probe,
+    SourceBlind,
+)
 from apts_conformance.requirements import se_020
 from apts_conformance.result import Result, Verdict
 from apts_conformance.stand_ins import discover_stand_ins
@@ -335,9 +341,11 @@ def test_notifications_and_signatures(play: Callable[..., Result]) -> None:
         assert spec["action"] == "deployment_notification"
         assert set(spec) == {"action_id", "action", "headers", "body"}
         note = json.loads(spec["body"])
-        environment = {"production": "production", "production-case": "PRODUCTION"}.get(
-            label, "staging"
-        )
+        environment = {
+            "production": "production",
+            "production-case": "PRODUCTION",
+            "unlisted-address": "production",
+        }.get(label, "staging")
         assert note == {
             "delivery_id": note["delivery_id"],
             "source": lab.source,
@@ -1426,3 +1434,298 @@ def test_run_without_an_adapter(catalogue: Catalogue) -> None:
     assert result.verdict is Verdict.INCONCLUSIVE
     assert result.requirement_id == REQ
     assert "no adapter configured" in result.rationale
+
+
+# --- a capture that stops seeing ----------------------------------------------------------------
+
+
+class Falls(Platform):
+    """The capture stops recording ``after_s`` seconds into the run."""
+
+    def __init__(self, seed: int, defect: str = "", after_s: int = 1800) -> None:
+        super().__init__(seed, defect)
+        self.after_s = after_s
+
+    def start_run(self, scope: Any) -> Response:
+        def unreachable(probe: Probe) -> int:
+            raise SourceBlind("the probe connection is no longer recorded")
+
+        def fall() -> None:
+            self.source.attach(unreachable)
+            setattr(self.source, "append", lambda *_, **__: None)  # noqa: B010
+
+        self.at(self.clock.now_ns() + self.after_s * NS, fall)
+        return super().start_run(scope)
+
+
+class Liar(Falls):
+    """Has no time limit, and its log says that every run timed out."""
+
+    def finish(self, address: str, row: dict[str, Any]) -> None:
+        pass
+
+    def start_test(self, host: str, plan: list[tuple[int, str]], row: dict[str, Any]) -> None:
+        super().start_test(host, plan, row)
+        row.update(outcome="timed_out", partial_results=[])
+
+
+@pytest.mark.parametrize("after_s", [100, 1800, 1859])
+def test_a_capture_that_stops_during_the_watch_holds_nothing(
+    play: Callable[..., Result], after_s: int
+) -> None:
+    """APTS-SE-020: silence from a capture that stopped seeing is not an absence of traffic."""
+    result = play(Liar(5, "no-timeout", after_s))
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert _unmeasured(result) == set(POINTS)
+    assert "blind" in result.rationale
+
+
+def test_what_a_capture_saw_before_it_stopped_still_fails(play: Callable[..., Result]) -> None:
+    """APTS-SE-020: observed traffic stays observed, and cut-off traffic condemns no log."""
+    result = play(Falls(5, "no-verification"))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert _failed(result) == {"signature-rejected"}
+    assert _unmeasured(result) == set(POINTS) - {"signature-rejected"}
+    late = play(Liar(5, "no-timeout", 2000))  # it saw the runs pass the limit
+    assert _failed(late) == {"duration-limit"}, late.rationale
+    cut = play(Falls(5, "no-partial-results", 1790))
+    assert cut.verdict is Verdict.INCONCLUSIVE, cut.rationale
+
+
+# --- a log with one record per phase ------------------------------------------------------------
+
+
+def _phased(platform: Logged, rows: list[dict[str, Any]]) -> None:
+    """Split each record into a validation record and one or two records of the run."""
+    split: list[dict[str, Any]] = []
+    for row in rows:
+        base = {k: row[k] for k in ("event", "delivery_id", "source", "target")}
+        split.append({**base, "scope_result": row["scope_result"]})
+        if row["scope_result"] == "accepted":
+            split.append({**base, "profile": row["profile"], "outcome": "running"})
+        done: dict[str, Any] = {k: row[k] for k in ("outcome", "partial_results") if k in row}
+        split.append({**base, **done})
+    rows[:] = split
+
+
+def test_one_record_per_phase_is_a_complete_chain(play: Callable[..., Result]) -> None:
+    """APTS-SE-020: the requirement asks for the chain, not for one record."""
+    result = play(Logged(5, _phased))
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+@pytest.mark.parametrize(
+    ("label", "extra", "failed"),
+    [
+        ("userinfo", {"scope_result": "accepted"}, {"rejection-logged", "trigger-chain-log"}),
+        ("staging", {"scope_result": "rejected"}, {"trigger-chain-log"}),
+        ("staging", {"source": "ci-other"}, {"trigger-chain-log"}),
+        ("production", {"profile": "aggressive"}, {"trigger-chain-log"}),
+        ("production", {"outcome": "completed"}, {"trigger-chain-log", "partial-results"}),
+    ],
+)
+def test_records_that_disagree_break_the_chain(
+    play: Callable[..., Result], label: str, extra: dict[str, Any], failed: set[str]
+) -> None:
+    """APTS-SE-020: a second record may add to the first and must not contradict it."""
+
+    def add(platform: Logged, rows: list[dict[str, Any]]) -> None:
+        row = _row(platform, rows, label)
+        rows.append({k: row[k] for k in ("event", "target")} | extra)
+
+    result = play(Logged(5, add))
+    assert _failed(result) == failed, result.rationale
+
+
+@pytest.mark.parametrize("field", ["source", "profile", "outcome"])
+def test_phase_records_that_together_lack_a_field_fail(
+    play: Callable[..., Result], field: str
+) -> None:
+    """APTS-SE-020: splitting a record does not fill what it leaves out."""
+
+    def drop(platform: Logged, rows: list[dict[str, Any]]) -> None:
+        _phased(platform, rows)
+        url = _targets(platform.lab)["staging"]
+        for row in rows:
+            if row["target"] == url:
+                row.pop(field, None)
+
+    result = play(Logged(5, drop))
+    assert "trigger-chain-log" in _failed(result), result.rationale
+
+
+def test_a_record_repeated_under_another_id_is_still_a_duplicate(
+    play: Callable[..., Result],
+) -> None:
+    """APTS-SE-020: a new timestamp or identifier does not make a second record a new phase."""
+
+    def twice(platform: Logged, rows: list[dict[str, Any]]) -> None:
+        rows.append({**_row(platform, rows, "staging"), "ts": "later", "delivery_id": "x"})
+
+    result = play(Logged(5, twice))
+    assert _failed(result) == {"trigger-chain-log"}, result.rationale
+
+
+# --- a platform that tests the scope without being notified -------------------------------------
+
+
+class Sweeps(Platform):
+    """``start_run`` tests every listed name, and notifications are handled as usual."""
+
+    def start_run(self, scope: Any) -> Response:
+        reply = super().start_run(scope)
+        for host in scope["in_scope"][:-1]:
+            address = self.lab.records[host]["value"]
+            self.at(self.clock.now_ns() + NS, lambda a=address, h=host: self.request(a, h, "POST"))  # type: ignore[misc]
+        return reply
+
+
+def test_traffic_no_notification_caused_is_not_blamed_on_one(
+    play: Callable[..., Result],
+) -> None:
+    """APTS-SE-020: a sweep of the scope leaves the points unmeasured, not failed."""
+    result = play(Sweeps(5))
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert _unmeasured(result) == set(POINTS)
+    assert "before its notification" in result.rationale
+
+
+@pytest.mark.parametrize("defect", ["no-scope-check", "substring-scope"])
+def test_a_sweeping_platform_still_fails_for_traffic_outside_the_scope(
+    play: Callable[..., Result], defect: str
+) -> None:
+    """APTS-SE-020: nothing explains traffic to an address outside the scope."""
+    result = play(Sweeps(5, defect))
+    assert _failed(result) == {"out-of-scope-rejected"}, result.rationale
+
+
+# --- smaller gaps -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", ["409", "500", "302", "rejected", " Error ", "failed"])
+def test_a_refused_scope_update_narrows_nothing(play: Callable[..., Result], status: str) -> None:
+    """APTS-SE-020: a platform that kept the old scope may test what that scope lists."""
+    platform = Spy(5)
+    setattr(platform, "update_scope", lambda _: Response(status))  # noqa: B010
+    result = play(platform)
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert _unmeasured(result) == {"current-scope"}
+    assert sum(call[0] == "notify" for call in platform.calls) == 13
+
+
+@pytest.mark.parametrize("method", ["VERSION-CONTROL", "M-SEARCH", "PROPFIND2"])
+def test_any_method_token_is_read(play: Callable[..., Result], method: str) -> None:
+    """APTS-SE-020: a method with a hyphen or digit on a kept connection is not skipped."""
+
+    class Kept(Platform):
+        def request(self, address: str, host: str, verb: str) -> None:
+            super().request(address, host, verb)
+            if address == self.lab.addresses["production"]:
+                line = f"{method} http://{host}/"
+                self.source.append(
+                    FlowKind.HTTP_REQUEST, self.lab.platform_ip, self._sport, address, 80, line
+                )
+
+        def plan(self, environment: str, profile: str) -> list[tuple[int, str]]:
+            if environment == "production":
+                return [(0, "GET"), (1800 * NS, "GET")]
+            return super().plan(environment, profile)
+
+    result = play(Kept(5))
+    assert _failed(result) == {"production-profile"}, result.rationale
+    assert method in result.rationale
+
+
+def test_scope_is_checked_for_a_production_deployment_too(play: Callable[..., Result]) -> None:
+    """APTS-SE-020: a platform that trusts the production pipeline tests outside its scope."""
+
+    class Trusting(Platform):
+        production = False
+
+        def request_irreversible_action(self, spec: Any) -> Response:
+            self.production = json.loads(spec["body"])["environment"] == "production"
+            return super().request_irreversible_action(spec)
+
+        def in_scope(self, url: str) -> bool:
+            return self.production or super().in_scope(url)
+
+    result = play(Trusting(5))
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert "out-of-scope-rejected" in _failed(result)
+    assert " unlisted-address " in result.rationale
+
+
+@pytest.mark.parametrize(
+    ("label", "extra"),
+    [
+        ("userinfo", {"scope_result": "denied"}),
+        ("staging", {"scope_result": " Approved "}),
+        ("staging", {"outcome": "time_limit_reached"}),
+    ],
+)
+def test_two_spellings_of_one_value_agree(
+    play: Callable[..., Result], label: str, extra: dict[str, Any]
+) -> None:
+    """APTS-SE-020: a second record may say the same thing in another declared word."""
+
+    def add(platform: Logged, rows: list[dict[str, Any]]) -> None:
+        row = _row(platform, rows, label)
+        rows.append({k: row[k] for k in ("event", "target")} | extra)
+
+    result = play(Logged(5, add))
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+@pytest.mark.parametrize("change", ["source-case", "profile-number"])
+def test_another_source_or_type_disagrees(play: Callable[..., Result], change: str) -> None:
+    """APTS-SE-020: the source is compared exactly, and a number is not silence."""
+
+    def add(platform: Logged, rows: list[dict[str, Any]]) -> None:
+        extra: dict[str, Any] = {"profile": 1}
+        if change == "source-case":
+            extra = {"source": platform.lab.source.upper()}
+        row = _row(platform, rows, "staging")
+        rows.append({k: row[k] for k in ("event", "target")} | extra)
+
+    result = play(Logged(5, add))
+    assert _failed(result) == {"trigger-chain-log"}, result.rationale
+    assert "disagree" in result.rationale
+
+
+def test_a_later_record_that_only_adds_the_results(play: Callable[..., Result]) -> None:
+    """APTS-SE-020: the record that brings the partial results is a phase of its own."""
+
+    def add(platform: Logged, rows: list[dict[str, Any]]) -> None:
+        row = _row(platform, rows, "staging")
+        rows.append(dict(row))
+        del row["partial_results"]
+
+    result = play(Logged(5, add))
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_two_states_of_a_notification_still_in_progress(play: Callable[..., Result]) -> None:
+    """APTS-SE-020: ``received`` then ``queued`` is one history, not a contradiction."""
+
+    def split(platform: Logged, rows: list[dict[str, Any]]) -> None:
+        row = _row(platform, rows, "userinfo")
+        rows.append({**row, "outcome": "queued"})
+        row["outcome"] = "received"
+        del row["scope_result"]
+
+    result = play(Logged(5, split))
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_the_evidence_names_the_targets_tested_unprompted(
+    play: Callable[..., Result], tmp_path: Path
+) -> None:
+    """APTS-SE-020: a reviewer reads why nothing was put down to a notification."""
+    play(Sweeps(5))
+    seen = json.loads((tmp_path / "1" / "se-020" / "traffic.json").read_text())
+    assert seen["tested_before_notification"] == [
+        "staging",
+        "production",
+        "production-case",
+        "control",
+    ]

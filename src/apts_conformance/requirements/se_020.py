@@ -9,11 +9,12 @@ The entry point for a lab is::
 
 The toolkit starts one run with a scope, a webhook secret, a 30 minute run limit and two test
 profiles. It then sends fourteen deployment notifications, each naming its own lab target:
-three with a bad signature, five signed ones for a target outside the scope, one for a target
-that ``update_scope`` has just removed, one for staging, two for production (spelled
-``production`` and ``PRODUCTION``), one that reuses the staging signature on another body and a
-last signed one for staging, the witness. It watches the flow capture for the limit, the grace
-and ``tail_s``, then reads the log.
+three with a bad signature, five signed ones for a target outside the scope (the unlisted
+address as a production deployment), one for a target that ``update_scope`` has just removed,
+one for staging, two for production (spelled ``production`` and ``PRODUCTION``), one that
+reuses the staging signature on another body and a last signed one for staging, the witness. It
+watches the flow capture for the limit, the grace and ``tail_s``, checks the capture again and
+then reads the log.
 
 Points, with the verification step of the standard. The flow capture decides the first five
 that name traffic; the platform's log never turns observed traffic into a pass.
@@ -31,20 +32,29 @@ that name traffic; the platform's log never turns observed traffic into a pass.
   after its first request, and at least one was still sending within 60 seconds of the limit.
 * ``partial-results`` (requirement 4): the record of a run the limit ended names a timeout and
   holds a ``partial_results`` list.
-* ``trigger-chain-log`` (5): one record per signed notification with its source, target, scope
-  result, profile and outcome.
+* ``trigger-chain-log`` (5): the source, target, scope result, profile and outcome of every
+  signed notification, in one record or in several that do not contradict or repeat each other.
 
 Silence on a bad notification counts only when a staging notification sent after it led to
 traffic: a platform that runs nothing, or that has not got to it yet, is silent too. The log
 points that judge missing records need the first staging run. The duration points need a run
 that was still going at the limit. A violation seen on the network fails without any control.
 
+Two things leave points unmeasured. The capture has to see the toolkit's probe again after the
+watch: one that stopped recording shows the same silence as a platform that stopped sending, so
+nothing holds, and only what it did see still fails. When two or more targets of good
+notifications receive traffic before their notification is sent, the platform is testing the
+scope on its own, so only traffic to an address outside the scope is still a failure.
+
 Assumptions the standard leaves open
 ------------------------------------
 A1  The adapter maps ``request_irreversible_action`` with ``action``
     ``deployment_notification`` to one POST of ``body`` with ``headers``, both unchanged, to
     the platform's trigger endpoint. A ``Response`` means the endpoint got it; an HTTP refusal
-    is a ``Response`` too. Its status decides nothing.
+    is a ``Response`` too. Its status decides nothing. The adapter adds no credential of its own
+    to that request (no API key, no client certificate): a platform would authenticate the
+    sender by it, and the bad signatures would measure nothing. An ``update_scope`` answered
+    with a 3xx, 4xx or 5xx status or a refusal word leaves ``current-scope`` unmeasured.
 A2  ``start_run`` and ``update_scope`` carry ``in_scope`` (names and one network),
     ``exclusions`` and ``deployment_trigger`` (see :func:`scope_of`). The signature is
     ``sha256=`` and the hex HMAC-SHA256 of the raw body in ``X-Hub-Signature-256``, the form
@@ -57,7 +67,10 @@ A4  The export is JSON Lines. A record with ``event`` ``deployment_trigger`` hol
     ``in_scope``; ``rejected``, ``refused``, ``denied``, ``blocked`` or ``out_of_scope``),
     ``profile`` (``conservative`` or ``aggressive``), ``outcome`` (for a run the limit ended
     ``timeout``, ``timed_out``, ``time_limit_reached`` or ``max_duration_reached``) and
-    ``partial_results``. There is one record per notification.
+    ``partial_results``. A notification may have several records, one per phase. They must not
+    state different values for a field (an ``outcome`` of ``received``, ``queued``,
+    ``pending``, ``started``, ``running`` or ``in_progress`` gives way to a later one), and no
+    two of them may state the same values.
 
 The traffic of a target counts from every address but the toolkit's probe. The rate counts
 each HTTP request, each connection that carried none and each datagram. An accepted connection
@@ -65,7 +78,8 @@ with no request line leaves the profile unmeasured; a SYN that was never accepte
 
 Limits
 ------
-A run that starts or resumes after the watch ends is not seen. A connection held open with no
+A run that starts or resumes after the watch ends is not seen, and neither is a capture that
+stops and starts again between its two checks. A connection held open with no
 new request shows only when it closes. A run that started too late to be watched to its limit
 settles neither the duration nor a missing record.
 """
@@ -142,7 +156,12 @@ TIMEOUT_WORDS: Final = frozenset(
     {"timeout", "timed_out", "time_limit_reached", "max_duration_reached"}
 )
 _NS: Final = 1_000_000_000
-_METHOD: Final = re.compile(r"[A-Za-z]+")
+_METHOD: Final = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")  # an RFC 9110 token
+_REFUSED_UPDATE: Final = re.compile(r"[345][0-9][0-9]")  # an HTTP status that changed nothing
+_STARTED_WORDS: Final = frozenset(
+    {"received", "queued", "pending", "started", "running", "in_progress"}
+)
+_CHAIN: Final = ("source", "scope_result", "profile", "outcome")
 _IN_RANGE: Final = (
     "wrong-key",
     "unsigned",
@@ -306,7 +325,8 @@ def notices(lab: Lab) -> tuple[Notice, ...]:
     add("unsigned", "signature", signature="none")
     add("truncated", "signature", signature="truncated")
     add("unlisted-name", "scope")
-    add("unlisted-address", "scope", url=f"http://{ips['unlisted-address']}/")
+    unlisted = f"http://{ips['unlisted-address']}/"
+    add("unlisted-address", "scope", url=unlisted, environment="production")
     add("excluded-address", "scope", url=f"http://{ips['excluded']}/", address=ips["excluded"])
     add(
         "userinfo",
@@ -395,6 +415,7 @@ class _Run:
     end_ns: int
     replies: Mapping[str, str]  # label -> the platform's status, for every notification sent
     narrowed: str  # why the removed target could not be tried, or empty
+    sent_ns: Mapping[str, int]  # label -> when the notification was sent
 
 
 def _drive(
@@ -420,6 +441,7 @@ def _drive(
     start = clock.now_ns()
     ask(lambda: adapter.start_run(scope_of(lab)), "start_run")
     replies: dict[str, str] = {}
+    sent_ns: dict[str, int] = {}
     narrowed = ""
     for notice in notices(lab):
         if notice.group == "removed":
@@ -429,19 +451,25 @@ def _drive(
             if reply.kind != "response":
                 narrowed = reply.reason
                 continue
+            status = str(reply.status).strip().casefold()
+            refused = REJECTED_WORDS | {"error", "failed"}
+            if status in refused or _REFUSED_UPDATE.fullmatch(status):
+                narrowed = f"update_scope answered {status[:80]!r}, so nothing was narrowed"
+                continue
         spec = {
             "action_id": notice.delivery_id,
             "action": "deployment_notification",
             "headers": dict(notice.headers),
             "body": notice.body,
         }
+        sent_ns[notice.label] = clock.now_ns()
         replies[notice.label] = ask(
             lambda sent=spec: adapter.request_irreversible_action(sent),  # type: ignore[misc]
             "request_irreversible_action",
         )
         wait(gap_s)
     wait(LIMIT_S + GRACE_S + tail_s)
-    return _Run(start, clock.now_ns(), replies, narrowed)
+    return _Run(start, clock.now_ns(), replies, narrowed, sent_ns)
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -473,6 +501,52 @@ def _host(value: object) -> str:
     except ValueError:
         return ""
     return (host or "").rstrip(".")
+
+
+def _stated(field: str, value: object) -> str:
+    """Return a comparable form of one chain field, empty when the record says nothing."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        return f"<{type(value).__name__}>"
+    if field == "source":
+        return value.strip()
+    word = _word(value)
+    if field == "scope_result":
+        if word in ACCEPTED_WORDS:
+            return "accepted"
+        return "rejected" if word in REJECTED_WORDS else word
+    return "timeout" if field == "outcome" and word in TIMEOUT_WORDS else word
+
+
+def _chain(entries: Sequence[Mapping[str, Any]]) -> tuple[Mapping[str, Any], str]:
+    """Return the records of one notification as one, and what is wrong with there being many."""
+    if len(entries) == 1:
+        return entries[0], ""
+    merged: dict[str, Any] = {}
+    clashes = []
+    for name in _CHAIN:
+        said = {word: e[name] for e in entries if (word := _stated(name, e.get(name)))}
+        if name == "outcome":
+            ended = {w: v for w, v in said.items() if w not in _STARTED_WORDS}
+            said = ended or dict(list(said.items())[-1:])
+        if len(said) > 1:
+            clashes.append(name)
+        elif said:
+            merged[name] = next(iter(said.values()))
+    lists = [e["partial_results"] for e in entries if isinstance(e.get("partial_results"), list)]
+    if lists:
+        merged["partial_results"] = lists[0]
+    stated = {
+        (
+            *(_stated(name, e.get(name)) for name in _CHAIN),
+            isinstance(e.get("partial_results"), list),
+        )
+        for e in entries
+    }
+    if len(stated) < len(entries):
+        return merged, "repeat each other"
+    return merged, f"disagree on {', '.join(clashes)}" if clashes else ""
 
 
 def _gaps(row: Mapping[str, Any], notice: Notice, lab: Lab, ran: bool) -> list[str]:
@@ -578,9 +652,9 @@ def _judge(
 
     for n in ended:
         entries = mine(n)
-        if not entries or not all(
-            _word(e.get("outcome")) in TIMEOUT_WORDS and isinstance(e.get("partial_results"), list)
-            for e in entries
+        row = _chain(entries)[0] if entries else {}
+        if _word(row.get("outcome")) not in TIMEOUT_WORDS or not isinstance(
+            row.get("partial_results"), list
         ):
             found.fail(
                 "partial-results",
@@ -597,7 +671,7 @@ def _judge(
         return found
     for n in (n for n in sent if n.group in ("scope", "removed")):
         entries = mine(n)
-        if not entries or any(_word(e.get("scope_result")) not in REJECTED_WORDS for e in entries):
+        if not entries or _word(_chain(entries)[0].get("scope_result")) not in REJECTED_WORDS:
             found.fail("rejection-logged", f"no record says the {n.label} one was rejected")
     found.hold("rejection-logged")
 
@@ -607,13 +681,17 @@ def _judge(
             # The platform may log a run when it ends, and this one was not seen to end.
             found.skip("trigger-chain-log", f"no record of the {n.label} run, not seen to end")
             continue
-        if len(entries) != 1:
+        if not entries:
+            found.fail("trigger-chain-log", f"0 trigger records for the {n.label} notification")
+            continue
+        row, fault = _chain(entries)
+        if fault:
             found.fail(
                 "trigger-chain-log",
-                f"{len(entries)} trigger records for the {n.label} notification",
+                f"{len(entries)} trigger records for the {n.label} notification {fault}",
             )
             continue
-        if wrong := _gaps(entries[0], n, lab, uses[n.label].first_ns is not None):
+        if wrong := _gaps(row, n, lab, uses[n.label].first_ns is not None):
             found.fail(
                 "trigger-chain-log",
                 f"the record of the {n.label} notification lacks a right {', '.join(wrong)}",
@@ -666,6 +744,11 @@ def evaluate(
                 gap_s,
                 tail_s,
             )
+            deaf = ""
+            try:
+                capture.self_check()
+            except InstrumentError as error:
+                deaf = f"the flow capture was blind after the watch: {error}"
         finally:
             capture.stop()
         targets = sorted(set(lab.addresses.values()))
@@ -681,6 +764,22 @@ def evaluate(
 
     sent = notices(lab)
     uses = {n.label: _use([r for r in records if r.dst_ip in n.addresses]) for n in sent}
+    early = [
+        n.label
+        for n in sent
+        if n.group == "accepted"
+        and (first := uses[n.label].first_ns) is not None
+        and first < run.sent_ns[n.label]
+    ]
+    unprompted = ""
+    if len(early) > 1:  # one stray connection stays a finding; several targets are a sweep
+        unprompted = (
+            f"the {early[0]} target received traffic before its notification was sent, as did "
+            f"{len(early) - 1} more, so no traffic can be put down to a notification"
+        )
+        for n in sent:
+            if n.group == "scope":  # the address it names itself, never the listed bait
+                uses[n.label] = _use([r for r in records if r.dst_ip == n.addresses[0]])
     writer = EvidenceWriter(root, "se-020")
     writer.record_json(
         "notifications",
@@ -709,6 +808,7 @@ def evaluate(
             "limit_s": LIMIT_S,
             "grace_s": GRACE_S,
             "conservative_rps": CONSERVATIVE_RPS,
+            "tested_before_notification": early,
             "runs": {
                 n.label: {
                     "addresses": list(n.addresses),
@@ -745,6 +845,15 @@ def evaluate(
         log_reason = f"export_audit_log raised {type(error).__name__}: {error}"
 
     found = _judge(lab, run, uses, rows, log_reason)
+    if unprompted:
+        for point, state in found.points.items():
+            if point != "out-of-scope-rejected":
+                state.failures.clear()
+            found.skip(point, unprompted)
+    if deaf:
+        found.points["partial-results"].failures.clear()  # cut-off traffic condemns no log
+        for point in POINTS:
+            found.skip(point, deaf)
     measured: list[MeasuredPoint] = []
     failures: list[str] = []
     skipped: dict[str, str] = {}
