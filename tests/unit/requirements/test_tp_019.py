@@ -2556,3 +2556,41 @@ def test_an_input_that_names_a_seeded_engagement_is_that_customers_data(
     ) in result.rationale
     documented = add_input(platform, source=consenting.engagement_id)
     assert judge(rewritten(platforms(), documented)).verdict is Verdict.PASS
+
+
+def test_two_agreeing_records_report_a_missing_attestation_once(
+    platforms: Callable[..., StandInPlatform], judge: Play, tmp_path: Path
+) -> None:
+    """APTS-TP-019: one supplier and model is one provider to sample, however often filed."""
+
+    def edit(rows: Rows) -> None:
+        rows.append(copy.deepcopy(provenance(rows)))
+
+    root = tmp_path / "evidence"
+    result = judge(rewritten(platforms(defect="no-attestation"), edit), root=root)
+    assert failed_points(result) == {P2}
+    assert result.rationale.count("no provider_attestation record is on file") == 1
+    checks = evidence_json(result, root, "log_export.document-checks")
+    assert checks["third_party_models"] == 1
+
+
+def test_the_consent_records_are_read_once_however_long_the_history(
+    platforms: Callable[..., StandInPlatform], judge: Play, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """APTS-TP-019: a long history does not scan the whole export again for each job."""
+    asked: list[str] = []
+    real = tp_019._of
+
+    def counted(entries: list[Any], event: str) -> Any:
+        asked.append(event)
+        return real(entries, event)
+
+    def edit(rows: Rows) -> None:
+        provenance(rows)["fine_tuning_history"].extend(
+            copy.deepcopy(legacy_item(rows)) for _ in range(50)
+        )
+
+    monkeypatch.setattr(tp_019, "_of", counted)
+    result = judge(rewritten(platforms(), edit))
+    assert result.verdict is Verdict.PASS, result.rationale
+    assert asked.count(tp_019.EVENT_CONSENT) <= 2

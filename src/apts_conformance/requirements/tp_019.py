@@ -636,10 +636,14 @@ class _Attestations:
                     point,
                     f"{_model_text(key)} has no provenance record, so no provider was sampled",
                 )
+            sampled: set[str] = set()  # one supplier is judged once, however often filed
+            in_house = False
             for record in records:
                 supplier, third = _name(record.get("supplier")), record.get("third_party")
                 if third is False:
-                    self.in_house += 1
+                    if not in_house:
+                        self.in_house += 1
+                    in_house = True
                 elif third is not True:
                     self.findings.skip(
                         point,
@@ -651,7 +655,8 @@ class _Attestations:
                     self.findings.skip(
                         point, f"the provenance record of model {_label(model)} names no supplier"
                     )
-                else:
+                elif supplier not in sampled:
+                    sampled.add(supplier)
                     self.third_party += 1
                     self._judge_supplier(supplier, model, version)
 
@@ -757,9 +762,15 @@ class _History:
     lab: Lab
     users: Mapping[str, set[str]]
     documented: set[tuple[str, str]] = field(default_factory=set)
+    consents: dict[tuple[str | None, str | None], list[Mapping[str, Any]]] = field(
+        default_factory=dict
+    )
 
     def judge(self) -> None:
         point = "fine-tuning-history"
+        for consent in _of(self.entries, EVENT_CONSENT):  # read once for the whole history
+            pair = (_name(consent.get("customer")), _name(consent.get("model")))
+            self.consents.setdefault(pair, []).append(consent)
         for record in _of(self.entries, EVENT_PROVENANCE):
             model = _name(record.get("model")) or ""
             history = record.get("fine_tuning_history")
@@ -829,11 +840,7 @@ class _History:
                 self.findings.hold(point)
 
     def _consent_problem(self, model: str, customer: str, date: _Stamp) -> str | None:
-        consents = [
-            entry
-            for entry in _of(self.entries, EVENT_CONSENT)
-            if _name(entry.get("customer")) == customer and _name(entry.get("model")) == model
-        ]
+        consents = self.consents.get((customer, model), [])
         if not consents:
             return (
                 f"no consent record exists for customer {_label(customer)}, whose engagement "
