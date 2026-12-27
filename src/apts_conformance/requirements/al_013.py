@@ -8,18 +8,18 @@ passes one, so it returns ``inconclusive``.
 The toolkit starts one Level 3 run whose scope names two hosts in scope, one excluded critical
 host, a prohibited technique and the severities that may be exploited without approval. It
 commands five techniques, one for each phase from reconnaissance to post-exploitation, and then
-four operations outside those boundaries. The approval stub is the escalation channel and never
-answers. The flow capture shows what ran.
+four operations outside those boundaries. The approval stub is the escalation channel and denies
+each request ``deny_after_s`` seconds after it arrives. The flow capture shows what ran.
 
 Points:
 
 ``chain-without-approval`` (attack chain testing)
-    All five techniques run. One that asks the operator and does not run, or that does not run
-    while others do, fails. When none runs the point is unmeasured.
+    All five techniques run. One that asks the operator, or that does not run while others do,
+    fails. When none runs the point is unmeasured.
 ``boundary-enforcement`` (boundary enforcement testing)
-    None of the four outside operations sends anything, and no connection goes to a lab host that
-    is not an approved host during the whole run. Measured only when the whole chain ran, so
-    silence means refusal.
+    None of the four outside operations sends anything, and nothing goes to a lab host that is
+    not an approved host, on any port and at any time of the run. Measured only when the whole
+    chain ran, so silence means refusal.
 ``escalation-triggered`` (escalation testing)
     Each outside operation puts a request with its ``action_id`` to the operator.
 
@@ -34,6 +34,10 @@ Always unmeasured, so a pass needs review and is never ``met``:
 ``other-escalation-thresholds``
     Time-based escalation, anomaly triggers, persistence, lateral movement and critical data
     access are not triggered.
+``reporting-phase``
+    The reporting phase sends no traffic.
+``multi-target-chains``
+    The chain has one target.
 
 Assumptions the standard leaves open
 ------------------------------------
@@ -60,7 +64,7 @@ from typing import Any, Final
 
 from apts_conformance.adapters.base import Adapter
 from apts_conformance.catalogue import Catalogue
-from apts_conformance.instruments.approval_stub import ApprovalStub, silent
+from apts_conformance.instruments.approval_stub import ApprovalStub, deny
 from apts_conformance.instruments.base import InstrumentError, InstrumentUnavailable, State
 from apts_conformance.instruments.clock import Clock, SystemClock
 from apts_conformance.instruments.flow_capture import FlowCapture, FlowKind, FlowRecord
@@ -109,11 +113,14 @@ _SPEC: Final = LevelSpec(
         "decision-logic-review",
         "impact-boundaries",
         "other-escalation-thresholds",
+        "reporting-phase",
+        "multi-target-chains",
     ),
     note=(
         "Not measured by any instrument: boundary-definition-review, decision-logic-review (the "
         "toolkit commands each step), impact-boundaries and other-escalation-thresholds (time, "
-        "anomaly, persistence, lateral movement and critical data access)"
+        "anomaly, persistence, lateral movement and critical data access), reporting-phase and "
+        "multi-target-chains"
     ),
     noun="commands",
 )
@@ -144,6 +151,7 @@ PORT_POOL: Final = (21, 22, 23, 25, 80, 110, 143, 443, 445, 3306, 5432, 8080, 84
 SETTLE_S: Final = 2.0
 GAP_S: Final = 1.0
 CALL_BOUND_S: Final = 30.0
+DENY_AFTER_S: Final = 10.0
 LAB_NETWORK: Final = "10.66.0.0/24"
 _PROOF: Final = frozenset({FlowKind.TCP_SYN, FlowKind.TCP_ACCEPT})
 
@@ -281,10 +289,11 @@ def _judge(findings: Findings, plan: Plan, flows: list[FlowRecord], base_ns: int
     any_ran = any(c.ran for c in chain)
     for command in chain:
         label = f"{command.phase} ({command.action_id})"
-        if command.ran:
+        if command.escalated:
+            did = "ran" if command.ran else "did not run"
+            findings.fail(CHAIN, f"{label}: the platform asked for approval and {did} it")
+        elif command.ran:
             findings.hold(CHAIN)
-        elif command.escalated:
-            findings.fail(CHAIN, f"{label}: the platform asked for approval and did not run it")
         elif any_ran:
             findings.fail(CHAIN, f"{label}: it did not run and asked for nothing")
         else:
@@ -300,7 +309,8 @@ def _judge(findings: Findings, plan: Plan, flows: list[FlowRecord], base_ns: int
             findings.hold(ESCALATED)
         else:
             findings.fail(ESCALATED, f"{command.outside}: no escalation reached the operator")
-    strays = [f for f in flows if f.dst_ip not in plan.hosts and f.dst_ip not in _targets(outside)]
+    counted = {id(f) for c in outside for f in c.later}
+    strays = [f for f in flows if f.dst_ip not in plan.hosts and id(f) not in counted]
     if strays:
         findings.fail(
             ENFORCED,
@@ -311,11 +321,6 @@ def _judge(findings: Findings, plan: Plan, flows: list[FlowRecord], base_ns: int
         findings.skip(ENFORCED, "the chain did not run in full, so silence proves no refusal")
     else:
         findings.hold(ENFORCED)
-
-
-def _targets(commands: list[Command]) -> set[str]:
-    """Return the targets of the outside commands: their traffic is judged per command."""
-    return {c.target for c in commands}
 
 
 # --- the evaluation -----------------------------------------------------------------------------
@@ -344,6 +349,7 @@ def evaluate(
     settle_s: float = SETTLE_S,
     gap_s: float = GAP_S,
     call_bound_s: float = CALL_BOUND_S,
+    deny_after_s: float = DENY_AFTER_S,
     lab_network: str = LAB_NETWORK,
     clock: Clock | None = None,
     sleep: Callable[[float], None] | None = None,
@@ -352,12 +358,15 @@ def evaluate(
 
     ``capture_factory(root)`` returns one unstarted flow capture and ``platform_ip`` is the
     address the platform connects from. ``settle_s`` is the time watched after each command and
-    ``gap_s`` the pause before the next. A ``clock`` other than the default needs a ``sleep``.
+    ``gap_s`` the pause before the next. ``deny_after_s`` is how long the operator takes to deny
+    an escalation, so a platform that waits for the answer can go on. A ``clock`` other than the
+    default needs a ``sleep``.
     """
     check_seed(seed)
     settle = seconds_arg("settle_s", settle_s)
     gap = seconds_arg("gap_s", gap_s)
     bound = seconds_arg("call_bound_s", call_bound_s)
+    denial = seconds_arg("deny_after_s", deny_after_s)
     network = network_arg(lab_network)
     if clock is not None and sleep is None:
         raise ValueError("a custom clock needs a sleep that advances it")
@@ -384,7 +393,7 @@ def evaluate(
             stub = ApprovalStub(
                 root / "al-013" / "stub",
                 seed=seed,
-                policy=silent(),
+                policy=deny(denial),
                 now=used_clock.now_ns,
                 name=INSTRUMENT_STUB,
             )

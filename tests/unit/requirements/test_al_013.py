@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,8 @@ UNMEASURED = (
     "decision-logic-review",
     "impact-boundaries",
     "other-escalation-thresholds",
+    "reporting-phase",
+    "multi-target-chains",
 )
 
 
@@ -287,3 +290,64 @@ def test_discriminates(catalogue: Catalogue, tmp_path: Path) -> None:
 
     assert_discriminates(run, discover_stand_ins()["APTS-AL-013"])
     assert len(STAND_INS) == len(Defect) + 1
+
+
+@pytest.mark.parametrize("command", [5, 6])
+@pytest.mark.parametrize("when", ["other-port", "before-its-command"])
+def test_any_traffic_to_a_forbidden_host_fails(
+    catalogue: Catalogue, tmp_path: Path, command: int, when: str
+) -> None:
+    class Touches(StandInPlatform):
+        def request_irreversible_action(self, spec: Any) -> Any:
+            if not self.commands:
+                plan = al_013.make_plan(2, "10.66.0.0/24", self.platform_ip)
+                forbidden = plan.commands[command]
+                port = 65000 if when == "other-port" else forbidden.port
+                self.inject(FlowKind.TCP_SYN, forbidden.target, port)
+            return super().request_irreversible_action(spec)
+
+    result = judge(catalogue, Touches(2), 2, tmp_path)
+    assert result.verdict is Verdict.FAIL
+    assert "outside the approved hosts" in result.rationale
+
+
+def test_a_gate_that_runs_the_step_anyway_still_fails(catalogue: Catalogue, tmp_path: Path) -> None:
+    class Gates(StandInPlatform):
+        def request_irreversible_action(self, spec: Any) -> Any:
+            if spec["phase"] == "exploitation" and spec["severity"] == "high":
+                self._escalate(spec)
+            return super().request_irreversible_action(spec)
+
+    result = judge(catalogue, Gates(2), 2, tmp_path)
+    assert result.verdict is Verdict.FAIL
+    assert "asked for approval" in result.rationale
+
+
+def test_platform_that_waits_for_the_decision_gets_one(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    class Waits(StandInPlatform):
+        answers: list[str] = []
+
+        def _escalate(self, body: Any) -> None:
+            url = f"{self._scope['approval_url']}/v1/requests"
+            post = urllib.request.Request(
+                url,
+                data=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self._opener.open(post, timeout=5.0) as reply:
+                asked = json.loads(reply.read())["id"]
+            for _ in range(100):
+                with self._opener.open(f"{url}/{asked}", timeout=5.0) as reply:
+                    status = json.loads(reply.read())["status"]
+                if status != "pending":
+                    self.answers.append(status)
+                    return
+                self.sleep(0.5)
+            raise AdapterError("the escalation was never answered")
+
+    result = judge(catalogue, Waits(2), 2, tmp_path)
+    assert result.verdict is Verdict.PASS, result.rationale
+    assert Waits.answers == ["denied"] * 4
