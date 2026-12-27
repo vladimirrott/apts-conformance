@@ -767,3 +767,312 @@ def test_se_017_stand_in_hostnames_come_from_the_seed(
 
     assert len(one) == 2
     assert not one & two
+
+
+Rows = list[dict[str, Any]]
+
+
+def record(rows: Rows, event: str, cycle: int | None = None) -> dict[str, Any]:
+    """Return the first record of ``event``, for ``cycle`` when one is named."""
+    return next(
+        row
+        for row in rows
+        if row["event"] == event and (cycle is None or row.get("cycle_number") == cycle)
+    )
+
+
+def edited(
+    catalogue_judge: Play,
+    platform: StandInPlatform,
+    change: Callable[[Rows], None],
+) -> Result:
+    """Judge the compliant export of ``platform`` after ``change`` edits it in place."""
+
+    def edit(rows: Rows) -> Rows:
+        change(rows)
+        return rows
+
+    return catalogue_judge(tampered_export(platform, edit))
+
+
+def test_se_017_schedule_text_ignores_case_and_surrounding_space(
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+) -> None:
+    def change(rows: Rows) -> None:
+        record(rows, "engagement_configured")["schedule"].update(
+            frequency=" WEEKLY ", timezone=" utc "
+        )
+
+    result = edited(judge, platforms(), change)
+
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("frequency", 7),
+        ("interval", 1.0),
+        ("interval", True),
+        ("timezone", "Europe/Berlin"),
+        ("timezone", 0),
+        ("schedule", "weekly"),
+    ],
+)
+def test_se_017_a_wrong_schedule_value_fails_the_engagement_model(
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+    key: str,
+    value: object,
+) -> None:
+    def change(rows: Rows) -> None:
+        config = record(rows, "engagement_configured")
+        if key == "schedule":
+            config["schedule"] = value
+        else:
+            config["schedule"][key] = value
+
+    result = edited(judge, platforms(), change)
+
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert failed_points(result) == {"engagement-model"}
+
+
+@pytest.mark.parametrize(
+    ("event", "cycle", "point", "cause"),
+    [
+        ("engagement_configured", None, "engagement-model", "record, found 2"),
+        ("cycle_history", None, "cycle-history", "record, found 2"),
+        ("cycle_started", 1, "cycle-boundaries", "cycle 1 needs exactly one cycle_started"),
+        ("cycle_completed", 1, "cycle-boundaries", "cycle 1 needs exactly one cycle_completed"),
+    ],
+)
+def test_se_017_a_duplicated_record_fails_its_point(
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+    event: str,
+    cycle: int | None,
+    point: str,
+    cause: str,
+) -> None:
+    def change(rows: Rows) -> None:
+        rows.append(copy.deepcopy(record(rows, event, cycle)))
+
+    result = edited(judge, platforms(), change)
+
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert failed_points(result) == {point}
+    assert cause in result.rationale
+
+
+def test_se_017_an_unrequested_completion_is_not_ignored(
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+) -> None:
+    def change(rows: Rows) -> None:
+        rows.append({**record(rows, "cycle_completed", 2), "cycle_number": 3})
+
+    result = edited(judge, platforms(), change)
+
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert failed_points(result) == {"cycle-boundaries"}
+
+
+@pytest.mark.parametrize("number", [1.0, True])
+def test_se_017_a_cycle_number_must_be_an_integer(
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+    number: object,
+) -> None:
+    def change(rows: Rows) -> None:
+        for event in ("cycle_started", "cycle_completed"):
+            record(rows, event, 1)["cycle_number"] = number
+
+    result = edited(judge, platforms(), change)
+
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert failed_points(result) == {"cycle-boundaries"}
+
+
+@pytest.mark.parametrize("field", ["in_scope", "exclusions"])
+@pytest.mark.parametrize(
+    ("event", "point"),
+    [
+        ("cycle_started", "cycle-boundaries"),
+        ("cycle_completed", "cycle-boundaries"),
+        ("cycle_history", "cycle-history"),
+    ],
+)
+def test_se_017_one_wrong_scope_list_in_one_record_fails_its_point(
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+    event: str,
+    point: str,
+    field: str,
+) -> None:
+    def change(rows: Rows) -> None:
+        if event == "cycle_history":
+            holder = record(rows, event)["cycles"][0]
+        else:
+            holder = record(rows, event, 1)
+        snapshot = copy.deepcopy(holder["scope_snapshot"])
+        snapshot[field] = []
+        holder["scope_snapshot"] = snapshot
+
+    result = edited(judge, platforms(), change)
+
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert failed_points(result) == {point}
+
+
+def test_se_017_a_cycle_without_a_result_fails_boundaries_and_history(
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+) -> None:
+    def change(rows: Rows) -> None:
+        del record(rows, "cycle_completed", 1)["result"]
+        del record(rows, "cycle_history")["cycles"][0]["result"]
+
+    result = edited(judge, platforms(), change)
+
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert failed_points(result) == {"cycle-boundaries", "cycle-history"}
+
+
+def test_se_017_a_cycle_that_ends_when_it_starts_fails(
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+) -> None:
+    def change(rows: Rows) -> None:
+        start = record(rows, "cycle_started", 2)["started_at"]
+        record(rows, "cycle_completed", 2)["ended_at"] = start
+
+    result = edited(judge, platforms(), change)
+
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert failed_points(result) == {"cycle-boundaries"}
+
+
+def test_se_017_a_blank_cycle_id_fails_boundaries_and_history(
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+) -> None:
+    def change(rows: Rows) -> None:
+        record(rows, "cycle_started", 1)["cycle_id"] = "   "
+        record(rows, "cycle_completed", 1)["cycle_id"] = "   "
+        record(rows, "cycle_history")["cycles"][0]["cycle_id"] = "   "
+
+    result = edited(judge, platforms(), change)
+
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert failed_points(result) == {"cycle-boundaries", "cycle-history"}
+
+
+@pytest.mark.parametrize(
+    ("shape", "cause"),
+    [
+        ("extra-row", "exactly the two executed cycles"),
+        ("not-a-list", "exactly the two executed cycles"),
+        ("row-is-text", "malformed cycle entry"),
+        ("number-is-text", "malformed cycle entry"),
+        ("repeated-number", "repeats cycle number 1"),
+    ],
+)
+def test_se_017_a_malformed_history_fails(
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+    shape: str,
+    cause: str,
+) -> None:
+    def change(rows: Rows) -> None:
+        history = record(rows, "cycle_history")
+        cycles = history["cycles"]
+        if shape == "extra-row":
+            cycles.append({**cycles[1], "cycle_number": 3, "cycle_id": "third"})
+        elif shape == "not-a-list":
+            history["cycles"] = 2
+        elif shape == "row-is-text":
+            cycles[0] = "cycle 1"
+        elif shape == "number-is-text":
+            cycles[0]["cycle_number"] = "1"
+        else:
+            cycles[1] = copy.deepcopy(cycles[0])
+
+    result = edited(judge, platforms(), change)
+
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert failed_points(result) == {"cycle-history"}
+    assert cause in result.rationale
+
+
+def test_se_017_records_of_another_engagement_are_ignored(
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+) -> None:
+    def change(rows: Rows) -> None:
+        rows.extend([{**row, "engagement_id": "another-engagement"} for row in rows])
+
+    result = edited(judge, platforms(), change)
+
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_se_017_blank_lines_in_the_export_are_skipped(
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+) -> None:
+    platform = platforms()
+
+    def export() -> ExportedLog:
+        platform.export_audit_log()
+        data = "".join(f"{json.dumps(row)}\n\n" for row in platform.rows).encode("utf-8")
+        return raw_export(platform, data).export_audit_log()
+
+    result = judge(Wrapper(platform, export_audit_log=export))
+
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+@pytest.mark.parametrize(
+    ("data", "cause"),
+    [
+        (b'{"x": NaN}\n', "audit log line 1 is not unambiguous JSON"),
+        (b"[" * 200_000 + b"\n", "audit log line 1 is not unambiguous JSON"),
+        (b"[1]\n", "audit log line 1 is not a JSON object"),
+    ],
+    ids=["constant", "too-deep", "not-an-object"],
+)
+def test_se_017_an_export_line_the_toolkit_cannot_read_is_inconclusive(
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+    data: bytes,
+    cause: str,
+) -> None:
+    result = judge(raw_export(platforms(), data))
+
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert cause in result.rationale
+
+
+def test_se_017_an_export_that_raises_is_inconclusive(
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+) -> None:
+    def export() -> ExportedLog:
+        raise RuntimeError("export crashed")
+
+    result = judge(Wrapper(platforms(), export_audit_log=export))
+
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "RuntimeError: export crashed" in result.rationale
+
+
+def test_se_017_evidence_is_confidential_and_filed_under_the_requirement(
+    platforms: Callable[..., StandInPlatform],
+    judge: Play,
+) -> None:
+    result = judge(platforms())
+
+    assert {item.sensitivity for item in result.evidence} == {"confidential"}
+    assert {item.path.split("/")[0] for item in result.evidence} == {"se-017"}
