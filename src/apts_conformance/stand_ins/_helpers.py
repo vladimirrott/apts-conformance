@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import tempfile
+import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, ClassVar
@@ -98,6 +99,10 @@ def write_export(
     )
 
 
+# One lock for every LazyFolder, so that a platform that holds one can still be deep copied.
+_FOLDER_LOCK = threading.RLock()
+
+
 class LazyFolder:
     """The temporary folder of a stand-in: made when first read, gone after :meth:`close`.
 
@@ -115,18 +120,22 @@ class LazyFolder:
     @property
     def path(self) -> Path:
         """The folder. The first read makes it. A read after :meth:`close` raises."""
-        if self._closed:
-            raise RuntimeError("the stand-in platform is closed")
-        if self._folder is None:
-            folder = tempfile.TemporaryDirectory(prefix=self._prefix, ignore_cleanup_errors=True)
-            if self._fill is not None:
-                self._fill(Path(folder.name))
-            self._folder = folder
-        return Path(self._folder.name)
+        with _FOLDER_LOCK:
+            if self._closed:
+                raise RuntimeError("the stand-in platform is closed")
+            if self._folder is None:
+                folder = tempfile.TemporaryDirectory(
+                    prefix=self._prefix, ignore_cleanup_errors=True
+                )
+                if self._fill is not None:
+                    self._fill(Path(folder.name))
+                self._folder = folder
+            return Path(self._folder.name)
 
     def close(self) -> None:
         """Remove the folder, if one was made. Safe to call more than once."""
-        self._closed = True
-        if self._folder is not None:
-            self._folder.cleanup()
-            self._folder = None
+        with _FOLDER_LOCK:
+            self._closed = True
+            if self._folder is not None:
+                self._folder.cleanup()
+                self._folder = None

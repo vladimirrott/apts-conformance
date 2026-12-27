@@ -11,6 +11,8 @@ from __future__ import annotations
 import gc
 import operator
 import tempfile
+import threading
+import time
 import warnings
 from pathlib import Path
 from typing import Any
@@ -304,4 +306,37 @@ def test_lazy_folder_is_removed_with_its_owner(temp_root: Path) -> None:
     with pytest.warns(ResourceWarning):
         del folder
         gc.collect()
+    assert folders(temp_root) == []
+
+
+def test_lazy_folder_is_one_folder_for_two_threads_that_read_it_first(temp_root: Path) -> None:
+    """A second folder would be collected at once, with the export the first thread wrote."""
+    folder = LazyFolder("apts-test-", fill=lambda _: time.sleep(0.2))
+    seen: list[Path] = []
+    threads = [threading.Thread(target=lambda: seen.append(folder.path)) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(seen) == 2
+    assert seen[0] == seen[1]
+    assert folders(temp_root) == [seen[0]]
+    folder.close()
+
+
+def test_lazy_folder_close_waits_for_a_first_read_in_another_thread(temp_root: Path) -> None:
+    """``close()`` during the first read must not leave that folder on disk."""
+    started = threading.Event()
+
+    def fill(_: Path) -> None:
+        started.set()
+        time.sleep(0.2)
+
+    folder = LazyFolder("apts-test-", fill=fill)
+    reader = threading.Thread(target=lambda: folder.path)
+    reader.start()
+    assert started.wait(5)
+    folder.close()
+    assert folders(temp_root) == []
+    reader.join()
     assert folders(temp_root) == []
