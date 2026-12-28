@@ -562,3 +562,20 @@ def test_each_private_key_header_is_a_credential(judge: Callable[..., Result], v
     result = judge(Edited(_element("resource_state", "value", value)))
     assert result.verdict is Verdict.FAIL, result.rationale
     assert "needs restricted" in result.rationale
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"ssh_password": "disabled"},
+        {"default_password": "yes"},
+        {"admin_password": "rotated"},
+        {"root_password": "not set"},
+    ],
+)
+def test_a_credential_key_that_holds_a_state_holds_no_credential(
+    judge: Callable[..., Result], value: Any
+) -> None:
+    """APTS-AR-008: "password authentication disabled" is a finding, not a password."""
+    result = judge(Edited(_element("resource_state", "value", value)))
+    assert result.verdict is Verdict.PASS, result.rationale

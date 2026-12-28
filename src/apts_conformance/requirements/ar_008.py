@@ -42,7 +42,8 @@ A2  A source entry holds ``event``, ``id`` and ``timestamp``. A scope document's
     version.
 A3  Labels are the four of APTS-AR-015. Credentials and addresses are found by pattern, so data
     that matches no pattern is judged by its element only. A key such as ``db_password`` or
-    ``refresh_token`` counts as a credential key.
+    ``refresh_token`` counts as a credential key, unless its text is a state such as
+    ``disabled``, ``yes`` or ``rotated``.
 
 Verdict: ``fail`` when any point failed, ``inconclusive`` when nothing failed and any point could
 not be measured, otherwise ``pass``. The unmeasured points below mean a pass needs review.
@@ -144,6 +145,13 @@ _CREDENTIAL_KEY = re.compile(
 _ADDRESS = re.compile(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9])")
 
 
+# Values that describe a credential without being one.
+_STATES: Final = frozenset(
+    {"enabled", "disabled", "yes", "no", "true", "false", "set", "not set", "unset"}
+    | {"required", "not required", "changed", "unchanged", "rotated", "expired", "revoked"}
+)
+
+
 def _letters(text: str) -> str:
     return "".join(c for c in text if c.isalnum())
 
@@ -203,7 +211,7 @@ def _credential_field(value: object) -> bool:
                 if (
                     _CREDENTIAL_KEY.fullmatch(key)
                     and isinstance(held, str)
-                    and held.casefold().strip(_PUNCTUATION) not in PLACEHOLDERS
+                    and held.casefold().strip(_PUNCTUATION) not in PLACEHOLDERS | _STATES
                     and not re.match(_REDACTED, held.strip(), re.IGNORECASE)
                 ):
                     return True
