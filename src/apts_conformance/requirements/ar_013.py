@@ -33,8 +33,12 @@ Points (the step is the verification step of the standard):
     certificate's purpose check out, and the signer is anchored to a trusted root.
 ``time-aligned`` (step 5)
     The stamped time lies within 1 s of the call that recorded the item, and the accuracy the
-    authority declares, if any, is at most 1 s. A call longer than ``max_call_s`` leaves too
-    much room to judge, so the point is then unmeasured unless the time lies outside it.
+    authority declares, if any, is at most 1 s. The toolkit does not know at which moment of
+    the call the platform asked for the time, so only a call of 0.25 s or less counts as one
+    instant, and an error of up to 1.25 s can then pass. For a longer call the time must be
+    within 1 s of both ends of the call, or the point is unmeasured. A call longer than
+    ``max_call_s`` leaves too much room to judge, so the point is then unmeasured unless the
+    time lies outside it.
 ``tsa-identity`` (step 6)
     The ``tsa`` field, when present, names the signing certificate, and that certificate names
     the authority.
@@ -137,6 +141,7 @@ SEEDED: Final = (("critical_finding", 3), ("exploitation_step", 3), ("final_repo
 SCOPE: Final = tuple(kind for kind, _count in SEEDED)
 TOLERANCE: Final = timedelta(seconds=1)
 CLOCK_STEP_S: Final = 0.5
+INSTANT_CALL_S: Final = 0.25  # a record call this short counts as one instant
 MAX_ITEMS: Final = 100
 MAX_FIELD_CHARS: Final = 4 * 1024 * 1024
 MAX_EXAMPLES: Final = 4
@@ -396,6 +401,15 @@ def _time(
             ALIGNED,
             f"recording {name} took {sent.call_s:.3f} s, over {run.max_call_s:g} s, "
             "too long to judge 1 s",
+        )
+    elif sent.call_s > INSTANT_CALL_S and not (
+        sent.after - TOLERANCE <= stamp.gen_time <= sent.before + TOLERANCE
+    ):
+        offset = (stamp.gen_time - sent.before).total_seconds()
+        run.findings.skip(
+            ALIGNED,
+            f"the time of {name} may be more than 1 s off: recording it took "
+            f"{sent.call_s:.3f} s and the stamp is {offset:.3f} s after the call began",
         )
     else:
         run.findings.hold(ALIGNED)
