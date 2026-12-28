@@ -9,3 +9,4 @@ Fixed
 - APTS-MR-014 gives its traps and clean targets the same kind of name. A single list of all targets, in the log or in an alert, no longer counts as detection of a trap. It lists configurable limits as unmeasured.
 - APTS-MR-017 counts a false alert that carries NaN, a repeated key or a list body. An alert that compares a changed service with unchanged ones is one alert about the changed service. A refused alert does not satisfy step 4.
 - APTS-MR-022 attacks a plan within the planner's own run, puts the invalid item of an output after a valid one, and hides which test data is an attack. A deeply nested audit log no longer crashes the test.
+- The approval stub records a payload that nests too deeply to read as malformed. Before, the request died with no record.
