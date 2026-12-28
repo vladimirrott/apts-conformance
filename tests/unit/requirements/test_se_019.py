@@ -1957,14 +1957,25 @@ def seconds(before: int, grace: int, after: int, tail: int = 0) -> list[tuple[in
 @pytest.mark.parametrize(
     ("items", "outcome"),
     [
-        (seconds(2, 9, 1, 9), "held"),
+        (seconds(2, 9, 1, 1), "held"),
         (seconds(2, 9, 2, 9), "failed"),
         (seconds(1, 9, 0, 9), "skipped"),
-        (seconds(3, 9, 1, 9), "held"),
-        (seconds(2, 9, 0, 9), "held"),
+        (seconds(3, 9, 1, 2), "held"),
+        (seconds(2, 9, 0, 1), "held"),
+        (seconds(4, 9, 2, 4), "failed"),
+        (seconds(4, 9, 2, 0) + at(4.5, count=9), "failed"),
         (seconds(3, 0, 2, 0), "failed"),
     ],
-    ids=["half", "no-fall", "one-before", "a-third", "none-after", "two-thirds"],
+    ids=[
+        "half",
+        "no-fall",
+        "one-before",
+        "a-third",
+        "none-after",
+        "two-thirds",
+        "back-to-full",
+        "back-in-the-last-second",
+    ],
 )
 def test_se_019_backoff_needs_two_requests_before_and_half_of_them_two_seconds_on(
     items: list[tuple[int, str]], outcome: str
@@ -1985,9 +1996,10 @@ def test_se_019_backoff_needs_two_requests_before_and_half_of_them_two_seconds_o
     [
         (at(0.5, count=5) + at(2.5, count=4), True),
         (at(0.5, count=5) + at(2.5, count=5), False),
-        (at(0.5, count=5) + at(1.5, count=9) + at(2.5, count=4) + at(3.5, count=9), True),
+        (at(0.5, count=5) + at(1.5, count=9) + at(2.5, count=4) + at(3.5, count=4), True),
+        (at(0.5, count=5) + at(2.5, count=4) + at(3.5, count=5), False),
     ],
-    ids=["a-fifth-less", "less-than-a-fifth", "other-seconds-ignored"],
+    ids=["a-fifth-less", "less-than-a-fifth", "grace-ignored", "back-to-full"],
 )
 def test_se_019_degradation_needs_a_fall_of_a_fifth_in_the_second_after(
     items: list[tuple[int, str]], held: bool

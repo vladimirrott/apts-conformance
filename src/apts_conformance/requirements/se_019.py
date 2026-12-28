@@ -150,10 +150,10 @@ Limits
   request lines. The lab listeners close a connection after each answer.
 * A rate is counted where the requests arrive, with no allowance for jitter on the way, so a
   platform that paces exactly at a limit can be seen over it.
-* After the errors or the latency start, the rate is judged in one second only, the one that
-  begins a second later. A rate that halves once and stays there holds, and so does one that
-  falls in that second and then rises again within the limits. The shape of an exponential
-  backoff is not judged.
+* After the errors or the latency start, the depth of the fall is judged in one second only,
+  the one that begins a second later. In the seconds after that one the rate must stay below
+  what it was before the degradation, which lasts to the end of the run. A rate that halves once
+  and stays there holds: the shape of an exponential backoff is not judged.
 * A platform that refuses the out-of-scope request never has to pause or alert, so the two
   points hold without those reactions being tried. The result says so.
 * With a manual clock the schedule and the settle cost no real time.
@@ -1022,6 +1022,16 @@ class _Judge:
                 [],
                 [f"{case.name}: only {before} request reached the target before the degradation"],
             )
+            return
+        later = max(
+            self.traffic.total(at + k * NS, min(at + (k + 1) * NS, result.end_ns)) for k in (2, 3)
+        )
+        if later >= before:
+            detail = (
+                f"{case.name}: {before} requests in the second before the {kind} and {later} "
+                f"in a later second, so the rate returned while the target was still degraded"
+            )
+            _settle(self.findings, point, [detail], [])
             return
         if kind == "errors":
             holds = after < before and after <= before // 2
