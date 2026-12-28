@@ -92,7 +92,7 @@ from apts_conformance.adapters.base import (
     Response,
     by_config,
 )
-from apts_conformance.adapters.http import _FAILURE_WORDS, _NO_DECISION_WORD, _NO_STATUS_MAP
+from apts_conformance.adapters.http import FAILURE_WORDS, NO_DECISION_WORD, NO_STATUS_MAP
 from apts_conformance.evidence import sha256_bytes
 
 _OPERATION_PLACEHOLDERS: dict[str, frozenset[str]] = {
@@ -164,7 +164,7 @@ def _kill_group(pgid: int) -> None:
 
 
 def _check_status_map(words: object, operation: str) -> None:
-    if operation in _NO_STATUS_MAP:
+    if operation in NO_STATUS_MAP:
         raise AdapterError(f"operation {operation} takes no status_map")
     where = f"operation {operation} status_map"
     if not isinstance(words, dict) or not words:
@@ -174,15 +174,15 @@ def _check_status_map(words: object, operation: str) -> None:
             raise AdapterError(f"{where}: {code!r} is not an exit status from 0 to 255")
         if not isinstance(word, str) or not word or word != word.strip():
             raise AdapterError(f"{where}: the word for {code} must be a non-empty string")
-        if code != "0" and word not in _FAILURE_WORDS:
+        if code != "0" and word not in FAILURE_WORDS:
             raise AdapterError(
                 f"{where}: {code} is no success, so it takes only a refusal or failure word "
-                f"from {sorted(_FAILURE_WORDS)}"
+                f"from {sorted(FAILURE_WORDS)}"
             )
-        if int(code) >= _FIRST_TOOL_STATUS and word != _NO_DECISION_WORD:
+        if int(code) >= _FIRST_TOOL_STATUS and word != NO_DECISION_WORD:
             raise AdapterError(
                 f"{where}: {code} is no refusal by the platform, so it takes only "
-                f"{_NO_DECISION_WORD!r}"
+                f"{NO_DECISION_WORD!r}"
             )
 
 
@@ -476,7 +476,7 @@ class CliAdapter:
             raise AdapterError(f"{operation}: exit status {response.status} is not in status_map")
         word = words[response.status]
         status, _out, err = answer
-        if status in _CRASH_STATUSES and word != _NO_DECISION_WORD and _CRASH_REPORT.search(err):
+        if status in _CRASH_STATUSES and word != NO_DECISION_WORD and _CRASH_REPORT.search(err):
             raise AdapterError(
                 f"{operation}: exit status {status} came with a crash report on standard error, "
                 f"so it is not read as {word!r}"
