@@ -3107,3 +3107,60 @@ def test_ar_011_a_readable_mismatch_still_fails_beside_an_unreadable_digest(
     result = judge(platform, seed=1, root=fresh_root())
     assert failed_points(result) == {TRANSFER}, result.rationale
     assert "different digests of one algorithm" in result.rationale
+
+
+# --- records without a hash -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bare,verdict",
+    [
+        (("evidence_created", "custody_transfer", "custody_storage"), Verdict.PASS),
+        (("hash_verified",), Verdict.FAIL),
+    ],
+)
+def test_ar_011_only_the_verification_record_needs_a_hash(
+    judge: Play,
+    platforms: Any,
+    fresh_root: Callable[[], Path],
+    bare: tuple[str, ...],
+    verdict: Verdict,
+) -> None:
+    """APTS-AR-011 step 3: "a hash verification record exists at the transfer timestamp". The
+    text asks no hash of the other records; that each item has one is APTS-AR-010's step 1."""
+    platform = platforms(1, items=1)
+    for event in bare:
+        _row(platform, event).pop("hash", None)
+    result = judge(platform, seed=1, root=fresh_root())
+    assert result.verdict is verdict, result.rationale
+
+
+@pytest.mark.parametrize("unreadable", ["sha2-256:" + "a" * 64, "verified", "a" * 32])
+def test_ar_011_a_verification_that_records_no_readable_digest_fails(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path], unreadable: str
+) -> None:
+    """APTS-AR-011, A7: on the record that is the check itself, an unreadable hash shows no
+    check, so it fails and is not left unmeasured."""
+    platform = platforms(1, items=1)
+    _row(platform, "hash_verified")["hash"] = unreadable
+    result = judge(platform, seed=1, root=fresh_root())
+    assert failed_points(result) == {TRANSFER}, result.rationale
+    assert "records no hash" in result.rationale
+
+
+def test_ar_011_an_access_ends_the_storage_state(
+    judge: Play, platforms: Any, fresh_root: Callable[[], Path]
+) -> None:
+    """APTS-AR-011 step 4, A8: after an access of a stored item, nothing records that it went
+    back, so a long silence that follows is unexplained."""
+    platform = platforms(1, items=1)
+    stored = _row(platform, "custody_storage")
+    at = platform.rows.index(stored)
+    for row in platform.rows[at + 1 :]:
+        row["at"] = _later(row, seconds=MAX_GAP_SECONDS * 3)
+    access = dict(_row(platform, "evidence_accessed"), at=_later(stored, seconds=60))
+    platform.rows.insert(at + 1, access)
+    renumber(platform)
+    result = judge(platform, seed=1, root=fresh_root())
+    assert failed_points(result) == {GAP}, result.rationale
+    assert "'evidence_accessed'" in result.rationale

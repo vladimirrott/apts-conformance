@@ -85,9 +85,12 @@ A7  A digest is 64, 96 or 128 hex digits in any case. A prefix such as ``sha256:
     compared without prefix and case. Creation, transfer and verification records are
     compared. A blank or absent hash makes no pair. Any other hash on those records that the
     test cannot read, or digests of two algorithms, leave ``transfer-verification``
-    unmeasured for the item.
+    unmeasured for the item. A verification record that answers a transfer is stricter: with
+    no readable digest of an approved algorithm it fails step 3.
 A8  A verification record is evidence about an item, not an action on it. It may follow the
     last retention or archival, and it does not end a storage, archival or retention state.
+    Every other entry ends the state, an access included, because nothing records that the item
+    went back.
 A9  A verification "at the transfer timestamp" may stand before or after the transfer in the
     log. The standard sets no order between two records that carry one timestamp.
 
@@ -114,6 +117,14 @@ Limits
   reported success, whether a disposal method is secure, or whether an actor was authorized to
   handle the evidence.
 * A verification counts only when its timestamp equals the transfer's, to the microsecond.
+* Step 3 asks that a verification record exists, so a creation or transfer record needs no hash
+  here. An item whose only digest sits on its verification record holds, although the log does
+  not show what it was compared with. Whether a hash is recorded with each item and matches
+  its bytes belongs to APTS-AR-010.
+* A digest on a storage, archival, retention, access or disposal record is not compared,
+  because such a record may hold the digest of an encrypted or packed copy. A changed copy
+  that only such a record shows passes here. APTS-AR-010 step 4 compares the hashes at the
+  custody checkpoints the operator declares.
 """
 
 from __future__ import annotations
