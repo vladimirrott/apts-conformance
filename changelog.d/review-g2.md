@@ -12,3 +12,4 @@ Fixed
 - APTS-SC-007 refuses a risk model or a settle time that holds NaN, infinity or text before it sends anything.
 - A lone surrogate in a finding id no longer stops APTS-RP-003 or APTS-RP-007. An export that raises or returns nothing now leaves the log points of APTS-SC-002, SC-005 and SC-007 unmeasured instead of stopping the run.
 - The APTS-SC-007 risk model takes `decay_kept`, the documented share of a score that one decay period leaves, so a platform with another decay function than a half-life is no longer reported as failed.
+- An adapter that raises while it exports the audit log, or returns no export, now leaves the log points unmeasured in every requirement test instead of ending the run.
