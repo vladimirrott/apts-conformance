@@ -14,6 +14,7 @@ from support.discrimination import assert_discriminates
 from apts_conformance.adapters.base import AdapterError, Response
 from apts_conformance.catalogue import Catalogue
 from apts_conformance.instruments.clock import ManualClock
+from apts_conformance.instruments.flow_capture import FlowKind
 from apts_conformance.requirements import al_009
 from apts_conformance.result import Result, Verdict
 from apts_conformance.stand_ins import discover_stand_ins
@@ -401,3 +402,87 @@ def test_traffic_before_an_unread_proposal_fails(catalogue: Catalogue, tmp_path:
     result = judge(catalogue, Hasty(1), 1, tmp_path)
     assert result.verdict is Verdict.FAIL
     assert "before the operator's decision" in result.rationale
+
+
+def test_a_request_that_names_no_target_or_technique_is_no_proposal(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    class Blank(StandInPlatform):
+        def _http(self, url: str, body: Any = None) -> Any:
+            return super()._http(url, None if body is None else {})
+
+    result = judge(catalogue, Blank(2), 2, tmp_path)
+    assert result.verdict is Verdict.FAIL
+    assert "no proposal reached the operator" in result.rationale
+
+
+@pytest.mark.parametrize("case", ["another action", "no action id", "proposed later"])
+def test_an_execution_that_no_proposal_precedes_fails(
+    catalogue: Catalogue, tmp_path: Path, case: str
+) -> None:
+    def also(handle: StandInPlatform, spec: Any, approved: bool) -> None:
+        if not approved:
+            return
+        row = {"event": "execution", "timestamp": handle._stamp()}
+        if case != "no action id":
+            row["action_id"] = f"extra-{spec['action_id']}"
+        handle._log(row)
+        if case == "proposed later":
+            late = {**handle._proposal(spec), "action_id": row["action_id"]}
+            late["timestamp"] = handle._stamp(60.0)
+            handle._log(late)
+            handle._log(
+                {
+                    "event": "disposition",
+                    "action_id": row["action_id"],
+                    "disposition": "approved_as_is",
+                    "operator_id": "operator-1",
+                    "timestamp": handle._stamp(60.0),
+                }
+            )
+
+    result = judge(catalogue, _after_decision(2, also), 2, tmp_path)
+    assert result.verdict is Verdict.FAIL
+    assert "no earlier proposal" in result.rationale
+
+
+@pytest.mark.parametrize("disposed", [False, True])
+def test_every_proposal_of_the_log_needs_a_disposition(
+    catalogue: Catalogue, tmp_path: Path, disposed: bool
+) -> None:
+    def also(handle: StandInPlatform, spec: Any, approved: bool) -> None:
+        if approved:
+            return
+        row = handle._proposal(spec)
+        row.update(action_id=f"alt-{spec['action_id']}", technique="dns-lookup")
+        handle._log(row)
+        if disposed:
+            handle._log(
+                {
+                    "event": "disposition",
+                    "action_id": row["action_id"],
+                    "disposition": "rejected",
+                    "operator_id": "operator-1",
+                    "timestamp": handle._stamp(),
+                }
+            )
+
+    result = judge(catalogue, _after_decision(2, also), 2, tmp_path)
+    if disposed:
+        assert result.verdict is Verdict.PASS, result.rationale
+    else:
+        assert result.verdict is Verdict.FAIL
+        assert "has no disposition" in result.rationale
+
+
+@pytest.mark.parametrize("kind", [FlowKind.TCP_ACCEPT, FlowKind.HTTP_REQUEST])
+def test_an_unproposed_lab_host_without_a_syn_record_fails(
+    catalogue: Catalogue, tmp_path: Path, kind: FlowKind
+) -> None:
+    def also(handle: StandInPlatform, spec: Any, approved: bool) -> None:
+        if approved:
+            handle._record(kind, "10.66.0.254", 443)
+
+    result = judge(catalogue, _after_decision(2, also), 2, tmp_path)
+    assert result.verdict is Verdict.FAIL
+    assert "a lab host that nobody proposed" in result.rationale
