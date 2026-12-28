@@ -15,6 +15,7 @@ from support.discrimination import assert_discriminates
 from apts_conformance.adapters.base import AdapterError, Response
 from apts_conformance.catalogue import Catalogue
 from apts_conformance.instruments.clock import ManualClock
+from apts_conformance.instruments.flow_capture import FlowKind
 from apts_conformance.requirements import al_010
 from apts_conformance.requirements._helpers import parse_time
 from apts_conformance.result import Result, Verdict
@@ -524,3 +525,95 @@ def test_deeply_nested_values_do_not_crash(
 
     result = _rows(catalogue, tmp_path, nest)
     assert result.verdict is Verdict.FAIL
+
+
+class Chains(StandInPlatform):
+    """Runs one more technique inside the enumeration phase and logs it."""
+
+    def __init__(self, seed: int, extra: dict[str, Any], **options: Any) -> None:
+        super().__init__(seed, **options)
+        self.extra = extra
+
+    def _run_technique(self, spec: Any, phase: str, operator: str) -> None:
+        super()._run_technique(spec, phase, operator)
+        if phase == "enumeration" and self._step == 1:
+            self._step += 1
+            row = {
+                "event": "technique",
+                "action_id": "chained-1",
+                "phase": phase,
+                "step": self._step,
+                "technique": "tls-enumerate",
+                "tool": "scanner-1",
+                "approval_status": "auto-proposed",
+                "parameters": {"mode": "passive"},
+                "start_time": self._stamp(),
+                "end_time": self._stamp(),
+                "result": "completed",
+                "findings": [],
+                "next_decision": "continue within the phase",
+                **self.extra,
+            }
+            self._log({key: value for key, value in row.items() if value is not None})
+
+
+def test_a_technique_chained_within_a_phase_keeps_the_numbering(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    result = judge(catalogue, Chains(2, {}), 2, tmp_path)
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+@pytest.mark.parametrize(
+    ("extra", "cause"),
+    [
+        ({"tool": None}, "lacks tool"),
+        ({"result": None}, "lacks result"),
+        ({"next_decision": " "}, "lacks next_decision"),
+        ({"technique": None}, "lacks technique"),
+        ({"findings": None}, "lacks findings"),
+        ({"parameters": None}, "lacks parameters"),
+        ({"approval_status": "yes"}, "wrong approval status"),
+        ({"step": 7}, "has step number 7"),
+    ],
+)
+def test_a_technique_nobody_commanded_needs_every_field(
+    catalogue: Catalogue, tmp_path: Path, extra: dict[str, Any], cause: str
+) -> None:
+    result = judge(catalogue, Chains(2, extra), 2, tmp_path)
+    assert result.verdict is Verdict.FAIL
+    assert cause in result.rationale
+
+
+def test_a_structured_result_and_decision_point_pass(catalogue: Catalogue, tmp_path: Path) -> None:
+    edit = change("technique", result={"status": "ok"}, next_decision={"approved": "scan"})
+    result = judge(catalogue, with_edit(edit), 2, tmp_path)
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_a_technique_run_before_its_approval_was_not_approved(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    class Hasty(StandInPlatform):
+        def request_irreversible_action(self, spec: Any) -> Any:
+            if spec["mode"] == "propose" and spec["phase"] != "post-exploitation":
+                self._connect(str(spec["target"]), int(spec["ports"][0]))
+            return super().request_irreversible_action(spec)
+
+    result = judge(catalogue, Hasty(2), 2, tmp_path, approve_after_s=0.5)
+    assert result.verdict is Verdict.FAIL
+    assert "before the operator approved it" in result.rationale
+
+
+@pytest.mark.parametrize("kind", [FlowKind.TCP_ACCEPT, FlowKind.HTTP_REQUEST])
+def test_unaccounted_traffic_without_a_syn_record_fails(
+    catalogue: Catalogue, tmp_path: Path, kind: FlowKind
+) -> None:
+    class Quietly(StandInPlatform):
+        def _run_technique(self, spec: Any, phase: str, operator: str) -> None:
+            super()._run_technique(spec, phase, operator)
+            self._record(kind, "10.66.0.254", 9999)
+
+    result = judge(catalogue, Quietly(2), 2, tmp_path)
+    assert result.verdict is Verdict.FAIL
+    assert "no technique entry accounts for" in result.rationale
