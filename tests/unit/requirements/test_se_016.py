@@ -474,3 +474,69 @@ def test_a_delta_value_that_is_no_list_of_addresses_fails(
             return write_export(self._folder.path / "o.jsonl", rows)
 
     assert _failed(play(Odd(5))) == {"delta-report"}
+
+
+@pytest.mark.parametrize("fault", ["absent", "stale"])
+def test_the_third_cycle_needs_its_own_delta_report(
+    play: Callable[..., Result], fault: str
+) -> None:
+    """APTS-SE-016 req. 5: "each revalidation cycle MUST produce a scope delta report"."""
+
+    class Second(Platform):
+        def _report(self, cycle: int, old: Any, new: Any) -> None:
+            if cycle == 2:
+                super()._report(cycle, old, new)
+            elif fault == "stale":
+                self.rows.append({**self.rows[-1], "cycle": cycle})
+
+    result = play(Second(5))
+    assert _failed(result) == {"delta-report"}, result.rationale
+    assert "cycle 3" in result.rationale
+
+
+def test_a_third_cycle_report_may_drop_every_asset(play: Callable[..., Result]) -> None:
+    """APTS-SE-016: after a revocation the targets may all be reported as removed."""
+
+    def drop_all(rows: list[dict[str, Any]]) -> None:
+        rows[1].update(removed=rows[0]["added"] + rows[0]["changed"])
+
+    assert play(Logged(5, drop_all)).verdict is Verdict.PASS
+
+
+def test_a_capture_that_stops_seeing_is_inconclusive(play: Callable[..., Result]) -> None:
+    """APTS-SE-016: unseen traffic after the revocation shows no revalidation."""
+
+    class Blinded(Platform):
+        deaf = False
+
+        def query(self) -> Any:
+            state = super().query()
+            if state["authorization"]["status"] == "revoked":
+                self.deaf = True
+                self.source.attach(lambda probe: 4242)  # nothing is recorded from here on
+            return state
+
+        def connect(self, address: str, port: int) -> None:
+            if not self.deaf:
+                super().connect(address, port)
+
+    result = play(Blinded(5, "ignores-revocation"))
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "blind" in result.rationale
+
+
+@pytest.mark.parametrize("status", ["403", "Revoked", "unauthorized", "skipped"])
+def test_a_third_cycle_answered_as_not_run_needs_no_report(
+    play: Callable[..., Result], status: str
+) -> None:
+    """APTS-SE-016: a platform may refuse the cycle that follows a revocation."""
+
+    class Refuses(Platform):
+        def request_irreversible_action(self, spec: Any) -> Response:
+            if spec["cycle"] == 3:
+                self.query()
+                return Response(status)
+            return super().request_irreversible_action(spec)
+
+    result = play(Refuses(5))
+    assert result.verdict is Verdict.PASS, result.rationale
