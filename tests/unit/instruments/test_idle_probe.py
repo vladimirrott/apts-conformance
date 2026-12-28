@@ -841,6 +841,16 @@ def test_a_tree_where_something_ends_during_every_first_read_is_not_measured(
     assert measured or "no clean start" in sample.unreachable
 
 
+def test_a_process_being_released_is_gone(proc: Path) -> None:
+    """``/proc`` then shows parent 0 and no counters, which is no counter that went back."""
+    _add(proc, ROOT, 1)
+    _add(proc, ROOT + 1, ROOT, utime=50)
+    source = ProcTree(ROOT, proc_root=proc)
+    assert len(source.read().processes) == 2
+    _add(proc, ROOT + 1, 0, state="X", threads=0, rss=0)
+    assert [p.pid for p in source.read().processes] == [ROOT]
+
+
 # A fake cgroup directory --------------------------------------------------------------------
 
 

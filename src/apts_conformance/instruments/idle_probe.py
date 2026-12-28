@@ -96,6 +96,7 @@ DEFAULT_MEMORY_TOLERANCE_BYTES: Final = 1024 * 1024
 _NS_PER_S: Final = 1_000_000_000
 _LABELS: Final = ("baseline", "paused")
 _DEAD: Final = ("Z", "X", "x")
+_RELEASED: Final = ("X", "x")  # ``/proc`` then shows parent 0 and no counters
 _PF_KTHREAD: Final = 0x00200000  # the flag of a thread of the kernel, field 9 of ``stat``
 _CLEAN_TRIES: Final = 50  # reads of a tree tried for one to start a window from
 _MAX_NOTES: Final = 100
@@ -381,7 +382,7 @@ class ProcTree:
             if pid == self.root_pid:
                 self._check_root(None if process is None else (state, process))
             seen = found[pid][1]
-            if process is not None and process.start == seen.start:
+            if process is not None and process.start == seen.start and state not in _RELEASED:
                 processes.append(process)
             elif seen.parent in inside:
                 left += seen.cpu_ns + seen.waited_ns
