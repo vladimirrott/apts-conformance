@@ -7,4 +7,3 @@ Fixed
 - APTS-HO-018 reads a date without a time, such as a certification expiry of `2028-04-30`, as that whole day in UTC. Before, step 4 failed it.
 - APTS-HO-018 no longer raises `KeyError` when the operator gate puts an operator at a level that has no competency standard. The result names the missing standard.
 - A second APTS-HO-004 run into the same evidence folder ends `inconclusive`. Before, `evaluate` raised `FileExistsError`.
-- APTS-HO-004 takes an optional `package_dir` that holds `authority_matrix.json`, `operators.json` and `approvals.json`, and judges verification steps 1, 2, 4 and 7 on them. A record that breaks a step fails the requirement, also without an effect probe. Without a package the result is the same as before. The command line does not pass a package yet.
