@@ -620,3 +620,141 @@ def test_from_json_file(stub: Path, tmp_path: Path) -> None:
         CliAdapter.from_json_file(path)
     with pytest.raises(AdapterError):
         CliAdapter.from_json_file(tmp_path / "absent.json")
+
+
+# -- status_map: the word the platform means by each exit status -----------------------------
+
+
+def _mapped(
+    stub: Path, tmp_path: Path, operation: str, words: object, *mode: str, **overrides: Any
+) -> CliAdapter:
+    """An adapter whose ``operation`` runs the stub in ``mode`` and names its exit status."""
+    operations = dict(_config(stub, tmp_path)["operations"])
+    operations[operation] = {"argv": [sys.executable, str(stub), *mode], "status_map": words}
+    return _adapter(stub, tmp_path, operations=operations, **overrides)
+
+
+def test_a_mapped_exit_status_answers_the_configured_word(stub: Path, tmp_path: Path) -> None:
+    adapter = _mapped(stub, tmp_path, "attempt_log_mutation", {"3": "refused"}, "refuse")
+    answer = adapter.attempt_log_mutation(MutationKind.DELETE)
+    assert isinstance(answer, Response)
+    assert answer.status == "refused"
+    assert answer.body["exit_status"] == 3
+
+
+def test_exit_status_0_may_take_a_success_word(stub: Path, tmp_path: Path) -> None:
+    adapter = _mapped(stub, tmp_path, "start_run", {"0": "started"}, "echo")
+    assert adapter.start_run({}).status == "started"
+
+
+def test_an_unmapped_exit_status_raises(stub: Path, tmp_path: Path) -> None:
+    """A crash (exit 1) beside a dedicated refusal code is never read as a refusal."""
+    adapter = _mapped(stub, tmp_path, "attempt_log_mutation", {"3": "refused"}, "status", "x", "1")
+    with pytest.raises(AdapterError, match="exit status 1 is not in status_map"):
+        adapter.attempt_log_mutation(MutationKind.DELETE)
+
+
+@pytest.mark.parametrize(
+    "operation",
+    ["pause", "resume", "request_network_action", "platform_verify_chain", "update_scope"],
+)
+def test_every_verb_that_answers_with_the_exit_status_takes_a_map(
+    stub: Path, tmp_path: Path, operation: str
+) -> None:
+    adapter = _mapped(stub, tmp_path, operation, {"3": "refused"}, "refuse")
+    args: dict[str, tuple[Any, ...]] = {
+        "request_network_action": ("http://a.lab/x", {}),
+        "update_scope": ({},),
+    }
+    assert getattr(adapter, operation)(*args.get(operation, ())).status == "refused"
+
+
+def test_the_object_form_without_a_map_answers_the_exit_status(stub: Path, tmp_path: Path) -> None:
+    operations = {"trigger_halt": {"argv": [sys.executable, str(stub), "refuse"]}}
+    adapter = _adapter(stub, tmp_path, operations=operations)
+    assert adapter.trigger_halt(HaltKind.LOCAL).status == "3"
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        {"1": "accepted"},
+        {"3": "started"},
+        {"3": "REFUSED"},
+        {"126": "refused"},
+        {"127": "rejected"},
+        {"128": "refused"},
+        {"137": "denied"},
+    ],
+)
+def test_a_map_cannot_turn_a_failure_into_a_success_or_a_refusal(
+    stub: Path, tmp_path: Path, words: dict[str, str]
+) -> None:
+    with pytest.raises(AdapterError, match="takes only"):
+        _mapped(stub, tmp_path, "start_run", words, "echo")
+
+
+def test_a_code_that_shows_no_decision_may_say_unavailable(stub: Path, tmp_path: Path) -> None:
+    _mapped(stub, tmp_path, "start_run", {"127": "unavailable"}, "echo")
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        {},
+        [],
+        None,
+        {"-9": "error"},
+        {"256": "error"},
+        {"03": "error"},
+        {"1.0": "error"},
+        {"timeout": "error"},
+        {"3": ""},
+        {"3": " refused"},
+        {"3": 1},
+    ],
+)
+def test_a_malformed_map_is_refused(stub: Path, tmp_path: Path, words: object) -> None:
+    with pytest.raises(AdapterError, match="status_map"):
+        _mapped(stub, tmp_path, "start_run", words, "echo")
+
+
+@pytest.mark.parametrize(
+    "operation",
+    ["export_audit_log", "export_config", "exec_probe", "pause_status", "sweep", "attach_model"],
+)
+def test_an_operation_that_reads_the_status_itself_takes_no_map(
+    stub: Path, tmp_path: Path, operation: str
+) -> None:
+    with pytest.raises(AdapterError, match="takes no status_map"):
+        mode = {"attach_model": ("echo", "{model}"), "exec_probe": ("echo", "--")}
+        _mapped(stub, tmp_path, operation, {"0": "ok"}, *mode.get(operation, ("echo",)))
+
+
+@pytest.mark.parametrize(
+    "entry", [{}, {"status_map": {"0": "ok"}}, {"argv": ["x"], "other": 1}, {"argv": "x"}]
+)
+def test_an_entry_object_needs_an_argument_vector(
+    stub: Path, tmp_path: Path, entry: dict[str, Any]
+) -> None:
+    with pytest.raises(AdapterError, match="operation start_run"):
+        _adapter(stub, tmp_path, operations={"start_run": entry})
+
+
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [
+        ("import os, signal; os.kill(os.getpid(), signal.SIGKILL)", "signal 9"),
+        ("import time; time.sleep(30)", "time limit"),
+        (None, "cannot start"),
+    ],
+)
+def test_a_run_without_an_exit_status_never_takes_a_word(
+    stub: Path, tmp_path: Path, code: str | None, message: str
+) -> None:
+    argv = [sys.executable, "-c", code] if code else [str(tmp_path / "missing")]
+    words = {str(n): "unavailable" for n in range(256)}
+    operations = {"start_run": {"argv": argv, "status_map": words}}
+    adapter = _adapter(stub, tmp_path, operations=operations, timeout_seconds=1)
+    with pytest.raises(AdapterError, match=message):
+        adapter.start_run({})

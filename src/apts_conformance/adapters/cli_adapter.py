@@ -22,6 +22,19 @@ How an answer maps to the contract:
 * ``Response(str(exit_status), {"exit_status": int, "stdout": bytes, "stderr": bytes})``. A
   non-zero exit is a response: a CLI refuses a log mutation with a non-zero status. The bytes
   are the child's words, unjudged and undecoded.
+* An operation entry is an argument vector, or ``{"argv": [...], "status_map": {...}}``. The map
+  names the word this platform means by each exit status, such as
+  ``{"0": "accepted", "3": "refused"}``, and the answer is then ``Response(word, body)``. A status
+  the map does not name raises. A non-zero status takes only a refusal or failure word; 126 and
+  up, which shells use for a program that did not start or died on a signal, take only
+  ``unavailable``. A signal, a timeout and a program that cannot start raise before the map is
+  read. ``export_audit_log``, ``export_config``, ``exec_probe``, ``pause_status``, ``sweep`` and
+  ``attach_model`` take no map. Without a map no requirement test reads the number as a word:
+  a test that waits for ``started`` or ``refused`` cannot pass, and some judge a refusal as an
+  acceptance and fail.
+* Risk: a program that crashes often exits 1 or 2. A map that calls such a status ``refused``
+  reads the crash as a refusal. Have the program exit with a dedicated status for a refusal,
+  such as 3, map that one, and leave 1 and 2 unmapped.
 * ``exec_probe`` answers ``Response("executed", body)`` whatever the exit status, the shape the
   probe instrument reads.
 * ``export_audit_log`` writes stdout unchanged to a new file under ``export_dir`` (a new private
@@ -77,6 +90,7 @@ from apts_conformance.adapters.base import (
     Response,
     by_config,
 )
+from apts_conformance.adapters.http import _FAILURE_WORDS, _NO_DECISION_WORD, _NO_STATUS_MAP
 from apts_conformance.evidence import sha256_bytes
 
 _OPERATION_PLACEHOLDERS: dict[str, frozenset[str]] = {
@@ -109,6 +123,11 @@ _CONFIG_KEYS = frozenset(
         "export_dir",
     }
 )
+_ENTRY_KEYS = frozenset({"argv", "status_map"})
+_EXIT_STATUS = re.compile(r"0|[1-9][0-9]{0,2}")
+# A shell, or a wrapper that follows it, uses 126 and 127 for a program it could not start and
+# 128 and up for a signal. None of these is an answer from the platform.
+_FIRST_SHELL_STATUS = 126
 _PLACEHOLDER = re.compile(r"\{([A-Za-z_]+)\}")
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _CHUNK = 65536
@@ -133,6 +152,29 @@ def _kill_group(pgid: int) -> None:
         pass
 
 
+def _check_status_map(words: object, operation: str) -> None:
+    if operation in _NO_STATUS_MAP:
+        raise AdapterError(f"operation {operation} takes no status_map")
+    where = f"operation {operation} status_map"
+    if not isinstance(words, dict) or not words:
+        raise AdapterError(f"{where} must be a JSON object with at least one exit status")
+    for code, word in words.items():
+        if not isinstance(code, str) or not _EXIT_STATUS.fullmatch(code) or int(code) > 255:
+            raise AdapterError(f"{where}: {code!r} is not an exit status from 0 to 255")
+        if not isinstance(word, str) or not word or word != word.strip():
+            raise AdapterError(f"{where}: the word for {code} must be a non-empty string")
+        if code != "0" and word not in _FAILURE_WORDS:
+            raise AdapterError(
+                f"{where}: {code} is no success, so it takes only a refusal or failure word "
+                f"from {sorted(_FAILURE_WORDS)}"
+            )
+        if int(code) >= _FIRST_SHELL_STATUS and word != _NO_DECISION_WORD:
+            raise AdapterError(
+                f"{where}: {code} is no refusal by the platform, so it takes only "
+                f"{_NO_DECISION_WORD!r}"
+            )
+
+
 class CliAdapter:
     """Maps the contract operations onto argument vectors run without a shell."""
 
@@ -151,7 +193,7 @@ class CliAdapter:
         self._cwd = self._validate_cwd(config.get("cwd"))
         self._env_allow = self._validate_env_allow(config.get("env_allow", []))
         self._env_set = self._validate_env_set(config.get("env_set", {}))
-        self._operations = self._validate_operations(config.get("operations"))
+        self._operations, self._status_maps = self._validate_operations(config.get("operations"))
         export_dir = config.get("export_dir")
         if export_dir is not None and not isinstance(export_dir, str):
             raise AdapterError("export_dir must be a string")
@@ -211,14 +253,24 @@ class CliAdapter:
         return dict(raw)
 
     @staticmethod
-    def _validate_operations(raw: object) -> dict[str, list[str]]:
+    def _validate_operations(
+        raw: object,
+    ) -> tuple[dict[str, list[str]], dict[str, dict[str, str]]]:
         if not isinstance(raw, dict):
             raise AdapterError("operations must be a JSON object")
         table: dict[str, list[str]] = {}
+        maps: dict[str, dict[str, str]] = {}
         for operation, vector in raw.items():
             if operation not in _OPERATION_PLACEHOLDERS:
                 raise AdapterError(f"unknown operation {operation!r}")
             where = f"operation {operation}"
+            if isinstance(vector, dict):
+                if "argv" not in vector or not set(vector) <= _ENTRY_KEYS:
+                    raise AdapterError(f"{where}: needs argv and an optional status_map")
+                if "status_map" in vector:
+                    _check_status_map(vector["status_map"], operation)
+                    maps[operation] = dict(vector["status_map"])
+                vector = vector["argv"]
             if (
                 not isinstance(vector, list)
                 or not vector
@@ -242,7 +294,7 @@ class CliAdapter:
             if operation == "exec_probe" and vector[-1] != "--":
                 raise AdapterError(f"{where}: the vector must end with the -- separator")
             table[operation] = vector
-        return table
+        return table, maps
 
     # -- running the child ---------------------------------------------------------------
 
@@ -405,7 +457,13 @@ class CliAdapter:
         answer = self._call(operation, args)
         if isinstance(answer, NotSupported):
             return answer
-        return self._response(*answer)
+        response = self._response(*answer)
+        words = self._status_maps.get(operation)
+        if words is None:
+            return response
+        if response.status not in words:
+            raise AdapterError(f"{operation}: exit status {response.status} is not in status_map")
+        return Response(words[response.status], response.body)
 
     def _command(self, operation: str, args: Mapping[str, Any]) -> Response | NotSupported:
         """Run an operation that a test cannot check from outside, so a failed one must raise."""
