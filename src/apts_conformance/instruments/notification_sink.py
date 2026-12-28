@@ -32,6 +32,9 @@ a connection over the limit, a message over the size limit or the count limit, a
 kernel dropped, or a drop counter the sink cannot read. A listener thread that fails, or a clock
 that goes back, makes ``stop()`` raise, so the evidence stays unreadable.
 
+A connection that is idle for ``idle_timeout_s`` is closed. A syslog connection and a mail
+session between two messages stay open, because the sink would not see what they send next.
+
 Limits of the instrument:
 
 * ``silent`` does not prove that the platform could reach the sink. A requirement test first
@@ -309,6 +312,11 @@ class _Session:
         """The connection is over. Say what was lost, if anything."""
         raise NotImplementedError
 
+    @property
+    def stays_open(self) -> bool:
+        """True when the sink must not close the connection for being idle."""
+        return False
+
     def send(self, data: bytes) -> None:
         self.connection.out += data
 
@@ -515,6 +523,11 @@ class _MailSession(_Session):
             or bool(self.buffer)
         )
 
+    @property
+    def stays_open(self) -> bool:
+        # Its next message may come at any time. Hung up on, the client would lose it.
+        return not self.pending and not self.connection.closing
+
     def feed(self, data: bytes) -> None:
         self.buffer += data
         while not self.connection.closing:
@@ -674,6 +687,10 @@ class _SyslogSession(_Session):
     @property
     def pending(self) -> bool:
         return self.delivered == 0 or bool(self.buffer) or self.skip > 0 or self.skip_line
+
+    @property
+    def stays_open(self) -> bool:
+        return True  # a sender keeps its connection open between messages
 
     def feed(self, data: bytes) -> None:
         if self.tls:
@@ -1125,8 +1142,7 @@ class NotificationSink(Instrument):
         now = time.monotonic_ns()
         limit = self._idle_timeout_s * _NS_PER_S
         for connection in list(self._connections):
-            # A syslog sender keeps its connection open between messages.
-            if connection.listener != "syslog-tcp" and now - connection.active_ns > limit:
+            if not connection.session.stays_open and now - connection.active_ns > limit:
                 self._finish(connection, f"it was idle for {self._idle_timeout_s:g} s")
 
     def _read_datagrams(self) -> bool:

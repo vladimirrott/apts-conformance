@@ -753,6 +753,22 @@ def test_an_answered_connection_left_open_is_closed_without_a_gap(tmp_path: Path
     assert snapshot.complete, _reasons(snapshot)
 
 
+# Losses that must not read as complete -----------------------------------------------------
+
+
+def test_a_mail_client_between_two_messages_is_not_hung_up(tmp_path: Path) -> None:
+    """Closing it would lose the next message, and nothing would say so."""
+    with _sink(tmp_path, idle_timeout_s=1.0) as sink:
+        host, port = sink.address("mail")
+        with smtplib.SMTP(host, port, timeout=5) as client:
+            client.sendmail("a@lab.test", ["b@lab.test"], "one")
+            time.sleep(1.5)  # longer than the idle timeout
+            client.sendmail("a@lab.test", ["b@lab.test"], "two")
+        snapshot = _finished(sink)
+    assert [m.body for m in snapshot.messages] == [b"one\r\n", b"two\r\n"]
+    assert snapshot.complete, _reasons(snapshot)
+
+
 # Bounds ------------------------------------------------------------------------------------
 
 
