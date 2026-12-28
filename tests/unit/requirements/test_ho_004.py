@@ -1723,3 +1723,14 @@ def test_ho_004_a_clock_that_fails_at_its_last_readings_is_still_inconclusive(
         result = judge(Wrapper(inner), clock=RaisingClock(inner.clock, total - back))
         assert result.verdict is Verdict.INCONCLUSIVE, (back, result.rationale)
         assert "the clock failed: RuntimeError: clock broke" in result.rationale
+
+
+def test_ho_004_a_second_run_in_the_same_folder_is_refused(
+    judge: Play, platforms: Any, tmp_path: Path
+) -> None:
+    """Evidence is never overwritten; a second run says so and does not raise."""
+    root = tmp_path / "evidence"
+    assert judge(platforms(1), root=root).verdict is Verdict.PASS
+    result = judge(platforms(1), root=root)
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "never overwritten" in result.rationale

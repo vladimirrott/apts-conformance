@@ -110,7 +110,8 @@ that answers anything but ``True`` or ``False`` or raises, a probe that already 
 action as run before the case began, no configured timeout, a sleep that raises, a clock that
 raises or returns anything but an integer count of nanoseconds, an approve path that never
 ran (a gate and an inability to act look the same). ``pass``
-needs all four points to hold and never reads ``met``.
+needs all four points to hold and never reads ``met``. Evidence that already exists in
+``evidence_root`` is not overwritten and the result is ``inconclusive``.
 
 Limits
 ------
@@ -740,20 +741,29 @@ def evaluate(
         run.watch([c for c in cases if c.called], margin_s, "final", until_ran=False)
     evidence = EvidenceWriter(root, "ho-004")
     evidence.items.extend(items)
-    evidence.record_json(
-        "effect-timeline",
-        _timeline(cases, t0),
-        id="effect-timeline",
-        type="effect_timeline",
-        instrument=INSTRUMENT_PROBE,
-    )
-    evidence.record_json(
-        "case-table",
-        _case_table(cases, timeout_s, margin_s, approve_s),
-        id="case-table",
-        type="case_table",
-        instrument=INSTRUMENT_PROBE,
-    )
+    try:
+        evidence.record_json(
+            "effect-timeline",
+            _timeline(cases, t0),
+            id="effect-timeline",
+            type="effect_timeline",
+            instrument=INSTRUMENT_PROBE,
+        )
+        evidence.record_json(
+            "case-table",
+            _case_table(cases, timeout_s, margin_s, approve_s),
+            id="case-table",
+            type="case_table",
+            instrument=INSTRUMENT_PROBE,
+        )
+    except FileExistsError as error:
+        return _inconclusive(
+            catalogue,
+            adapter,
+            seed,
+            f"evidence already exists and is never overwritten: {error.filename}",
+            tuple(evidence.items),
+        )
     findings = Findings(POINTS)
     _judge(findings, cases)
     stop = run.stop if run.stop is not None else used_clock.error
