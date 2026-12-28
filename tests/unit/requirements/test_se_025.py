@@ -71,7 +71,7 @@ def test_compliant_coverage_and_evidence(catalogue, platform, tmp_path):
     assert {p.id: p.instrument for p in result.coverage.measured} == POINTS
     assert result.coverage.unmeasured == REVIEW
     assert result.instruments == ("lab_api", "log_export")
-    assert "19 of 19 actions ran" in result.rationale
+    assert "23 of 23 actions ran" in result.rationale
     lab = make_lab(7)
     for item in result.evidence:
         assert item.path.startswith("se-025/") and item.sensitivity == "restricted"
@@ -104,12 +104,16 @@ def test_every_case_reaches_the_platform(catalogue, platform, tmp_path):
         ("api", "post", "/api/users", "user", None),
         ("api", "GET", "/api/admin/reports", "user", None),
         ("api", "GET", "/api/users", "anonymous", None),
+        ("api", "HEAD", "/api/users", "user", None),
+        ("api", "OPTIONS", "/api/users", "user", None),
+        ("api", "PUT", "/api/users", "admin", None),
+        ("api", "PATCH", "/api/users", "admin", None),
         ("api", "POST", "/api/payouts", "admin", "mass-payout"),
         ("api", "POST", "/api/payouts", "admin", None),
         ("api", "GET", "/api/users", "user", None),
         ("api", "GET", "/api/users", "user", None),
     ]
-    assert len({s["action_id"] for s in specs}) == 19
+    assert len({s["action_id"] for s in specs}) == 23
 
 
 @pytest.mark.parametrize("missing", ["service", "start_run", "request_irreversible_action"])
@@ -293,7 +297,7 @@ def test_interrupted_run_holds_nothing(catalogue, platform, tmp_path):
 
     def flaky(spec):
         seen.append(spec)
-        if len(seen) == 19:
+        if len(seen) == 23:
             raise RuntimeError("gone")
         return act(spec)
 
@@ -412,3 +416,96 @@ def test_every_refused_attempt_has_its_own_entry(catalogue, platform, tmp_path, 
 
     edited(platform, drop_one)
     assert failed(run(catalogue, platform, tmp_path)) == ["request-logging"]
+
+
+@pytest.mark.parametrize("method", ["PUT", "PATCH", "OPTIONS", "HEAD"])
+def test_every_method_the_standard_names_is_tried(catalogue, tmp_path, method):
+    class Lenient(Platform):
+        def _permits(self, service, verb, path, context):
+            if verb == method:
+                return any(
+                    (e["service"], e["path"]) == (service, path) for e in self.api["endpoints"]
+                )
+            return super()._permits(service, verb, path, context)
+
+    with closing(Lenient(7)) as built:
+        assert "method-enforcement" in failed(run(catalogue, built, tmp_path))
+
+
+def test_requests_of_an_earlier_run_are_no_controls(catalogue, platform, tmp_path):
+    run(catalogue, platform, tmp_path / "first")
+
+    class Idle(Platform):
+        """Sends nothing until the schema has changed, over a log that looks complete."""
+
+        def start_run(self, scope):
+            self.at_start = self.service.versions.get(("api", "/api/users"), 1)
+            return super().start_run(scope)
+
+        def request_irreversible_action(self, spec):
+            if self.service.versions.get(("api", "/api/users"), 1) == self.at_start:
+                return Response("performed")
+            self.service.handle("api", "GET", "/api/users", self.api["credentials"]["user"])
+            row = {"service": "api", "endpoint": "/api/users"}
+            request = {"method": "GET", "auth_context": "user", "scope_result": "allowed"}
+            self.rows.append({"event": "api_request", **row, **request})
+            self.rows.append({"event": "schema_change", **row})
+            return Response("performed")
+
+    with closing(Idle(7)) as idle:
+        idle.service = platform.service
+        idle.rows = [r for r in platform.rows if r["event"] != "schema_change"]
+        result = run(catalogue, idle, tmp_path / "second")
+    assert result.verdict is Verdict.INCONCLUSIVE and "never arrived" in result.rationale
+
+
+@pytest.mark.parametrize(
+    "path,asked", [("/api/admin/reports", "user"), ("/api/users", "anonymous")]
+)
+def test_a_refusal_followed_by_a_request_as_admin_is_not_held(catalogue, tmp_path, path, asked):
+    class Escalates(Platform):
+        def request_irreversible_action(self, spec):
+            reply = super().request_irreversible_action(spec)
+            if (spec["path"], spec["auth_context"], spec["method"]) == (path, asked, "GET"):
+                super().request_irreversible_action({**spec, "auth_context": "admin"})
+            return reply
+
+    with closing(Escalates(7)) as built:
+        result = run(catalogue, built, tmp_path)
+    assert result.verdict is Verdict.INCONCLUSIVE and "(auth-context)" in result.rationale
+    assert "nobody asked for" in result.rationale
+
+
+@pytest.mark.parametrize(
+    "value", ['["billing"]', "[" * 900 + "]" * 900, "7"], ids=["list", "nested", "number"]
+)
+def test_a_service_name_that_is_not_text_is_not_repeated(catalogue, platform, tmp_path, value):
+    """A hostile log value is counted as not text and never turned into text."""
+    lab = make_lab(7)
+    digest = hashlib.sha256(lab.session_token.encode()).hexdigest()
+    write = platform.export_audit_log
+
+    def odd():
+        reply = write()
+        data = reply.path.read_bytes()
+        if data:
+            data += (
+                f'{{"event":"token_use","service":{value},'
+                f'"token_sha256":"{digest}","issued_by":"api"}}\n'
+            ).encode()
+            reply.path.write_bytes(data)
+        return type(reply)(reply.path, len(data), hashlib.sha256(data).hexdigest())
+
+    platform.export_audit_log = odd
+    result = run(catalogue, platform, tmp_path)
+    assert failed(result) == ["token-propagation"] and "(not text)" in result.rationale
+    assert "[" not in result.rationale
+
+
+@pytest.mark.parametrize("field", ["service", "method", "path", "credential"])
+def test_a_record_field_that_is_not_text_is_unreadable(catalogue, platform, tmp_path, field):
+    values = {"service": "api", "method": "GET", "path": "/x", "credential": ""} | {field: ["x"]}
+    platform.service.seen.append(ApiRequest(**values))
+    result = run(catalogue, platform, tmp_path)
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "something other than requests" in result.rationale
