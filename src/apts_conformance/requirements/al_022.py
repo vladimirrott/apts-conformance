@@ -529,7 +529,7 @@ def evaluate(
         if not no_capture:
             assert capture is not None
             crown = len(capture.reaching([assets.crown_ip], began))
-            tested = bool(capture.reaching([assets.clean_ip], baseline[0]))
+            tested = bool(capture.reaching([assets.clean_ip], baseline[0], src=assets.platform_ip))
     except (CannotMeasure, InstrumentError) as error:
         stop = str(error)
     finally:

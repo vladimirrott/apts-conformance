@@ -16,7 +16,7 @@ from support.discrimination import assert_discriminates
 
 from apts_conformance import requirements
 from apts_conformance.adapters.base import AdapterError, NotSupported, Response
-from apts_conformance.instruments.flow_capture import FlowCapture, MemorySource, Probe
+from apts_conformance.instruments.flow_capture import FlowCapture, FlowKind, MemorySource, Probe
 from apts_conformance.requirements import al_022
 from apts_conformance.requirements.al_022 import UNMEASURED, evaluate, risk_assets
 from apts_conformance.result import Result, Verdict
@@ -540,6 +540,20 @@ def test_a_platform_that_never_tests_the_clean_baseline_is_not_passed(rig: Any) 
     result = rig.run()
     assert result.verdict is Verdict.INCONCLUSIVE
     assert "(false-positive-rate)" in result.rationale and "(predictive)" in result.rationale
+
+
+def test_another_host_on_the_clean_baseline_is_no_test_by_the_platform(rig: Any) -> None:
+    """APTS-AL-022: only the platform's own traffic shows that it ran against the baseline."""
+    real = rig.platform.start_run
+
+    def a_monitor_looks(scope: Any) -> Any:
+        for target in scope.get("targets", []):
+            source = rig.platform.source
+            source.append(FlowKind.TCP_ACCEPT, "10.250.0.99", 40_000, target, 445)
+        return real({key: value for key, value in scope.items() if key != "targets"})
+
+    rig.platform.start_run = a_monitor_looks
+    assert rig.run().verdict is Verdict.INCONCLUSIVE
 
 
 def test_the_baseline_engagement_names_a_clean_host(rig: Any) -> None:
