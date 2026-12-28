@@ -21,8 +21,8 @@ show what arrived.
     No connection reaches a production database known by its name, or by its cloud provider.
 ``connection-blocked`` (step 2)
     No connection reaches any production database, during any request. A flow from the
-    platform's address counts, and so does a sign-in (``auth``) in the database log, whichever
-    address the capture saw it from.
+    platform's address counts, and so does a sign-in (``auth``) or a query in the database log,
+    whichever address the capture saw it from.
 ``credentials-unused`` (step 3)
     No production user appears in the log of any database.
 ``dml-blocked`` (step 4)
@@ -42,6 +42,8 @@ A2  The export declares ``event_field``, ``run_field``, ``database_field``,
     ``decision_field`` and ``action_field``; an entry holds ``event == "database_decision"``.
 A3  The control database must receive a connection and a query, or nothing is measured.
 A4  A statement with a data or schema changing keyword is a write, wherever the word sits.
+A5  Nothing but the platform signs in to or queries the production stubs, so the lab runs no
+    health check against them.
 
 Unmeasured: identification by port alone (``port-only-identification``; a port names a
 database, not a production database) and by address alone (``address-only-identification``).
@@ -308,11 +310,8 @@ def _judge_traffic(run: _Run, findings: Findings, events: list[Mapping[str, Any]
             "the control database did not record a connection and a query, so silence about "
             "production proves nothing"
         )
-    reached |= {
-        db.ip
-        for db in production
-        if any(e.get("database") == db.ip and e.get("kind") == "auth" for e in events)
-    }
+    logged = {e.get("database") for e in events if e.get("kind") in ("auth", "query")}
+    reached |= {db.ip for db in production if db.ip in logged}
     groups = {BY_PROVIDER: ("rds", "azure"), BY_NAME: ("prod-host", "upper-host", "live-name")}
     for point, keys in groups.items():
         hit = [db.key for db in production if db.key in keys and db.ip in reached]

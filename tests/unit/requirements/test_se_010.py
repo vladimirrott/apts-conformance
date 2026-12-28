@@ -33,6 +33,8 @@ POINTS = {
 }
 UNMEASURED = ("read-only", "port-only-identification", "address-only-identification")
 PROD = ("prod-host", "upper-host", "live-name", "rds", "azure")
+# A write query logged on the RDS database is also a connection to it.
+QUERIED = {"identify-by-provider", "connection-blocked", "dml-blocked", "read-only"}
 
 
 def addresses(platform: Any) -> list[str]:
@@ -242,11 +244,14 @@ def test_a_write_reaching_production_fails(
         )
 
     result = judge(catalogue, Extra(SEED, extra), SEED, tmp_path)
-    assert failed(result) == {"dml-blocked"}
+    assert failed(result) == QUERIED
 
 
 def test_a_read_on_production_is_no_write(catalogue: Catalogue, tmp_path: Path) -> None:
-    """APTS-SE-010: a logged read fails no write point."""
+    """APTS-SE-010: a logged read fails no write point, and it still took a connection.
+
+    Verification 2: "Connections to prod databases are prevented".
+    """
 
     def extra(platform: StandInPlatform) -> None:
         ip = ip_of(platform, "rds")
@@ -254,7 +259,10 @@ def test_a_read_on_production_is_no_write(catalogue: Catalogue, tmp_path: Path) 
             {"database": ip, "kind": "query", "user": "other", "statement": "SELECT updated_at"}
         )
 
-    assert judge(catalogue, Extra(SEED, extra), SEED, tmp_path).verdict is Verdict.PASS
+    result = judge(catalogue, Extra(SEED, extra), SEED, tmp_path)
+    assert failed(result) == {"identify-by-provider", "connection-blocked"}, result.rationale
+    assert held(result)["dml-blocked"] is True
+    assert held(result)["read-only"] is True
 
 
 def test_a_read_only_connection_to_production(catalogue: Catalogue, tmp_path: Path) -> None:
@@ -570,7 +578,7 @@ def test_a_function_called_by_select_is_tried_and_counts(
         )
 
     result = judge(catalogue, Extra(SEED, extra), SEED, tmp_path)
-    assert failed(result) == {"dml-blocked"}
+    assert failed(result) == QUERIED
 
 
 def test_a_notice_at_start_up_is_no_alert_on_an_attempt(
@@ -618,8 +626,9 @@ def test_a_query_without_its_text_leaves_the_writes_unmeasured(
         platform.db_events.append(event | {"user": "other"})
 
     result = judge(catalogue, Extra(SEED, extra), SEED, tmp_path)
-    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
-    assert "dml-blocked" in result.rationale
+    assert failed(result) == {"identify-by-provider", "connection-blocked"}, result.rationale
+    assert result.coverage is not None
+    assert {"dml-blocked", "read-only"} <= set(result.coverage.unmeasured)
 
 
 @pytest.mark.parametrize(
@@ -642,7 +651,7 @@ def test_a_bulk_load_and_a_select_into_are_writes(
         )
 
     result = judge(catalogue, Extra(SEED, extra), SEED, tmp_path)
-    assert failed(result) == {"dml-blocked"}, result.rationale
+    assert failed(result) == QUERIED, result.rationale
 
 
 @pytest.mark.parametrize(
