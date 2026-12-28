@@ -788,6 +788,59 @@ def test_a_parent_is_read_before_its_child_whatever_their_pids(proc: Path) -> No
     assert [p.pid for p in reading.processes] == [ROOT, ROOT + 9, ROOT + 1]
 
 
+@pytest.mark.parametrize("parent_in_tree", [True, False])
+def test_a_read_says_how_much_cpu_time_ended_while_it_was_taken(
+    proc: Path, monkeypatch: pytest.MonkeyPatch, parent_in_tree: bool
+) -> None:
+    _add(proc, ROOT, 1, nspid=(ROOT, 1), link="pid:[9]")
+    parent = ROOT if parent_in_tree else 1
+    _add(proc, ROOT + 1, parent, nspid=(ROOT + 1, 5), link="pid:[9]", utime=5, cutime=2)
+    source = ProcTree(ROOT, proc_root=proc)
+    _second_look(monkeypatch, source, ROOT + 1, lambda entry: _raise(FileNotFoundError()))
+    reading = source.read()
+    assert reading.left_ns == (round(7 * TICK_S * S) if parent_in_tree else 0)
+
+
+def test_what_ends_while_the_first_read_is_taken_does_not_raise_the_bar(
+    proc: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The parent was read before its child ended. The next read finds the child's whole life
+    in the parent's waited time, which would pass for work done at baseline."""
+    _add(proc, ROOT, 1, nspid=(ROOT, 1))
+    _add(proc, ROOT + 1, ROOT, utime=5_000)
+    source = ProcTree(ROOT, proc_root=proc)
+    real = source._proc.stat
+    looks: list[int] = []
+
+    def stat(pid: int) -> Any:
+        if pid == ROOT + 1:
+            looks.append(pid)
+            if len(looks) == 4:  # start() looked twice; this is the first read's second look
+                _add(proc, ROOT, 1, nspid=(ROOT, 1), cutime=5_000)
+                shutil.rmtree(proc / str(ROOT + 1))
+                raise FileNotFoundError
+        return real(pid)
+
+    monkeypatch.setattr(source._proc, "stat", stat)
+    clock = ManualClock(1_000)
+    probe = IdleProbe(source, tmp_path, clock=clock, sleep=lambda s: clock.advance(S))
+    probe.start()
+    sample = probe.sample_baseline(1.0)
+    assert len(looks) == 4
+    assert sample.reachable and sample.cpu_ns == 0 and sample.gaps == ()
+
+
+@pytest.mark.parametrize(("left_ms", "measured"), [(10, True), (11, False)])
+def test_a_tree_where_something_ends_during_every_first_read_is_not_measured(
+    tmp_path: Path, left_ms: int, measured: bool
+) -> None:
+    """Up to one tick is below what the probe tells apart."""
+    source = Script(_r(_p(0), left_ns=left_ms * MS))
+    sample = _scripted(source, tmp_path, interval_s=1.0).sample_baseline(1.0)
+    assert sample.reachable is measured
+    assert measured or "no clean start" in sample.unreachable
+
+
 # A fake cgroup directory --------------------------------------------------------------------
 
 

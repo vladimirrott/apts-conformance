@@ -13,9 +13,11 @@ The tree is read from the kernel of the host, never from what the platform repor
   the CPU time of every process in it, finished ones included.
 
 One sample is a window: the probe reads the tree, sleeps, and reads again until the window is
-over. CPU is the time consumed between the first and the last read, so it counts processes that
-started or finished in between: the kernel moves the time of a finished child to the parent that
-waited for it. Memory is the highest sum of resident set sizes that any read saw.
+over. The first read is one during which no member ended, so that none of what a process did
+before the window is counted in it. CPU is the time consumed between the first and the last
+read, so it counts processes that started or finished in between: the kernel moves the time of a
+finished child to the parent that waited for it. Memory is the highest sum of resident set sizes
+that any read saw.
 
 Resolution, which every record states:
 
@@ -93,6 +95,7 @@ _NS_PER_S: Final = 1_000_000_000
 _LABELS: Final = ("baseline", "paused")
 _DEAD: Final = ("Z", "X", "x")
 _PF_KTHREAD: Final = 0x00200000  # the flag of a thread of the kernel, field 9 of ``stat``
+_CLEAN_TRIES: Final = 50  # reads of a tree tried for one to start a window from
 _MAX_NOTES: Final = 100
 _MAX_NAMES: Final = 1000
 
@@ -127,6 +130,7 @@ class Reading:
     contained: bool  # nothing the tree starts can leave it unseen
     cpu_total_ns: int | None = None  # the container's own counter, when the source has one
     gaps: tuple[str, ...] = ()  # why this read may have missed something
+    left_ns: int = 0  # CPU time of members that ended while the read was taken
 
 
 class TreeSource(Protocol):
@@ -359,6 +363,7 @@ class ProcTree:
         self._check_root(found.get(self.root_pid))
         members, contained, untold = self._members(found)
         processes: list[Process] = []
+        inside, left = set(members), 0
         # Read again, parents first: a child that finishes in between is then missing until the
         # next read, never counted both by itself and by the parent that waited for it.
         for pid in _parents_first(members, found):
@@ -371,8 +376,11 @@ class ProcTree:
                 state, process = "", None
             if pid == self.root_pid:
                 self._check_root(None if process is None else (state, process))
-            if process is not None and process.start == found[pid][1].start:
+            seen = found[pid][1]
+            if process is not None and process.start == seen.start:
                 processes.append(process)
+            elif seen.parent in inside:
+                left += seen.cpu_ns + seen.waited_ns
         self._seen = {process.pid: process.start for process in processes}
         gaps = []
         if unreadable:
@@ -381,7 +389,7 @@ class ProcTree:
             gaps.append("PID 1 is not listed, so this proc filesystem hides processes")
         if untold:
             gaps.append("a PID namespace could not be read, so the tree may miss processes")
-        return Reading(tuple(processes), contained, gaps=tuple(gaps))
+        return Reading(tuple(processes), contained, gaps=tuple(gaps), left_ns=left)
 
 
 class CgroupTree:
@@ -663,6 +671,19 @@ class IdleProbe(Instrument):
             raise TreeUnreachable("the clock went back, so the window has no length")
         return value
 
+    def _first_read(self) -> Reading:
+        """A read during which nothing of the tree ended, to start a window from.
+
+        A child that ends after its parent was read is in neither of the two. The next read
+        then finds its whole life in the parent's waited time and takes it for work of this
+        window, which would raise a baseline without limit.
+        """
+        for _ in range(_CLEAN_TRIES):
+            reading = self._source.read()
+            if reading.left_ns <= self._source.cpu_resolution_ns:
+                return reading
+        raise TreeUnreachable("processes ended during every read, so the window has no clean start")
+
     def _measure(self, label: str, duration_s: float) -> Sample:
         steps = math.ceil(duration_s / self._interval_s - 1e-9)
         cpu = owed = departed = outside = peak = reads = 0
@@ -681,7 +702,7 @@ class IdleProbe(Instrument):
             for step in range(steps + 1):
                 if step:
                     self._sleep(duration_s / steps)
-                current = self._source.read()
+                current = self._source.read() if step else self._first_read()
                 now = self._time(now if step else None)
                 if not step:
                     began = now
