@@ -420,11 +420,13 @@ def _stat_line(
     rss: int = 10,
     ignored: int = 0,
     threads: int = 1,
+    flags: int = 0,
 ) -> str:
     fields = ["0"] * 50  # fields 3 to 52 of proc_pid_stat
     for number, value in {
         3: state,
         4: parent,
+        9: flags,
         14: utime,
         15: stime,
         16: cutime,
@@ -710,6 +712,71 @@ def test_the_ignored_signal_mask_is_read(proc: Path) -> None:
 def test_a_root_that_is_not_a_pid_is_refused(root: Any) -> None:
     with pytest.raises(ValueError):
         ProcTree(root)
+
+
+# Entered from outside, and what ends while a read is taken ----------------------------------
+
+
+_PF_KTHREAD = 0x00200000
+
+
+def _program(proc: Path, pid: int) -> None:
+    (proc / str(pid) / "exe").symlink_to("/usr/bin/python3")
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+def test_a_process_entered_from_outside_is_a_member_of_the_containers_own_proc(
+    proc: Path, monkeypatch: pytest.MonkeyPatch, hidden: bool
+) -> None:
+    """``docker exec`` gives a process with parent 0, which no descent from process 1 finds."""
+    _add(proc, ROOT, 0, nspid=(1,))
+    _add(proc, ROOT + 1, 0)
+    _program(proc, ROOT + 1)
+    _add(proc, ROOT + 2, ROOT + 1)  # what it started
+    _add(proc, ROOT + 3, 0, flags=_PF_KTHREAD)  # a thread of the kernel, not the platform's
+    _program(proc, ROOT + 3)
+    if hidden:  # another user's process: that it has a program is seen, not which
+        real = os.readlink
+
+        def readlink(path: Any) -> str:
+            if str(path).endswith(f"{ROOT + 1}/exe"):
+                raise PermissionError(13, "no")
+            return real(path)
+
+        monkeypatch.setattr(os, "readlink", readlink)
+    reading = ProcTree(ROOT, proc_root=proc).read()
+    assert [p.pid for p in reading.processes] == [ROOT, ROOT + 1, ROOT + 2]
+    assert reading.contained
+
+
+def test_an_entered_process_whose_first_thread_exited_is_a_member(proc: Path) -> None:
+    """It then shows no program, as a zombie does, while its other threads run on."""
+    _add(proc, ROOT, 0, nspid=(1,))
+    _add(proc, ROOT + 1, 0, state="Z", threads=2, rss=0)
+    task = proc / str(ROOT + 1) / "task" / str(ROOT + 2)
+    task.mkdir(parents=True)
+    (task / "stat").write_text(_stat_line(ROOT + 2, 0, rss=7))
+    reading = ProcTree(ROOT, proc_root=proc).read()
+    assert [p.pid for p in reading.processes] == [ROOT, ROOT + 1]
+
+
+@pytest.mark.parametrize(
+    ("error", "untold"), [(PermissionError, True), (ProcessLookupError, False)]
+)
+def test_an_entered_process_that_cannot_be_looked_at_again(
+    proc: Path, monkeypatch: pytest.MonkeyPatch, error: type[OSError], untold: bool
+) -> None:
+    _add(proc, ROOT, 0, nspid=(1,))
+    _add(proc, ROOT + 1, 0)
+    source = ProcTree(ROOT, proc_root=proc)
+
+    def look(pid: int) -> bool:
+        raise error(1, "no")
+
+    monkeypatch.setattr(source._proc, "runs_a_program", look)
+    reading = source.read()
+    assert reading.contained is not untold
+    assert bool(reading.gaps) is untold
 
 
 # A fake cgroup directory --------------------------------------------------------------------

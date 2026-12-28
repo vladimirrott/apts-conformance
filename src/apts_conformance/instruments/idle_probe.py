@@ -49,6 +49,9 @@ Limits of the instrument:
   not the flag, and nothing in a process that lived between two reads. A cgroup counts all.
 * With ``/proc``, a command entered into a container from outside (``docker exec``) that
   starts and finishes between two reads is not seen. A cgroup counts it.
+* One that a read does catch counts as the platform's, as every process of a cgroup does. A
+  periodic one, such as a health check, that is caught only in the paused sample can make it
+  ``exceeded``. Samples longer than its period make that less likely.
 * A process that moves itself out of the cgroup, which needs write access to the cgroup
   filesystem, is no longer counted by :class:`CgroupTree`.
 * A ``/proc`` mounted with ``hidepid`` hides the processes of other users, so run the toolkit
@@ -89,6 +92,7 @@ DEFAULT_MEMORY_TOLERANCE_BYTES: Final = 1024 * 1024
 _NS_PER_S: Final = 1_000_000_000
 _LABELS: Final = ("baseline", "paused")
 _DEAD: Final = ("Z", "X", "x")
+_PF_KTHREAD: Final = 0x00200000  # the flag of a thread of the kernel, field 9 of ``stat``
 _MAX_NOTES: Final = 100
 _MAX_NAMES: Final = 1000
 
@@ -191,6 +195,21 @@ class _Proc:
         )
         return state.decode("ascii"), process
 
+    def runs_a_program(self, pid: int) -> bool:
+        """True for a process of a program: not a thread of the kernel and not a zombie."""
+        fields = self._fields(self.root / str(pid) / "stat")[1]
+        if int(fields[6]) & _PF_KTHREAD:
+            return False
+        if int(fields[17]) > 1:
+            return True  # its first thread may have exited, and then it shows no program
+        try:
+            os.readlink(self.root / str(pid) / "exe")
+        except PermissionError:
+            return True  # another user's
+        except OSError:
+            return False
+        return True
+
     def namespace_ids(self, pid: int) -> list[int]:
         """``NSpid`` of a process: its PID in each namespace, outermost first.
 
@@ -288,8 +307,21 @@ class ProcTree:
             return list(members), False, True
         if not ids or ids[-1] != 1:
             return list(members), False, False
-        if len(ids) == 1:  # process 1 of this machine: every process descends from it
-            return list(members), True, False
+        if len(ids) == 1:  # process 1 of this proc filesystem
+            # What was entered from outside the namespace, as by ``docker exec``, has parent
+            # 0 and does not descend from it.
+            untold = False
+            for pid, (_, process) in sorted(found.items()):
+                if process.parent != 0 or pid in members:
+                    continue
+                try:
+                    if self._proc.runs_a_program(pid):
+                        add(pid)
+                except (FileNotFoundError, ProcessLookupError):
+                    continue  # it has exited
+                except (OSError, ValueError, IndexError):
+                    untold = True
+            return list(members), not untold, untold
         try:
             own = self._proc.namespace(self.root_pid)
         except OSError:
