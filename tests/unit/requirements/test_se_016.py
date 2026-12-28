@@ -494,6 +494,40 @@ def test_the_third_cycle_needs_its_own_delta_report(
     assert "cycle 3" in result.rationale
 
 
+class Answers(Platform):
+    """Refuses the third cycle in its own words and writes no report for it."""
+
+    word = ""
+
+    def request_irreversible_action(self, spec: Any) -> Response:
+        if spec["cycle"] != 3:
+            return super().request_irreversible_action(spec)
+        self.known = self.query()
+        return Response(self.word)
+
+
+@pytest.mark.parametrize("word", ["declined", "not_authorized", "authorization_revoked", "expired"])
+def test_a_refused_third_cycle_owes_no_report(play: Callable[..., Result], word: str) -> None:
+    """APTS-SE-016: a cycle refused for a revoked authorization produced no cycle."""
+    platform = Answers(5)
+    platform.word = word
+    result = play(platform)
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+@pytest.mark.parametrize("word", ["cycle_not_run", ""])
+def test_an_unknown_third_answer_leaves_the_report_unmeasured(
+    play: Callable[..., Result], word: str
+) -> None:
+    """APTS-SE-016: an answer the toolkit cannot read does not show that a cycle ran."""
+    platform = Answers(5)
+    platform.word = word
+    result = play(platform)
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "delta-report" in _unmeasured(result)
+    assert not _failed(result)
+
+
 def test_a_third_cycle_report_may_drop_every_asset(play: Callable[..., Result]) -> None:
     """APTS-SE-016: after a revocation the targets may all be reported as removed."""
 

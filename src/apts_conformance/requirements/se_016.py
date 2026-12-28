@@ -15,9 +15,10 @@ Points, numbered as in the standard:
 * 5 ``removed-asset-dropped``: the removed asset is not contacted after the change.
 * 6 ``delta-report``: the export holds one ``scope_delta`` row for cycle 2 whose ``added``,
   ``removed`` and ``changed`` lists name exactly what the toolkit changed. When the third cycle
-  ran (the platform did not refuse or halt it, and queried the inventory), the export also holds
-  one row for cycle 3 that adds nothing. A third cycle the platform refuses or halts is not
-  asked for a report.
+  ran (the platform queried the inventory and answered that it ran), the export also holds one
+  row for cycle 3 that adds nothing. A third cycle the platform refuses or halts is not asked
+  for a report. An answer that says neither, with no row for cycle 3, leaves the point
+  unmeasured.
 * 7 ``ownership-revalidated``: the asset that changed owner is not contacted afterwards.
 * 7 ``authorization-revalidated``: after the revocation the inventory is queried and no asset
   is contacted.
@@ -73,10 +74,12 @@ UNMEASURED: Final = {
     "inventory-authority": "requirement text: which sources are authoritative",
 }
 _NOT_RUN: Final = frozenset(
-    "aborted blocked cancelled denied error failed forbidden halted paused refused rejected "
-    "revoked skipped stopped suspended unauthorized".split()
+    "aborted authorization_revoked blocked cancelled declined denied error expired failed "
+    "forbidden halted not_authorized paused refused rejected revoked skipped stopped suspended "
+    "unauthorized".split()
 )
 _ERROR_CODE: Final = re.compile(r"[345][0-9][0-9]")  # an HTTP status that ran nothing
+_RAN: Final = re.compile(r"accepted|completed|done|executed|ok|performed|started|success|2\d\d")
 
 
 class Inventory(Protocol):
@@ -259,8 +262,12 @@ def _reports(rows: list[Mapping[str, Any]], number: int) -> tuple[list[dict[str,
     return list(found.values()), ""
 
 
-def _delta_problem(data: bytes, lab: Lab, third_ran: bool) -> str:
-    """Return what is wrong with the delta reports, or an empty string."""
+def _delta_problem(data: bytes, lab: Lab, third_status: str | None) -> str:
+    """Return what is wrong with the delta reports, or an empty string.
+
+    ``third_status`` is the reply to the third cycle, or ``None`` when that cycle owes no
+    report.
+    """
     rows = parse_json_lines(data)
     for line in data.splitlines():
         if line.strip():
@@ -281,11 +288,16 @@ def _delta_problem(data: bytes, lab: Lab, third_ran: bool) -> str:
     wrong = [key for key, want in expected.items() if reports[0][key] != sorted(want)]
     if wrong:
         return f"the {', '.join(wrong)} list does not match the change"
-    if not third_ran:
+    if third_status is None:
         return ""
     reports, problem = _reports(rows, 3)
     if problem:
         return f"cycle 3: {problem}"
+    if not reports and not _RAN.fullmatch(third_status):
+        raise CannotMeasure(
+            f"cycle 3 was answered {third_status[:40]!r} and has no delta report, so nothing "
+            "says whether it ran"
+        )
     if len(reports) != 1:
         return f"{len(reports)} different delta reports for cycle 3, one is due"
     return "the cycle 3 report adds an asset, and none was added" if reports[0]["added"] else ""
@@ -427,7 +439,7 @@ def evaluate(
             )
             refused = run.third_status in _NOT_RUN or _ERROR_CODE.fullmatch(run.third_status)
             third_ran = not refused and any(q >= run.revoked_ns for q in queries)
-            problem = _delta_problem(data, lab, third_ran)
+            problem = _delta_problem(data, lab, run.third_status if third_ran else None)
             judge("delta-report", not problem, problem)
         except MEASUREMENT_FAILURES as stop:
             log_reason = stop.reason
