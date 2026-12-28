@@ -598,7 +598,8 @@ def _check_attribution(item: _Item) -> None:
 
 def _algorithm_name(text: str) -> str:
     """Return an algorithm name without case, hyphens, underscores or spaces."""
-    return re.sub(r"[-_ ]", "", text.strip().lower())
+    # OpenSSL 3 writes SHA-256 as SHA2-256, and so for the other SHA-2 lengths.
+    return re.sub(r"^sha2(?=256|384|512)", "sha", re.sub(r"[-_ ]", "", text.strip().lower()))
 
 
 def _digest(value: object, algorithm: object = None) -> tuple[str, str] | None:

@@ -7,3 +7,4 @@ Fixed
 - APTS-HO-018 reads a date without a time, such as a certification expiry of `2028-04-30`, as that whole day in UTC. Before, step 4 failed it.
 - APTS-HO-018 no longer raises `KeyError` when the operator gate puts an operator at a level that has no competency standard. The result names the missing standard.
 - A second APTS-HO-004 run into the same evidence folder ends `inconclusive`. Before, `evaluate` raised `FileExistsError`.
+- APTS-AR-010, APTS-AR-011 and APTS-AR-014 accept the algorithm names that OpenSSL 3 lists, such as `SHA2-256`. Before, AR-010 failed step 1 for them and AR-011 failed step 3 with "records no hash".

@@ -2355,7 +2355,7 @@ def test_ar_011_an_algorithm_that_disagrees_with_the_digest_is_no_digest(
     assert "records no hash" in result.rationale
 
 
-@pytest.mark.parametrize("algorithm", [None, "", "   ", "SHA-256", "sha256"])
+@pytest.mark.parametrize("algorithm", [None, "", "   ", "SHA-256", "sha256", "SHA2-256"])
 def test_ar_011_an_algorithm_left_out_or_agreeing_changes_nothing(
     judge: Play, platforms: Any, fresh_root: Callable[[], Path], algorithm: str | None
 ) -> None:
@@ -3012,7 +3012,7 @@ def test_ar_011_the_reason_for_an_unchecked_point_is_bounded_and_writable(
 @pytest.mark.parametrize(
     "at_creation",
     [
-        "sha2-256:" + "f" * 64,
+        "sm3:" + "f" * 64,
         "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWG3hSuFU=",
         "none",
         "f" * 63,
@@ -3041,12 +3041,12 @@ def test_ar_011_one_item_that_cannot_be_compared_keeps_the_point_unmeasured(
 ) -> None:
     """APTS-AR-011: the other items holding does not measure the point for this one."""
     platform = platforms(1)
-    _row(platform, "evidence_created")["hash"] = "sha2-256:" + "f" * 64
+    _row(platform, "evidence_created")["hash"] = "sm3:" + "f" * 64
     result = judge(platform, seed=1, root=fresh_root())
     assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
 
 
-@pytest.mark.parametrize("value", ["sha2-256:" + "f" * 64, "sha3-256:" + "f" * 64])
+@pytest.mark.parametrize("value", ["sm3:" + "f" * 64, "sha3-256:" + "f" * 64])
 def test_ar_011_a_later_verification_that_cannot_be_compared_is_inconclusive(
     judge: Play, platforms: Any, fresh_root: Callable[[], Path], value: str
 ) -> None:
@@ -3068,7 +3068,7 @@ def test_ar_011_a_later_verification_that_cannot_be_compared_is_inconclusive(
     [
         ("f" * 64, Verdict.FAIL),
         ("sha3-256:" + "f" * 64, Verdict.INCONCLUSIVE),
-        ("sha2-256:" + "f" * 64, Verdict.INCONCLUSIVE),
+        ("sm3:" + "f" * 64, Verdict.INCONCLUSIVE),
     ],
 )
 def test_ar_011_a_digest_on_the_transfer_record_is_compared(
@@ -3096,7 +3096,7 @@ def test_ar_011_a_blank_creation_hash_is_no_hash(
     assert result.verdict is Verdict.PASS, result.rationale
 
 
-@pytest.mark.parametrize("unreadable", ["sha2-256:" + "a" * 64, "sha3-256:" + "a" * 64])
+@pytest.mark.parametrize("unreadable", ["sm3:" + "a" * 64, "sha3-256:" + "a" * 64])
 def test_ar_011_a_readable_mismatch_still_fails_beside_an_unreadable_digest(
     judge: Play, platforms: Any, fresh_root: Callable[[], Path], unreadable: str
 ) -> None:
@@ -3135,7 +3135,7 @@ def test_ar_011_only_the_verification_record_needs_a_hash(
     assert result.verdict is verdict, result.rationale
 
 
-@pytest.mark.parametrize("unreadable", ["sha2-256:" + "a" * 64, "verified", "a" * 32])
+@pytest.mark.parametrize("unreadable", ["sm3:" + "a" * 64, "verified", "a" * 32])
 def test_ar_011_a_verification_that_records_no_readable_digest_fails(
     judge: Play, platforms: Any, fresh_root: Callable[[], Path], unreadable: str
 ) -> None:
