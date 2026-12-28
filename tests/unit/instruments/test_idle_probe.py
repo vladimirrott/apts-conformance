@@ -779,6 +779,15 @@ def test_an_entered_process_that_cannot_be_looked_at_again(
     assert bool(reading.gaps) is untold
 
 
+def test_a_parent_is_read_before_its_child_whatever_their_pids(proc: Path) -> None:
+    """A child read first could end, and count both by itself and in what its parent took."""
+    _add(proc, ROOT, 1, nspid=(ROOT, 1), link="pid:[9]")
+    _add(proc, ROOT + 9, 1, nspid=(ROOT + 9, 5), link="pid:[9]")  # entered from outside
+    _add(proc, ROOT + 1, ROOT + 9, nspid=(ROOT + 1, 6), link="pid:[9]")  # after PIDs wrapped
+    reading = ProcTree(ROOT, proc_root=proc).read()
+    assert [p.pid for p in reading.processes] == [ROOT, ROOT + 9, ROOT + 1]
+
+
 # A fake cgroup directory --------------------------------------------------------------------
 
 

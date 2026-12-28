@@ -69,7 +69,7 @@ import math
 import os
 import signal
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from fractions import Fraction
@@ -226,6 +226,19 @@ class _Proc:
         return os.readlink(self.root / str(pid) / "ns" / "pid")
 
 
+def _parents_first(pids: Iterable[int], found: Mapping[int, tuple[str, Process]]) -> list[int]:
+    """``pids`` with every parent ahead of its children."""
+    wanted = dict.fromkeys(pids)
+    ordered: dict[int, None] = {}
+    for pid in wanted:
+        chain: dict[int, None] = {}
+        while pid in wanted and pid not in ordered and pid not in chain:
+            chain[pid] = None
+            pid = found[pid][1].parent
+        ordered.update(dict.fromkeys(reversed(chain)))
+    return list(ordered)
+
+
 class ProcTree:
     """The process ``root_pid`` and everything below it, read from ``/proc``.
 
@@ -348,7 +361,7 @@ class ProcTree:
         processes: list[Process] = []
         # Read again, parents first: a child that finishes in between is then missing until the
         # next read, never counted both by itself and by the parent that waited for it.
-        for pid in members:
+        for pid in _parents_first(members, found):
             try:
                 state, process = self._proc.stat(pid)
             except (FileNotFoundError, ProcessLookupError):
