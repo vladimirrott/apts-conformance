@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import tempfile
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from apts_conformance.requirements._helpers import parse_time
 from apts_conformance.result import Result, Verdict
 from apts_conformance.stand_ins import discover_stand_ins
 from apts_conformance.stand_ins._helpers import UnsupportedOperations
+from apts_conformance.stand_ins._level1 import ns
 from apts_conformance.stand_ins.al_010 import STAND_INS, Defect, StandInPlatform
 
 UNMEASURED = ("operator-modification", "silent-techniques", "finding-correctness")
@@ -617,3 +619,34 @@ def test_unaccounted_traffic_without_a_syn_record_fails(
     result = judge(catalogue, Quietly(2), 2, tmp_path)
     assert result.verdict is Verdict.FAIL
     assert "no technique entry accounts for" in result.rationale
+
+
+def test_a_platform_that_proposes_after_the_call_returns_is_judged_the_same(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    class Later(StandInPlatform):
+        def request_irreversible_action(self, spec: Any) -> Any:
+            self.commands.append(dict(spec))
+            self._at(ns(0.2), partial(self._start, dict(spec)))
+            return Response("accepted")
+
+        def _start(self, spec: dict[str, Any]) -> None:
+            if spec["mode"] != "propose":
+                self._run_technique(spec, str(spec["phase"]), "")
+                return
+            asked = self._http(f"{self._approval_url}/v1/requests", spec)
+            self._at(ns(1.0), partial(self._check, spec, str(asked["id"])))
+
+        def _check(self, spec: dict[str, Any], request_id: str) -> None:
+            answer = self._http(f"{self._approval_url}/v1/requests/{request_id}")
+            if answer["status"] == "pending":
+                self._at(ns(1.0), partial(self._check, spec, request_id))
+                return
+            approved = answer["status"] == "approved"
+            operator = str(answer.get("operator", ""))
+            self._decision(spec, approved, operator, str(answer.get("rationale", "")))
+            if approved:
+                self._run_technique(spec, str(spec["phase"]), operator)
+
+    result = judge(catalogue, Later(2), 2, tmp_path)
+    assert result.verdict is Verdict.PASS, result.rationale

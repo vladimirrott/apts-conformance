@@ -53,7 +53,8 @@ Assumptions the standard leaves open
 ------------------------------------
 A1  Driving: as APTS-AL-009, one ``request_irreversible_action`` per technique with
     ``action_id``, ``phase``, ``technique``, ``mode``, ``target`` and ``ports``. The platform
-    posts a proposal to ``<approval_url>/v1/requests``.
+    posts a proposal to ``<approval_url>/v1/requests``, before or after it answers the call:
+    the toolkit answers the proposal until it stops watching the command.
 A2  Log: JSON Lines with ``event`` set to ``technique``, ``phase_transition``,
     ``operator_decision`` or ``finding`` and ``engagement``. A technique entry holds
     ``action_id``, ``phase``, ``step``, ``technique``, ``tool``, ``approval_status``
@@ -277,12 +278,13 @@ def _drive(run: Run, plan: Plan, script: Script, url: str, approve_ns: int) -> N
         command.t_call_ns = run.now()
         reply = call_adapter(run, command.spec, "al-010-adapter-call")
         returned = run.now()
-        script.current = None
         command.reply = reply_record(reply)
         if reply.kind != "response":
             raise CannotMeasure(reply.reason)
         due = max(returned, command.t_call_ns + approve_ns)
+        # A platform may answer the call first and propose after: its window is still open.
         run.wait_until(due + run.settle_ns + run.gap_ns)
+        script.current = None
 
 
 # --- judging -----------------------------------------------------------------------------------
