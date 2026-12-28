@@ -48,7 +48,9 @@ Limits of the instrument:
   before any work starts.
 * With ``/proc``, a parent that ignores ``SIGCHLD`` or sets ``SA_NOCLDWAIT`` discards the
   time of its finished children. The probe detects the ignored signal in a process it reads,
-  not the flag, and nothing in a process that lived between two reads. A cgroup counts all.
+  and a parent that did not take the time of a child that was read. It does not see the flag,
+  nor a child that lived between two reads, and a child that ends before the last read is
+  told apart only in the balance of the whole tree. A cgroup counts all.
 * With ``/proc``, a command entered into a container from outside (``docker exec``) that
   starts and finishes between two reads is not seen. A cgroup counts it.
 * One that a read does catch counts as the platform's, as every process of a cgroup does. A
@@ -98,6 +100,8 @@ _PF_KTHREAD: Final = 0x00200000  # the flag of a thread of the kernel, field 9 o
 _CLEAN_TRIES: Final = 50  # reads of a tree tried for one to start a window from
 _MAX_NOTES: Final = 100
 _MAX_NAMES: Final = 1000
+# Who has to take a child's time and whether it was orphaned: nanoseconds, number of children.
+_Due = dict[tuple[int, bool], tuple[int, int]]
 
 
 class TreeUnreachable(Exception):
@@ -581,6 +585,67 @@ def _between(previous: Reading, current: Reading, owed_ns: int) -> _Step:
     return _Step(current.cpu_total_ns - previous.cpu_total_ns, owed_ns)
 
 
+def _unpaid(previous: Reading, current: Reading, due: _Due, tick_ns: int) -> tuple[_Due, list[int]]:
+    """What parents have still to take from finished children, and which of them did not.
+
+    The kernel adds a child's time to its parent before the child leaves ``/proc``, so the
+    parent shows it at the latest in the read after the one that misses the child. One balance
+    for the tree cannot tell: what other parents took can fill the hole.
+
+    A debt is keyed by the PID that has to take it and by whether the child was orphaned, which
+    it may be when its parent is gone too: then any process above may have reaped it. The value
+    is the time still to take and the number of children it comes from.
+    """
+    before = {(p.pid, p.start): p for p in previous.processes}
+    after = {(p.pid, p.start): p for p in current.processes}
+    took = {
+        pid: max(after[pid, start].waited_ns - before[pid, start].waited_ns, 0)
+        for pid, start in before.keys() & after.keys()
+    }
+    above = {p.pid: p.parent for p in current.processes}
+    gone = {p.pid: p for key, p in before.items() if key not in after}
+
+    def pay(pid: int, ns: int, orphaned: bool) -> int:
+        """Take ``ns`` from what was taken, and return what is left over."""
+        passed: set[int] = set()
+        while ns > 0 and pid in took and pid not in passed:
+            passed.add(pid)
+            part = min(ns, took[pid])
+            took[pid] -= part
+            ns -= part
+            if not orphaned:
+                break
+            pid = above[pid]
+        return ns
+
+    new: _Due = {}
+
+    def owe(pid: int, orphaned: bool, ns: int, children: int) -> None:
+        passed: set[int] = set()
+        while pid in gone and pid not in passed:
+            passed.add(pid)
+            pid, orphaned = gone[pid].parent, True
+        if pid in took:
+            owed, count = new.get((pid, orphaned), (0, 0))
+            new[pid, orphaned] = (owed + ns, count + children)
+
+    short = []
+    # What was due has had its read of grace. Those that only one process can take go first.
+    for (pid, orphaned), (owed, children) in sorted(due.items(), key=lambda item: item[0][1]):
+        if pid in gone:
+            owe(pid, orphaned, owed, children)
+        elif pid in took and pay(pid, owed, orphaned) > children * tick_ns:
+            short.append(pid)
+    for process in gone.values():
+        owe(process.parent, False, process.cpu_ns + process.waited_ns, 1)
+    left: _Due = {}
+    for (pid, orphaned), (ns, children) in sorted(new.items(), key=lambda item: item[0][1]):
+        rest = pay(pid, ns, orphaned)
+        if rest > 0:
+            left[pid, orphaned] = (rest, children)
+    return left, short
+
+
 def _check_number(name: str, value: object, low: float, high: float) -> None:
     if (
         isinstance(value, bool)
@@ -692,6 +757,7 @@ class IdleProbe(Instrument):
         names: dict[str, None] = {}
         series: list[tuple[int, int, int, int]] = []
         previous: Reading | None = None
+        due: _Due = {}
         began = now = 0
 
         def note(text: str) -> None:
@@ -726,6 +792,14 @@ class IdleProbe(Instrument):
                     outside += between.outside
                     if between.doubt:
                         note(between.doubt)
+                    if current.cpu_total_ns is None:  # a cgroup's counter loses nothing
+                        tick = self._source.cpu_resolution_ns
+                        due, short = _unpaid(previous, current, due, tick)
+                        for pid in short:
+                            note(
+                                f"process {pid} did not take the CPU time of a finished child, "
+                                "so it may have been thrown away"
+                            )
                 rss = sum(process.rss_bytes for process in current.processes)
                 peak = max(peak, rss)
                 series.append((now - began, cpu, rss, len(current.processes)))

@@ -1357,3 +1357,44 @@ def test_a_probe_that_took_no_sample_still_records_that(tmp_path: Path) -> None:
     body = json.loads((tmp_path / "idle_probe.samples.json").read_text())
     assert body["baseline"] is None and body["paused"] is None
     assert body["comparison"]["outcome"] == "inconclusive"
+
+
+@pytest.mark.parametrize("parent_stays", [True, False])
+def test_a_childs_time_thrown_away_is_a_gap_although_another_parent_makes_it_up(
+    tmp_path: Path, parent_stays: bool
+) -> None:
+    """``SA_NOCLDWAIT`` in process 1: what the workers of process 3 used filled the hole."""
+    rest = _r(_p(0), _p(1), _p(3))
+    before = _r(_p(0), _p(1), _p(2, 500, parent=ROOT + 1), _p(3))
+    kept = (_p(1),) if parent_stays else ()
+    after = _r(_p(0), *kept, _p(3, waited_ms=500))
+    source = Script(rest, rest, rest, rest, before, after, after)
+    probe = _scripted(source, tmp_path, interval_s=0.5)
+    probe.sample_baseline(1.0)
+    paused = probe.sample_paused(1.0)
+    loser = ROOT + 1 if parent_stays else ROOT
+    assert paused.cpu_ns == 0
+    assert [g for g in paused.gaps if f"process {loser} did not take" in g], paused.gaps
+    assert probe.compare().outcome is IdleOutcome.INCONCLUSIVE
+
+
+def test_what_three_generations_used_and_their_elder_took_is_no_gap(tmp_path: Path) -> None:
+    before = _r(_p(0), _p(1, 20), _p(2, 500, parent=ROOT + 1))
+    after = _r(_p(0, waited_ms=520))
+    assert _sample_of(tmp_path, before, after, after).gaps == ()
+
+
+def test_an_orphan_that_ends_with_its_parent_may_be_taken_by_any_elder(tmp_path: Path) -> None:
+    """Its parent exited first, so init reaped it and not the parent's parent."""
+    middle, orphan = _p(2, parent=ROOT + 1), _p(3, 500, parent=ROOT + 2)
+    before = _r(_p(0), _p(1), middle, orphan)
+    after = _r(_p(0, waited_ms=500), _p(1))
+    assert _sample_of(tmp_path, before, after, after).gaps == ()
+
+
+def test_time_no_elder_of_an_orphan_took_is_a_gap(tmp_path: Path) -> None:
+    middle, orphan = _p(2, parent=ROOT + 1), _p(3, 500, parent=ROOT + 2)
+    before = _r(_p(0), _p(1), middle, orphan, _p(4))
+    after = _r(_p(0), _p(1), _p(4, waited_ms=500))  # no elder of it
+    gaps = _sample_of(tmp_path, before, after, after).gaps
+    assert [g for g in gaps if f"process {ROOT + 1} did not take" in g], gaps
