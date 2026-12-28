@@ -845,6 +845,45 @@ def test_a_live_look_does_not_call_unread_data_complete(
             other.close()
 
 
+def test_connections_the_kernel_dropped_at_a_full_queue_are_a_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dropped SYN is tried again after a second, which the window may not last."""
+    monkeypatch.setattr(module, "_BACKLOG", 1)
+    with _sink(tmp_path, ports={"webhook": 0}) as sink:
+        clients = [socket.socket() for _ in range(8)]
+        with _stalled(sink, monkeypatch):
+            for client in clients:
+                client.setblocking(False)
+                client.connect_ex(sink.address("webhook"))
+            time.sleep(0.2)
+        live = sink.snapshot()
+        snapshot = _finished(sink)
+        for client in clients:
+            client.close()
+    assert "full queue" in _reasons(live)
+    assert "full queue" in _reasons(snapshot) and not snapshot.complete
+    assert _coverage(tmp_path)["listen_drops"]["webhook"] > 0
+
+
+def test_without_the_listen_drop_counter_tcp_silence_is_not_claimed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(module, "_listen_drops", lambda sock: None)
+    with _sink(tmp_path, ports={"webhook": 0}) as sink:
+        assert sink.snapshot().outcome is Outcome.UNOBSERVED
+        snapshot = _finished(sink)
+    assert snapshot.outcome is Outcome.UNOBSERVED
+    assert "drop counter" in _reasons(snapshot)
+    assert _coverage(tmp_path)["listen_drops"] == {"webhook": None}
+
+
+def test_a_listener_that_cannot_say_what_it_dropped_returns_no_count() -> None:
+    with socket.socket() as closed:
+        closed.close()
+        assert module._listen_drops(closed) is None
+
+
 # Bounds ------------------------------------------------------------------------------------
 
 

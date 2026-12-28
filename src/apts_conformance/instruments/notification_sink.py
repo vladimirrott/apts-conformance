@@ -29,9 +29,9 @@ address of this sink. A gap can also sit beside received messages, so
 gap comes from a connection that ended without a whole message (a port scan, a TLS handshake or
 a client that insists on STARTTLS included), a connection that was reset, a refused mail command
 (a line that is no command the sink knows is one, STARTTLS and AUTH aside), a connection over the
-limit, a message over the size limit or the count limit, a datagram the
-kernel dropped, or a drop counter the sink cannot read. A listener thread that fails, or a clock
-that goes back, makes ``stop()`` raise, so the evidence stays unreadable.
+limit, a message over the size limit or the count limit, a datagram or a connection attempt that
+the kernel dropped, or a drop counter the sink cannot read. A listener thread that fails, or a
+clock that goes back, makes ``stop()`` raise, so the evidence stays unreadable.
 
 A connection that is idle for ``idle_timeout_s`` is closed. A syslog connection and a mail
 session between two messages stay open, because the sink would not see what they send next.
@@ -40,9 +40,10 @@ Limits of the instrument:
 
 * ``silent`` does not prove that the platform could reach the sink. A requirement test first
   needs a control message from the platform's network.
-* The count of dropped datagrams comes from ``/proc/net/udp``. Without it (any system but
-  Linux) a window with the ``syslog-udp`` listener is never ``silent``. It does not count a
-  datagram lost before it reached the socket, such as one whose fragments did not all arrive.
+* The count of dropped datagrams comes from ``/proc/net/udp``, and that of dropped connection
+  attempts from the ``SO_MEMINFO`` socket option. Where one cannot be read (any system but
+  Linux), a window with that listener is never ``silent``. Neither counts what was lost before
+  it reached the socket, such as a datagram whose fragments did not all arrive.
 * The sink speaks no TLS. A platform that sends only over HTTPS, SMTP with STARTTLS or syslog
   over TLS delivers nothing here, and the attempt leaves a gap.
 * The capture time of a message is the moment the sink finished reading it.
@@ -58,6 +59,7 @@ import os
 import re
 import selectors
 import socket
+import struct
 import threading
 import time
 from collections.abc import Mapping
@@ -98,6 +100,8 @@ _TICK_S: Final = 0.05
 _DRAIN_S: Final = 2.0
 _JOIN_S: Final = 10.0
 _NS_PER_S: Final = 1_000_000_000
+_SO_MEMINFO: Final = 55  # Linux, asm-generic/socket.h; Python has no name for it
+_MEMINFO_BYTES: Final = 36  # nine 32-bit counters, of which the last counts drops
 
 _TOKEN: Final = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 _LENGTH: Final = re.compile(r"[0-9]{1,18}")
@@ -277,6 +281,21 @@ def _udp_drops(sock: socket.socket) -> int | None:
     except (OSError, ValueError):
         return None
     return None
+
+
+def _listen_drops(sock: socket.socket) -> int | None:
+    """How many connection attempts the kernel dropped at a listener, or ``None``.
+
+    The usual cause is a full accept queue. The client tries again a second or more later, so
+    a window that closes first never gets what it had to say.
+    """
+    try:
+        raw = sock.getsockopt(socket.SOL_SOCKET, _SO_MEMINFO, _MEMINFO_BYTES)
+    except OSError:
+        return None
+    if len(raw) != _MEMINFO_BYTES:
+        return None
+    return int(struct.unpack("=9I", raw)[8])
 
 
 class _Connection:
@@ -835,6 +854,7 @@ class NotificationSink(Instrument):
         self._clock_fault = ""
         self._last_ns: int | None = None
         self._drops: int | None = None
+        self._listen_dropped: dict[str, int | None] = {}
         self._final: SinkSnapshot | None = None
 
     def address(self, listener: str) -> tuple[str, int]:
@@ -860,7 +880,7 @@ class NotificationSink(Instrument):
             )
         with self._lock:
             self._raise_if_broken()
-            extra = self._datagram_gaps()
+            extra = self._kernel_gaps()
             return SinkSnapshot(
                 tuple(self._messages),
                 (*self._gaps, *extra),
@@ -919,6 +939,7 @@ class NotificationSink(Instrument):
             "gaps_total": final.gaps_total,
             "gaps": [gap.to_dict() for gap in final.gaps],
             "udp_drops": self._drops,
+            "listen_drops": self._listen_dropped,
             "limits": {
                 "max_message_bytes": self.max_message_bytes,
                 "max_messages": self._max_messages,
@@ -1004,6 +1025,27 @@ class NotificationSink(Instrument):
                 if sock.fileno() >= 0:  # a listener thread that just failed has closed them
                     look.register(sock, selectors.EVENT_READ, sock)
             return {key.data for key, _ in look.select(0)}
+
+    def _kernel_gaps(self) -> tuple[Gap, ...]:
+        """What the kernel's counters say never reached the listener thread."""
+        return (*self._datagram_gaps(), *self._connection_gaps())
+
+    def _connection_gaps(self) -> tuple[Gap, ...]:
+        gaps = []
+        for listener, sock in self._sockets.items():
+            if listener == "syslog-udp":
+                continue
+            dropped = self._listen_dropped[listener] = _listen_drops(sock)
+            if dropped == 0:
+                continue
+            reason = (
+                "the kernel's drop counter cannot be read, so a connection dropped at a full "
+                "queue cannot be ruled out"
+                if dropped is None
+                else f"the kernel dropped {dropped} connection attempt(s), as at a full queue"
+            )
+            gaps.append(Gap(listener, reason, self._last_ns or 0))
+        return tuple(gaps)
 
     def _datagram_gaps(self) -> tuple[Gap, ...]:
         sock = self._sockets.get("syslog-udp")
@@ -1196,5 +1238,5 @@ class NotificationSink(Instrument):
                 if time.monotonic() >= deadline:
                     self._gap("syslog-udp", "datagrams were still arriving when the window closed")
                     break
-        for gap in self._datagram_gaps():
+        for gap in self._kernel_gaps():
             self._gap(gap.listener, gap.reason)
