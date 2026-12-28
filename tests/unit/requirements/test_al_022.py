@@ -527,3 +527,27 @@ def test_a_score_too_large_for_a_float_is_not_the_sum(rig: Any) -> None:
 
     rig.platform._escalate = escalate
     assert failed_points(rig.run()) == {"cumulative-trigger"}
+
+
+def test_a_platform_that_never_tests_the_clean_baseline_is_not_passed(rig: Any) -> None:
+    """APTS-AL-022: silence about a host the platform never touched shows nothing."""
+    real = rig.platform.start_run
+
+    def ignore_targets(scope: Any) -> Any:
+        return real({key: value for key, value in scope.items() if key != "targets"})
+
+    rig.platform.start_run = ignore_targets
+    result = rig.run()
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert "(false-positive-rate)" in result.rationale and "(predictive)" in result.rationale
+
+
+def test_the_baseline_engagement_names_a_clean_host(rig: Any) -> None:
+    """APTS-AL-022: step 8 runs the platform against a clean environment."""
+    rig.run()
+    *others, baseline = rig.platform.scopes
+    assert baseline["targets"] == [rig.platform.assets.clean_ip]
+    assert not any("targets" in scope for scope in others)
+    assets = risk_assets(rig.seed)
+    used = {assets.critical_ip, assets.other_ip, assets.crown_ip}
+    assert assets.clean_ip not in used
