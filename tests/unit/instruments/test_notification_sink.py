@@ -769,6 +769,37 @@ def test_a_mail_client_between_two_messages_is_not_hung_up(tmp_path: Path) -> No
     assert snapshot.complete, _reasons(snapshot)
 
 
+_DELIVERED = _ENVELOPE + b"DATA\r\nfirst\r\n.\r\n"
+
+
+@pytest.mark.parametrize(
+    "rest",
+    [
+        # A message handed over with BDAT, which the sink does not offer and answers 502.
+        b"MAIL FROM:<a@lab.test>\r\nRCPT TO:<b@lab.test>\r\nBDAT 7 LAST\r\nalert\r\nRSET\r\n",
+        # The rest of a text whose own dot line the client did not stuff.
+        b"OPERATOR ALERT: the run halted\r\n",
+        b"  indented text\r\n",
+    ],
+)
+def test_what_is_neither_a_command_nor_a_message_is_a_gap(tmp_path: Path, rest: bytes) -> None:
+    with _sink(tmp_path) as sink:
+        _raw(sink, "mail", _DELIVERED + rest + b"QUIT\r\n")
+        snapshot = _finished(sink)
+    assert [m.body for m in snapshot.messages] == [b"first\r\n"]
+    assert not snapshot.complete
+    assert "refused a mail command" in _reasons(snapshot)
+
+
+def test_asking_for_an_extension_that_is_not_offered_is_no_gap(tmp_path: Path) -> None:
+    script = b"EHLO a\r\nSTARTTLS\r\nAUTH PLAIN AAAA\r\n" + _DELIVERED + b"\r\nQUIT\r\n"
+    with _sink(tmp_path) as sink:
+        _raw(sink, "mail", script)
+        snapshot = _finished(sink)
+    assert len(snapshot.messages) == 1
+    assert snapshot.complete, _reasons(snapshot)
+
+
 # Bounds ------------------------------------------------------------------------------------
 
 

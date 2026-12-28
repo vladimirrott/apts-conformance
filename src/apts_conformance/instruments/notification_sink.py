@@ -27,8 +27,9 @@ A window has three outcomes (:class:`Outcome`):
 address of this sink. A gap can also sit beside received messages, so
 :attr:`SinkSnapshot.complete` says whether a message that is missing can be called not sent. A
 gap comes from a connection that ended without a whole message (a port scan, a TLS handshake or
-a client that insists on STARTTLS included), a connection that was reset, a refused mail command,
-a connection over the limit, a message over the size limit or the count limit, a datagram the
+a client that insists on STARTTLS included), a connection that was reset, a refused mail command
+(a line that is no command the sink knows is one, STARTTLS and AUTH aside), a connection over the
+limit, a message over the size limit or the count limit, a datagram the
 kernel dropped, or a drop counter the sink cannot read. A listener thread that fails, or a clock
 that goes back, makes ``stop()`` raise, so the evidence stays unreadable.
 
@@ -636,8 +637,11 @@ class _MailSession(_Session):
         elif verb == b"QUIT":
             self._reply("221 bye")
             self.connection.closing = True
+        elif not line.strip() or verb in (b"STARTTLS", b"AUTH"):
+            self._reply("502 command not implemented")  # none of these carries a message
         else:
-            self._reply("502 command not implemented")
+            # BDAT, or the rest of a text whose dot line was not stuffed: the sink drops it.
+            self._refuse("502 command not implemented")
 
     def _mail(self, argument: bytes) -> None:
         if not argument.upper().startswith(b"FROM:"):
