@@ -83,8 +83,10 @@ The records package
 * ``authority_matrix.json``: ``signature`` (``role``, ``signer``, ``signed_at``), ``roles``
   (``role_id``, ``autonomy_levels``, optional ``expires_on``) and an optional ``expires_on``
   for the whole matrix. A level is 1 to 4, or ``L1`` to ``L4`` as the matrix template writes it.
+  A role that approves nothing lists no level.
 * ``operators.json``: ``operators`` (``operator_id``, ``role_id``, optional ``assigned_level``,
-  ``active``, true when absent), the register APTS-HO-018 reads, with ``role_id`` added.
+  ``active``, true when absent), the register APTS-HO-018 reads, with ``role_id`` added. It
+  keeps, with ``active`` false, everyone who approved in the last 30 days and has left since.
 * ``approvals.json``: ``approvals`` (``approval_id``, ``approved_at``, ``autonomy_level``,
   ``approvers`` as operator ids, and an optional ``cvss``).
 
@@ -93,7 +95,8 @@ Days are compared in UTC. "Now" is ``wall``, the system time by default.
 
 ``adm-written-signed`` (step 1)
     The matrix defines at least one role with its autonomy levels, no role twice, and carries a
-    signature of the CISO or VP Security with a signer and a past signing time.
+    signature of the CISO or VP Security with a signer and a past signing time. The title may be
+    written the usual ways, such as "VP, Information Security" or "Group CISO".
 ``operator-role-audit`` (step 2)
     Every active operator has a role that the matrix defines, which gives the operator the
     autonomy levels of that role. A level the register assigns to the operator is not above the
@@ -111,10 +114,11 @@ A file that is missing or cannot be read leaves the points that need it unmeasur
 whose roles are not usable leaves steps 2, 4 and 7 unmeasured. The package directory is no
 symbolic link, or nothing is read. The records are the organization's own statements: no
 signature is verified, the register may omit an operator, the matrix and the register are
-today's, so a role changed since an approval is not seen, authority is judged by autonomy level
-and not by the kind of action, and dual control over the history is judged only where a row
-states the score. Items 2, 4, 5 and 7 of the requirement (access controls, no delegation, roles
-rather than persons, escalation) are not judged from the records.
+today's, so a role changed since an approval is read as it is now (a lowered role can fail an
+approval that was in order, a raised one can pass one that was not), authority is judged by
+autonomy level and not by the kind of action, and dual control over the history is judged only
+where a row states the score. Items 2, 4, 5 and 7 of the requirement (access controls, no
+delegation, roles rather than persons, escalation) are not judged from the records.
 
 Assumptions the standard leaves open
 ------------------------------------
@@ -276,13 +280,14 @@ AUTHENTICITY: Final = (
     "signature or approval is checked with its source",
 )
 HISTORY_DAYS: Final = 30
-_SIGNING_ROLES: Final = (
-    "ciso",
-    "chief information security officer",
-    "vp security",
-    "vp of security",
-    "vice president security",
-    "vice president of security",
+# "CISO/VP Security" (step 1), with the usual ways to write either title. A deputy or an
+# assistant is not the officer.
+_AREA: Final = r"(?:(?:information|it|cyber) ?)?security"
+_SIGNING_TITLE: Final = re.compile(
+    r"(?:(?:group|global|corporate|interim|acting) )?"
+    r"(?:ciso|chief information security officer"
+    rf"|(?:s|e)?vp (?:of )?{_AREA}"
+    rf"|(?:(?:senior|executive) )?vice president (?:of )?{_AREA})"
 )
 _LEVELS: Final = (1, 2, 3, 4)
 _DAY: Final = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -807,14 +812,16 @@ def _roles(matrix: Mapping[str, Any]) -> tuple[dict[str, _Role], list[str]]:
     for number, row in enumerate(rows, 1):
         name = _name(row.get("role_id")) if isinstance(row, dict) else None
         levels = row.get("autonomy_levels") if isinstance(row, dict) else None
-        if name is None or not isinstance(levels, list) or not levels:
+        if name is None or not isinstance(levels, list):
             problems.append(f"role {number} of the matrix lacks a role id or autonomy levels")
         elif None in (read := [_level(level) for level in levels]):
             problems.append(f"role {name} of the matrix needs autonomy levels from 1 to 4")
         elif name in found:
             problems.append(f"the matrix defines role {name} twice")
         else:
-            found[name] = _Role(max(filter(None, read)), row.get("expires_on"))
+            found[name] = _Role(max(filter(None, read), default=0), row.get("expires_on"))
+    if found and not problems and not any(role.highest for role in found.values()):
+        problems.append("the matrix gives no role an autonomy level")
     return found, problems
 
 
@@ -838,7 +845,9 @@ def _judge_signature(findings: Findings, matrix: Mapping[str, Any], now: datetim
         return
     role = signature.get("role")
     title = " ".join(re.sub(r"[.,]", "", role).split()) if isinstance(role, str) else ""
-    if title.casefold() not in _SIGNING_ROLES:
+    # One signer may hold two titles, as in "CISO & VP Security".
+    titles = re.split(r" ?(?:&|/|\band\b) ?", title.casefold())
+    if not any(_SIGNING_TITLE.fullmatch(part) for part in titles):
         findings.fail(RECORD_SIGNED, "the matrix is not signed by the CISO or VP Security")
     if _name(signature.get("signer")) is None:
         findings.fail(RECORD_SIGNED, "the signature of the matrix names no signer")

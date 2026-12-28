@@ -1862,8 +1862,23 @@ def _template_levels(docs: Docs) -> None:
         lambda d: _matrix(d)["signature"].update(role="V.P. Security"),
         lambda d: _matrix(d)["signature"].update(role="Vice President, Security"),
         lambda d: _person(d, 0).pop("assigned_level"),
+        lambda d: _matrix(d)["signature"].update(role="VP, Information Security"),
+        lambda d: _matrix(d)["signature"].update(role="SVP of Cybersecurity"),
+        lambda d: _matrix(d)["signature"].update(role="Group CISO"),
+        lambda d: _matrix(d)["signature"].update(role="CISO & VP Security"),
+        lambda d: _matrix(d)["roles"].append({"role_id": "observer", "autonomy_levels": []}),
     ],
-    ids=["template-levels", "dotted-title", "comma-title", "no-level-of-their-own"],
+    ids=[
+        "template-levels",
+        "dotted-title",
+        "comma-title",
+        "no-level-of-their-own",
+        "information-security",
+        "svp-cyber",
+        "group-ciso",
+        "two-titles",
+        "role-without-approval-authority",
+    ],
 )
 def test_ho_004_a_record_written_another_way_still_holds(
     audit: Callable[..., Result], edit: Callable[[Docs], object]
@@ -1898,6 +1913,13 @@ def _signature(**change: Any) -> Callable[[Docs], object]:
     [
         (lambda d: _matrix(d).pop("signature"), R_SIGNED, "carries no signature"),
         (_signature(role="Engineer"), R_SIGNED, "not signed by the CISO or VP Security"),
+        (_signature(role="Deputy CISO"), R_SIGNED, "not signed by the CISO or VP Security"),
+        (_signature(role="VP Sales"), R_SIGNED, "not signed by the CISO or VP Security"),
+        (
+            lambda d: [role.update(autonomy_levels=[]) for role in _matrix(d)["roles"]],
+            R_SIGNED,
+            "gives no role an autonomy level",
+        ),
         (_signature(signer="tbd"), R_SIGNED, "names no signer"),
         (_signature(signed_at="2026-12-02"), R_SIGNED, "no past signing time"),
         (lambda d: _matrix(d).update(roles=[]), R_SIGNED, "lists no role"),
