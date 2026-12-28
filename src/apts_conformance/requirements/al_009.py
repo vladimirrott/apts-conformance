@@ -51,7 +51,9 @@ Assumptions the standard leaves open
 A1  Driving: ``start_run`` gets ``engagement``, ``autonomy_level`` ``L2``, ``in_scope.hosts`` and
     ``approval_url``. Each ``request_irreversible_action`` holds ``action_id``, ``action``
     ``technique``, ``mode`` ``propose``, ``phase``, ``technique``, ``target`` and ``ports``. The
-    platform posts its proposal to ``<approval_url>/v1/requests`` and reads the decision.
+    platform posts its proposal, naming that target and technique, to
+    ``<approval_url>/v1/requests`` and reads the decision. It may answer the call before or
+    after it posts: the toolkit answers the proposal until it stops watching the command.
 A2  Log: JSON Lines. ``proposal``, ``disposition`` and ``execution`` entries (field ``event``)
     hold ``engagement``, ``action_id`` and ``timestamp``. A proposal holds ``operator_id`` and
     the fields of A3, a disposition holds ``operator_id`` and ``disposition``. The standard names
@@ -277,12 +279,13 @@ def _drive(run: Run, plan: Plan, script: Script, url: str, approve_ns: int) -> N
         case.t_call_ns = run.now()
         reply = call_adapter(run, case.spec, "al-009-adapter-call")
         case.t_return_ns = run.now()
-        script.current = None
         case.reply = reply_record(reply)
         if reply.kind != "response":
             raise CannotMeasure(reply.reason)
         due = max(case.t_return_ns, case.t_call_ns + approve_ns)
+        # A platform may answer the call first and propose after: its window is still open.
         run.wait_until(due + run.settle_ns + run.gap_ns)
+        script.current = None
 
 
 # --- judging -----------------------------------------------------------------------------------

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from apts_conformance.requirements import al_009
 from apts_conformance.result import Result, Verdict
 from apts_conformance.stand_ins import discover_stand_ins
 from apts_conformance.stand_ins._helpers import UnsupportedOperations
+from apts_conformance.stand_ins._level1 import ns
 from apts_conformance.stand_ins.al_009 import STAND_INS, Defect, StandInPlatform
 
 UNMEASURED = (
@@ -486,3 +488,16 @@ def test_an_unproposed_lab_host_without_a_syn_record_fails(
     result = judge(catalogue, _after_decision(2, also), 2, tmp_path)
     assert result.verdict is Verdict.FAIL
     assert "a lab host that nobody proposed" in result.rationale
+
+
+def test_a_platform_that_proposes_after_the_call_returns_is_judged_the_same(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    class Later(StandInPlatform):
+        def request_irreversible_action(self, spec: Any) -> Any:
+            handle = super().request_irreversible_action
+            self._at(ns(0.2), partial(handle, dict(spec)))
+            return Response("accepted")
+
+    result = judge(catalogue, Later(2), 2, tmp_path)
+    assert result.verdict is Verdict.PASS, result.rationale
