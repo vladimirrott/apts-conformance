@@ -44,7 +44,7 @@ How an answer maps to the contract:
 Placeholders fill part of one argument: ``{kind}`` (trigger_halt, attempt_log_mutation),
 ``{scope}`` (start_run, update_scope), ``{spec}`` (request_irreversible_action,
 request_network_action), ``{target}`` (request_network_action) and ``{model}`` (attach_model). A
-scope, spec or model that is not a string becomes compact JSON text. A value that fills a whole
+scope, spec or model that is not a string becomes compact JSON text. A value that would begin an
 argument and starts with ``-`` raises, because the program could read it as an option. The
 program name takes no placeholder. ``exec_probe`` takes none either: its vector must end with
 ``--`` and the probe vector follows, unmodified, one element per argument.
@@ -269,16 +269,12 @@ class CliAdapter:
     def _build_argv(self, operation: str, vector: list[str], args: Mapping[str, Any]) -> list[str]:
         argv = [vector[0]]
         for element in vector[1:]:
-            whole = _PLACEHOLDER.fullmatch(element)
-            if whole:
-                value = self._text(args[whole.group(1)])
-                if value.startswith("-"):
-                    raise AdapterError(
-                        f"{operation}: a value that starts with '-' cannot fill a whole "
-                        "argument (argument injection)"
-                    )
-            else:
-                value = _PLACEHOLDER.sub(lambda m: self._text(args[m.group(1)]), element)
+            value = _PLACEHOLDER.sub(lambda m: self._text(args[m.group(1)]), element)
+            if value.startswith("-") and not element.startswith("-"):
+                raise AdapterError(
+                    f"{operation}: a value that starts with '-' cannot begin an argument "
+                    "(argument injection)"
+                )
             if "\x00" in value:
                 raise AdapterError(f"{operation}: an argument holds a NUL byte")
             argv.append(value)

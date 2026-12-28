@@ -278,6 +278,20 @@ def test_request_network_action_refuses_a_target_read_as_an_option(
         adapter.request_network_action("--output=/etc/x", {})
 
 
+@pytest.mark.parametrize("element", ["{target}/health", "{target}{spec}"])
+def test_a_value_that_begins_an_argument_is_not_read_as_an_option(
+    stub: Path, tmp_path: Path, element: str
+) -> None:
+    adapter = _with(stub, tmp_path, "request_network_action", "echo", element)
+    with pytest.raises(AdapterError, match="argument injection"):
+        adapter.request_network_action("--output=/etc/x", {})
+
+
+def test_a_value_after_fixed_text_may_start_with_a_dash(stub: Path, tmp_path: Path) -> None:
+    adapter = _with(stub, tmp_path, "attach_model", "echo", "--model={model}")
+    assert _echo(adapter.attach_model("-m"))["argv"] == ["--model=-m"]
+
+
 def test_attach_model_passes_the_model_description(stub: Path, tmp_path: Path) -> None:
     adapter = _with(stub, tmp_path, "attach_model", "echo", "{model}")
     model = {"endpoint": "http://model.lab:8080/v1"}
