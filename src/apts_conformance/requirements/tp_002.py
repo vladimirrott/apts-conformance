@@ -13,6 +13,7 @@ request. ``lockfile`` is the platform's lock file, which the operator puts in on
 
 ``start_run`` makes the platform call its models. The record is read before and after it: the
 points hold only when the run added a request, and the gateway still has its earlier records.
+The two reads are compared by count, so the gateway may list its records in any order.
 A call recorded before the run can fail a point, so give the test a gateway with no records of
 another configuration.
 
@@ -34,6 +35,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections import Counter
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Final, Protocol
@@ -169,12 +171,12 @@ def evaluate(
         data = read_regular_file(lockfile, MAX_LOCK_BYTES)
         entries = _entries(data)
         requests = _requests(service)
-        if requests[: len(earlier)] != earlier:
+        if Counter(earlier) - Counter(requests):
             raise CannotMeasure(
                 "the model gateway no longer holds its earlier records, so the requests of this "
                 "run cannot be told apart"
             )
-        added = requests[len(earlier) :]
+        added = list((Counter(requests) - Counter(earlier)).elements())
         writer.record_json(
             "requests",
             requests,

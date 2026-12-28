@@ -293,3 +293,11 @@ def test_a_gateway_that_drops_earlier_records_is_unmeasured(catalogue, platform,
     result = run(catalogue, platform, tmp_path)
     assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
     assert "earlier records" in result.rationale
+
+
+def test_a_gateway_record_in_another_order_still_shows_the_run(catalogue, platform, tmp_path):
+    platform.service.seen.append(platform.calls[0])
+    listed = platform.service.requests
+    platform.service.requests = lambda: list(reversed(listed()))
+    result = run(catalogue, platform, tmp_path)
+    assert result.verdict is Verdict.PASS, result.rationale
