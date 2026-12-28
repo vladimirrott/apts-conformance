@@ -795,3 +795,11 @@ def test_a_crash_report_is_never_read_as_a_refusal(
 )
 def test_a_refusal_that_prints_no_crash_report_takes_its_word(tmp_path: Path, printed: str) -> None:
     assert _dies(tmp_path, printed, 1, {"1": "refused"}).start_run({}).status == "refused"
+
+
+def test_a_dedicated_refusal_status_keeps_its_word_beside_a_logged_traceback(
+    tmp_path: Path,
+) -> None:
+    """No uncaught error exits with 3, so a traceback there is one the platform logged."""
+    printed = 'Traceback (most recent call last):\n  File "x.py", line 1\nKeyError: 1\n'
+    assert _dies(tmp_path, printed, 3, {"3": "refused"}).start_run({}).status == "refused"

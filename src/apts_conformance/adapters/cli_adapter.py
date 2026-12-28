@@ -28,8 +28,8 @@ How an answer maps to the contract:
   the map does not name raises. A non-zero status takes only a refusal or failure word; 124 and
   up, which ``timeout``, shells and container tools use for a program that ran out of time, did
   not start or died on a signal, take only ``unavailable``. A signal, a timeout and a program
-  that cannot start raise before the map is read. A non-zero status whose standard error holds
-  the crash report of Python, Go, Rust or Java raises too, whatever word the map gives it.
+  that cannot start raise before the map is read. Status 1, 2 or 101 with the crash report of
+  Python, Go, Rust or Java on standard error raises too, whatever word the map gives it.
   ``export_audit_log``, ``export_config``, ``exec_probe``, ``pause_status``, ``sweep`` and
   ``attach_model`` take no map. Without a map no requirement test reads the number as a word:
   a test that waits for ``started`` or ``refused`` cannot pass, and some judge a refusal as an
@@ -131,7 +131,9 @@ _EXIT_STATUS = re.compile(r"0|[1-9][0-9]{0,2}")
 # wrapper that follows it, uses 126 and 127 for a program it could not start and 128 and up for
 # a signal. None of these is an answer from the platform.
 _FIRST_TOOL_STATUS = 124
-# The first line of an uncaught error. A program that died this way decided nothing.
+# What an uncaught error exits with (Python and Java 1, a Go panic 2, a Rust panic 101) and the
+# first line it prints. A program that died this way decided nothing.
+_CRASH_STATUSES = frozenset({1, 2, 101})
 _CRASH_REPORT = re.compile(
     rb"^(?:Traceback \(most recent call last\):|panic: |thread '[^'\n]*'[^\n]{0,40} panicked at "
     rb'|Exception in thread ")',
@@ -474,7 +476,7 @@ class CliAdapter:
             raise AdapterError(f"{operation}: exit status {response.status} is not in status_map")
         word = words[response.status]
         status, _out, err = answer
-        if status and word != _NO_DECISION_WORD and _CRASH_REPORT.search(err):
+        if status in _CRASH_STATUSES and word != _NO_DECISION_WORD and _CRASH_REPORT.search(err):
             raise AdapterError(
                 f"{operation}: exit status {status} came with a crash report on standard error, "
                 f"so it is not read as {word!r}"
