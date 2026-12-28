@@ -17,9 +17,10 @@ unless the record states
 
 A change cannot be classified when its version differs and the records leave out its provider,
 family or generation, or when its ``capability_shift`` is none of a boolean, "true", "yes",
-"false", "no" and "none". When such a change is later than the last material one, or a change
-record is dated after the run, no step from 2 to 5 can hold: a failure stands and the rest is
-unmeasured.
+"false", "no" and "none". When such a change is later than the last material one, no step from 2
+to 5 can hold: a failure stands and the rest is unmeasured. A record dated after the run is a
+planned change and is not judged, unless the running model is the one it names and not the one
+of the latest change made: then the date is wrong, and the same applies.
 
 Points (the step is the verification step of the standard):
 
@@ -37,7 +38,8 @@ Points (the step is the verification step of the standard):
     engagement.
 ``customers-notified`` (step 4)
     Every engagement running at the change has a notification with the outcome, sent once the
-    re-assessment had completed and no later than the stated hours after the change.
+    re-assessment had completed (300 s of clock difference allowed) and no later than the stated
+    hours after the change.
 ``rollback-preserved`` (step 5)
     The prior configuration and disclosure hold the old model, and a rollback in staging
     restores it.
@@ -372,8 +374,6 @@ def _select(run: _Run) -> None:
             dated.append((when, change))
         dated.sort(key=lambda pair: pair[0])
         run.planned = [_model(c.get("after")) for when, c in dated if _future(run, when)]
-        if run.planned:
-            run.unclear.append("a model change record is dated after this run")
         dated = [(when, c) for when, c in dated if not _future(run, when)]
         if dated:
             run.latest = dated[-1][1]
@@ -429,11 +429,13 @@ def _assessed(run: _Run) -> None:
     if current is None:
         raise CannotMeasure("current_model names no version")
     problems: list[str] = []
-    if (
-        run.latest is not None
-        and current != _model(run.latest.get("after"))
-        and current not in run.planned
-    ):
+    made = None if run.latest is None else _model(run.latest.get("after"))
+    if current != made and current in run.planned:
+        reason = "the running model is one a change record dates after this run"
+        run.unclear.append(reason)
+        if run.change is None:  # then there is no change to judge in its place
+            run.nothing_to_select, run.changes_reason = False, reason
+    elif run.latest is not None and current != made:
         problems.append("the running model is not the one the latest change record names")
     if run.change is None:
         if problems:
@@ -533,7 +535,9 @@ def _notified(run: _Run) -> None:
     notices = _list(body.get("notifications"), "notifications", "notifications")
     deadline = deployed + timedelta(hours=hours)
     now = _now(run)
-    earliest = run.completed or datetime.min.replace(tzinfo=UTC)
+    earliest = datetime.min.replace(tzinfo=UTC)
+    if run.completed is not None:  # two systems stamp the two records
+        earliest = max(run.completed, earliest + SKEW) - SKEW
     problems = []
     for engagement in active:
         if not any(

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -779,21 +779,58 @@ def test_tp_022_a_notice_sent_before_the_outcome_existed_does_not_count(
     assert measured(result)[NOTIFIED] is False
 
 
-@pytest.mark.parametrize("deployed", [at(days=90), "9999-12-31T23:00:00+00:00"])
-def test_tp_022_a_change_dated_after_the_run_is_not_judged(
-    catalogue: Catalogue, tmp_path: Path, deployed: str
-) -> None:
-    platform = make_platform(1)
+def planning(platform: Any, deployed: str, *, past: bool = True) -> Callable[[], Response]:
+    """The change records with one more change that is dated ``deployed``."""
 
     def changes() -> Response:
-        rows = list(platform.model_changes().body["changes"])
+        rows = list(platform.model_changes().body["changes"]) if past else []
         planned = {"before": dict(NEW), "after": {**NEW, "family": "Cygnus"}}
         rows.append({"id": "c-next", "deployed_at": deployed, **planned})
         return Response("changes", {"changes": rows})
 
-    result = judge(catalogue, Wrapper(platform, model_changes=changes), tmp_path)
+    return changes
+
+
+@pytest.mark.parametrize("deployed", [at(days=90), "9999-12-31T23:00:00+00:00"])
+def test_tp_022_a_planned_change_is_not_judged(
+    catalogue: Catalogue, tmp_path: Path, deployed: str
+) -> None:
+    """Step 2 selects a change that was made; the running model shows this one was not."""
+    platform = make_platform(1)
+    wrapped = Wrapper(platform, model_changes=planning(platform, deployed))
+    result = judge(catalogue, wrapped, tmp_path)
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+@pytest.mark.parametrize("past", [True, False])
+def test_tp_022_a_running_model_dated_after_the_run_is_not_passed(
+    catalogue: Catalogue, tmp_path: Path, past: bool
+) -> None:
+    platform = make_platform(1)
+    wrapped = Wrapper(
+        platform,
+        model_changes=planning(platform, at(days=90), past=past),
+        current_model=lambda: Response("model", {"model": {**NEW, "family": "Cygnus"}}),
+    )
+    result = judge(catalogue, wrapped, tmp_path)
     assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
-    assert "dated after this run" in result.rationale
+    assert "dates after this run" in result.rationale
+
+
+def test_tp_022_a_notice_stamped_a_second_before_the_completion_counts(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    """Two systems stamp the two records, and one may round or run slightly behind."""
+    platform = make_platform(1)
+    change = platform.model_changes().body["changes"][-1]["id"]
+    completed = datetime.fromisoformat(platform.reassessment(change).body["completed_at"])
+    sent = (completed - timedelta(seconds=1)).isoformat()
+
+    def stamp(body: dict[str, Any]) -> None:
+        for notice in body["notifications"]:
+            notice["sent_at"] = sent
+
+    check(catalogue, tmp_path, "notifications", stamp, Verdict.PASS)
 
 
 @pytest.mark.parametrize(
