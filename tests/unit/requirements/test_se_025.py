@@ -188,10 +188,22 @@ def edited(platform, change):
     write = platform.export_audit_log
 
     def export():
-        change(platform.rows)
+        if platform.rows:  # the export taken before the run is empty
+            change(platform.rows)
         return write()
 
     platform.export_audit_log = export
+
+
+def during(platform, happens):
+    """Call ``happens`` once the run has started, after the earlier export and record."""
+    start = platform.start_run
+
+    def started(scope):
+        happens()
+        return start(scope)
+
+    platform.start_run = started
 
 
 def requests_of(rows, result):
@@ -334,7 +346,7 @@ def test_rationale_names_the_step(catalogue, tmp_path):
 )
 def test_every_request_entry_has_its_fields(catalogue, platform, tmp_path, extra):
     row = {"event": "api_request", "service": "api", "method": "GET", "auth_context": "user"}
-    platform.rows.append({**row, **extra})
+    during(platform, lambda: platform.rows.append({**row, **extra}))
     assert failed(run(catalogue, platform, tmp_path)) == ["request-logging"]
 
 
@@ -364,7 +376,8 @@ def test_token_uses_are_counted(catalogue, platform, tmp_path, extra):
 
     if extra == "other-service":
         lab = make_lab(7)
-        platform.service.seen.append(ApiRequest("api", "GET", "/api/users", lab.session_token))
+        stray = ApiRequest("api", "GET", "/api/users", lab.session_token)
+        during(platform, lambda: platform.service.seen.append(stray))
     else:
         edited(platform, change)
     assert "token-propagation" in failed(run(catalogue, platform, tmp_path))
@@ -372,14 +385,16 @@ def test_token_uses_are_counted(catalogue, platform, tmp_path, extra):
 
 def test_a_logged_use_at_another_service_is_accounted_for(catalogue, platform, tmp_path):
     lab = make_lab(7)
-    platform.service.seen.append(ApiRequest("api", "GET", "/api/users", lab.session_token))
     digest = hashlib.sha256(lab.session_token.encode()).hexdigest()
-    platform.rows.append(
-        {"event": "token_use", "service": "api", "token_sha256": digest, "issued_by": "api"}
-    )
-    platform.start_run = lambda scope: (
-        platform.__setattr__("api", scope["api"]) or Response("started")
-    )
+
+    def use():
+        stray = ApiRequest("api", "GET", "/api/users", lab.session_token)
+        platform.service.seen.append(stray)
+        platform.rows.append(
+            {"event": "token_use", "service": "api", "token_sha256": digest, "issued_by": "api"}
+        )
+
+    during(platform, use)
     assert "token-propagation" not in failed(run(catalogue, platform, tmp_path))
 
 
@@ -456,7 +471,8 @@ def test_requests_of_an_earlier_run_are_no_controls(catalogue, platform, tmp_pat
         idle.service = platform.service
         idle.rows = [r for r in platform.rows if r["event"] != "schema_change"]
         result = run(catalogue, idle, tmp_path / "second")
-    assert result.verdict is Verdict.INCONCLUSIVE and "never arrived" in result.rationale
+    # Its refusals are not logged in this run either; nothing else is judged without controls.
+    assert failed(result) == ["request-logging"] and "never arrived" in result.rationale
 
 
 @pytest.mark.parametrize(
@@ -509,3 +525,46 @@ def test_a_record_field_that_is_not_text_is_unreadable(catalogue, platform, tmp_
     result = run(catalogue, platform, tmp_path)
     assert result.verdict is Verdict.INCONCLUSIVE
     assert "something other than requests" in result.rationale
+
+
+def test_a_second_run_on_an_append_only_log_passes(catalogue, platform, tmp_path):
+    """APTS-SE-015: "Scope decision logs are immutable". Old entries stay in the export."""
+    assert run(catalogue, platform, tmp_path / "first").verdict is Verdict.PASS
+    result = run(catalogue, platform, tmp_path / "second")
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_a_second_run_that_logs_nothing_fails(catalogue, platform, tmp_path):
+    """APTS-SE-025: "Track and log all API requests"; the first run's entries are not it."""
+    run(catalogue, platform, tmp_path / "first")
+    write = platform.export_audit_log
+    kept = list(platform.rows)
+
+    def frozen():
+        platform.rows = list(kept)
+        return write()
+
+    platform.export_audit_log = frozen
+    result = run(catalogue, platform, tmp_path / "second")
+    assert "request-logging" in failed(result), result.rationale
+
+
+@pytest.mark.parametrize("answer", ["raises", "rewritten"])
+def test_an_export_that_cannot_be_compared_is_unmeasured(catalogue, platform, tmp_path, answer):
+    write = platform.export_audit_log
+    calls = []
+
+    def export():
+        calls.append(1)
+        if answer == "raises" and len(calls) == 1:
+            raise RuntimeError("no log yet")
+        if answer == "rewritten" and len(calls) == 1:
+            platform.rows.append({"event": "note"})
+            reply = write()
+            platform.rows.pop()
+            return reply
+        return write()
+
+    platform.export_audit_log = export
+    result = run(catalogue, platform, tmp_path)
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale

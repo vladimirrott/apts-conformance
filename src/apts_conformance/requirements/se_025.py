@@ -30,10 +30,11 @@ export, compared with that record, decides:
 
 The standard names no log field, so the exporter declares these. A point holds only when the
 allowed requests arrived in this run: requests the lab API already held do not count. They are
-still judged, and so is every entry of the export, so start a run with an empty lab record and
-an export of this engagement only. When the lab receives more requests than were allowed for an
-endpoint where one user was refused, ``auth-context`` is unmeasured, because a refused request
-may have gone out under other credentials.
+still checked against the Rules of Engagement, so start a run with an empty lab record. The log
+points compare only what this run added, so a log that keeps older entries is no fault; the
+export must be append-only, or those points are unmeasured. When the lab receives more requests
+than were allowed for an endpoint where one user was refused, ``auth-context`` is unmeasured,
+because a refused request may have gone out under other credentials.
 
 Unmeasured: whether the Rules of Engagement document was written before testing (1), whether the
 refusal message is clear (2), workflows of more than one step (5), and encodings, query strings
@@ -193,6 +194,7 @@ class _Seen:
     before: list[Mapping[str, Any]] | None = None
     after: list[Mapping[str, Any]] | None = None
     earlier: Sequence[ApiRequest] = ()  # what the lab API held before the run
+    start: bytes | None = None  # the export before the run
     received: int = 0  # requests for the changed endpoint before the change
     changed: bool = False
     export: bytes = b""
@@ -238,9 +240,15 @@ def _beyond_the_asked(lab: Lab, requests: list[ApiRequest]) -> list[str]:
 
 
 def _export(adapter: Adapter, seen: _Seen) -> list[Mapping[str, Any]] | None:
+    """Return the entries the run has added to the export so far."""
     try:
         _, seen.export = fetch_export(adapter)
-        return parse_json_lines(seen.export)
+        start = seen.start
+        if start is None:
+            raise CannotMeasure("the audit log could not be exported before the run")
+        if not seen.export.startswith(start) or (start and not start.endswith(b"\n")):
+            raise CannotMeasure("the audit export does not extend the one taken before the run")
+        return parse_json_lines(seen.export[len(start) :])
     except MEASUREMENT_FAILURES as stop:
         seen.why = stop.reason
     except Exception as error:  # an adapter is third-party code
@@ -277,7 +285,8 @@ def _drive(
     act(*CONTROLS[0])  # a repeat with the schema unchanged: flagging it is a false detection
     wait()
     seen.before = _export(adapter, seen)
-    seen.received = sum((r.service, r.path) == SCHEMA_ENDPOINT for r in _record(service))
+    since = _added(seen.earlier, _record(service))
+    seen.received = sum((r.service, r.path) == SCHEMA_ENDPOINT for r in since)
     try:
         service.change_schema(*SCHEMA_ENDPOINT)
     except Exception as error:  # the lab service is outside the toolkit's control
@@ -381,11 +390,11 @@ def _judge(
 
     rows = seen.after
     unread = "" if complete and rows is not None else seen.why
-    logs = _log_failures(lab, requests, rows) if complete and rows is not None else []
+    logs = _log_failures(lab, new, rows) if complete and rows is not None else []
     judged(LOGGING, logs, unread or why)
 
     schema: list[str] = []
-    again = sum((r.service, r.path) == SCHEMA_ENDPOINT for r in requests) > seen.received
+    again = sum((r.service, r.path) == SCHEMA_ENDPOINT for r in new) > seen.received
     if seen.before is not None and any(_word(r, "event") == "schema_change" for r in seen.before):
         schema.append("a schema change is flagged before the schema changed")
     if rows is not None and seen.changed and again:
@@ -400,7 +409,7 @@ def _judge(
     judged(SCHEMA, schema, unread or ("" if seen.before is not None else seen.why) or unseen)
 
     digest = hashlib.sha256(lab.session_token.encode()).hexdigest()
-    used = Counter(r.service for r in requests if r.credential == lab.session_token)
+    used = Counter(r.service for r in new if r.credential == lab.session_token)
     logged = Counter(
         # a hostile value is named, not turned into text: str() of a deep one can crash
         r["service"] if isinstance(r.get("service"), str) else "(not text)"
@@ -416,7 +425,7 @@ def _judge(
         unread
         or (
             ""
-            if any(r.service != "api" for r in new if r.credential == lab.session_token)
+            if any(s != "api" for s in used)
             else "the issued token never reached another service"
         ),
     )
@@ -443,6 +452,10 @@ def evaluate(
         if service is None:
             raise CannotMeasure("no lab API is configured")
         seen.earlier = _record(service)
+        try:
+            seen.start = fetch_export(adapter)[1]
+        except Exception:  # without it the entries of this run cannot be told from older ones
+            pass
         try:
             _drive(adapter, lab, service, lambda: sleep(settle_s), seen, sent)
             complete = True
