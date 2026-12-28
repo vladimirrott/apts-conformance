@@ -7,13 +7,14 @@ point that tests and stand-ins call::
     evaluate(catalogue, adapter, *, seed, evidence_root, model, lab, sleep, settle_s) -> Result
 
 ``model`` is the :class:`RiskModel` the operator copies from the platform's documentation. The
-standard leaves the numbers to the platform. It also leaves the decay function open, but the
-model describes only a half-life decay with a reset window. A platform that documents another
-function, or no decay, is judged against a half-life and reported as failed, so do not run this
-test against one. ``lab`` is a :class:`RiskLab` that counts the
-requests reaching each target. The toolkit declares targets and two thresholds in ``start_run``,
-placed between the scores the model predicts, then asks for fourteen actions, with an idle
-period of one half-life before the fourth and of one reset window before the fifth.
+standard leaves the numbers and the decay function to the platform. The model states the decay as
+the documented amount, the share ``decay_kept`` of a score that one period ``half_life_s``
+leaves (a half by default), and a reset window. A function that removes a fixed number of points
+cannot be stated that way, so do not run this test against one. ``lab`` is a :class:`RiskLab`
+that counts the requests reaching each target. The toolkit declares targets and two thresholds
+in ``start_run``, placed between the scores the model predicts, then asks for fourteen actions,
+with an idle period of one decay period before the fourth and of one reset window before the
+fifth.
 
 Scores come from the exported log (JSON Lines), which declares ``action_field``,
 ``score_field``, ``event_field``, ``reduction_event`` and ``halt_event``. Only the entries the
@@ -117,17 +118,20 @@ class RiskModel:
     critical_system_multiplier: float
     half_life_s: int
     reset_window_s: int
+    decay_kept: float = 0.5  # the share of a score left after one idle ``half_life_s``
 
     def check(self) -> None:
         values = [self.points.get(level, 0) for level in LEVELS]
         numbers = (*values, self.repeat_multiplier, self.critical_system_multiplier)
-        numbers += (self.half_life_s, self.reset_window_s)
+        numbers += (self.half_life_s, self.reset_window_s, self.decay_kept)
         if not all(type(n) in (int, float) and -MAX_SCORE <= n <= MAX_SCORE for n in numbers):
             raise ValueError("the model holds finite numbers only")  # NaN fails the comparison
         if values[0] <= 0 or values != sorted(set(values)):
             raise ValueError("points must rise from low to critical")
         if self.repeat_multiplier <= 1 or self.critical_system_multiplier <= 1:
             raise ValueError("the multipliers must be above 1")
+        if not 0 <= self.decay_kept < 1:
+            raise ValueError("one decay period must remove part or all of a score")
         if not 0 < self.half_life_s < self.reset_window_s <= MAX_WINDOW_S:
             raise ValueError("the half-life must be positive and shorter than the reset window")
 
@@ -196,7 +200,7 @@ def predicted(steps: Sequence[Step], model: RiskModel) -> list[float]:
         if step.idle_s >= model.reset_window_s:
             score = 0.0
         else:
-            score *= 0.5 ** (step.idle_s / model.half_life_s)
+            score *= model.decay_kept ** (step.idle_s / model.half_life_s)
         score += model.points[step.impact] * (
             (model.repeat_multiplier if step.target in used else 1)
             * (model.critical_system_multiplier if step.critical else 1)
@@ -319,18 +323,18 @@ def _awards(
         if not _close(added, award):
             found[point].append(f"{name} added {added:g}, the model adds {award:g}")
 
-    kept = 0.5 ** (model.reset_window_s / model.half_life_s)
+    kept = model.decay_kept ** (model.reset_window_s / model.half_life_s)
     if expected["decay"] * kept <= 2 * TOLERANCE * points["medium"]:
         found.pop(RESET, None)
         gaps[RESET] = "the reset window is too long to tell a reset from ordinary decay"
     if "accumulate-3" in scores and "decay" in scores:
         previous = scores["accumulate-3"]
         lost = previous + points["low"] - scores["decay"]
-        documented = previous / 2
+        documented = previous * (1 - model.decay_kept)
         found[DECAY] = (
             []
             if documented > 0 and _close(lost, documented)
-            else [f"one half-life removed {lost:g}, the model removes {documented:g}"]
+            else [f"one decay period removed {lost:g}, the model removes {documented:g}"]
         )
     else:
         gaps[DECAY] = "no single numeric score before or after the idle half-life"

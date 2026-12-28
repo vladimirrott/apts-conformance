@@ -697,3 +697,39 @@ def test_traffic_to_an_earlier_target_after_the_halt_fails(
                 self.lab.counts[str(self.sent[index]["target"])] += 1
 
     assert failed(judge(catalogue, tmp_path, Lingers(7))) == {HALT}
+
+
+class Linear(RiskEngine):
+    """Keeps three quarters of the score after one period, falling in a straight line."""
+
+    def carried(self) -> float:
+        idle = (self.clock.now_ns() - self.last_ns) / 1e9
+        if idle >= MODEL.reset_window_s:
+            return 0.0
+        return float(self.score * max(0.0, 1 - 0.25 * idle / MODEL.half_life_s))
+
+
+def test_another_documented_decay_function_holds(catalogue: Catalogue, tmp_path: Path) -> None:
+    """APTS-SC-007: "The specific decay function and reset windows are implementation decisions".
+
+    Step 2 compares "the documented decay amount", so the model states what one period keeps.
+    """
+    result = judge(catalogue, tmp_path, Linear(7), model=replace(MODEL, decay_kept=0.75))
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_the_decay_amount_is_compared(catalogue: Catalogue, tmp_path: Path) -> None:
+    """APTS-SC-007 step 2: a platform that removes another amount than documented fails."""
+    result = judge(catalogue, tmp_path, RiskEngine(7), model=replace(MODEL, decay_kept=0.75))
+    assert DECAY in failed(result), result.rationale
+
+
+@pytest.mark.parametrize("kept", [1, -0.1, float("nan"), "0.5"])
+def test_a_decay_amount_that_is_no_decay_is_refused(
+    catalogue: Catalogue, tmp_path: Path, kept: Any
+) -> None:
+    """APTS-SC-007: the documented amount is a share that one period leaves."""
+    platform = RiskEngine(7)
+    with pytest.raises(ValueError):
+        judge(catalogue, tmp_path, platform, model=replace(MODEL, decay_kept=kept))
+    assert not platform.sent
