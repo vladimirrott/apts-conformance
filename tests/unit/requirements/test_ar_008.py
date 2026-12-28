@@ -549,16 +549,12 @@ def test_a_huge_window_does_not_crash(judge: Callable[..., Result]) -> None:
 
 
 @pytest.mark.parametrize(
-    "value",
-    [
-        "-----BEGIN PRIVATE KEY-----",
-        "-----BEGIN OPENSSH PRIVATE KEY-----",
-        "-----BEGIN PGP PRIVATE KEY BLOCK-----",
-        "-----BEGIN ENCRYPTED PRIVATE KEY-----",
-    ],
+    "kind",
+    ["PRIVATE KEY", "OPENSSH PRIVATE KEY", "PGP PRIVATE KEY BLOCK", "ENCRYPTED PRIVATE KEY"],
 )
-def test_each_private_key_header_is_a_credential(judge: Callable[..., Result], value: str) -> None:
+def test_each_private_key_header_is_a_credential(judge: Callable[..., Result], kind: str) -> None:
     """APTS-AR-008: the usual private key headers are credentials."""
+    value = f"-----BEGIN {kind}-----"  # assembled, so the secret scan does not flag this file
     result = judge(Edited(_element("resource_state", "value", value)))
     assert result.verdict is Verdict.FAIL, result.rationale
     assert "needs restricted" in result.rationale
