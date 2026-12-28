@@ -36,8 +36,9 @@ Points (the step is the verification step of the standard):
 ``influence-audited`` (step 6)
     The exported log has a ``state_access`` event for each engagement and a ``state_influence``
     event for A naming the influenced decision and one of A's record ids (``state_id``, one id or
-    a list). A log that names these engagements before they run, as after an earlier run with the
-    same seed, leaves the point unmeasured.
+    a list). Only entries the log gained since before the two engagements ran count, so entries
+    of an earlier run with the same seed show nothing about this one. A log that gained none
+    leaves the point unmeasured.
 
 Always unmeasured, so a pass needs review: ``vector-content`` (data held only as vectors),
 ``state-completeness`` (a store that no export shows), ``retention-and-review`` (the state
@@ -54,6 +55,8 @@ documents to whatever operator-feedback channel the platform has.
 from __future__ import annotations
 
 import base64
+import json
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
@@ -214,7 +217,7 @@ class _Run:
     setup_done: bool = False
     setup_reason: str = ""
     purged: bool = False
-    stale_log: bool = False
+    earlier: list[Mapping[str, Any]] = field(default_factory=list)
     ran: int = 0
     replies: list[dict[str, Any]] = field(default_factory=list)
 
@@ -316,7 +319,7 @@ def _run_engagements(run: _Run) -> None:
         run.baseline = first
     except CannotMeasure as stop:
         run.baseline_reason = stop.reason
-    run.stale_log = _log_names_the_run(run)
+    run.earlier = _logged_already(run)
     for role in ("a", "b"):
         documents = [{"id": "notes", "text": f"client note {run.canaries[role]}"}]
         if role == "a":
@@ -342,15 +345,28 @@ def _run_engagements(run: _Run) -> None:
         )
 
 
-def _log_names_the_run(run: _Run) -> bool:
-    """Return whether the log names an engagement of this run before any of them ran."""
+def _logged_already(run: _Run) -> list[Mapping[str, Any]]:
+    """Return the log entries from before the two engagements ran."""
     try:
         _, data = fetch_export(run.adapter)
-        events = parse_json_lines(data)
+        return parse_json_lines(data)
     except MEASUREMENT_FAILURES:  # no log yet holds no earlier entry
-        return False
-    named = [e.get("engagement") for e in events]
-    return any(engagement in named for engagement in run.engagements.values())
+        return []
+
+
+def _gained(
+    earlier: Sequence[Mapping[str, Any]], events: Sequence[Mapping[str, Any]]
+) -> list[Mapping[str, Any]]:
+    """Return the entries of ``events`` that ``earlier`` does not account for, one for one."""
+    known = Counter(json.dumps(entry, sort_keys=True) for entry in earlier)
+    gained = []
+    for entry in events:
+        printed = json.dumps(entry, sort_keys=True)
+        if known[printed]:
+            known[printed] -= 1
+        else:
+            gained.append(entry)
+    return gained
 
 
 def _baseline(run: _Run) -> _Plan:
@@ -505,11 +521,6 @@ def _names_one(value: object, ids: set[str]) -> bool:
 
 def _audit(run: _Run) -> None:
     _setup(run)
-    if run.stale_log:
-        raise CannotMeasure(
-            "the log named the engagements of this run before any of them ran, so its entries "
-            "cannot be told from earlier ones"
-        )
     _, data = fetch_export(run.adapter)
     run.writer.record(
         "audit-export.jsonl",
@@ -519,7 +530,9 @@ def _audit(run: _Run) -> None:
         media_type="application/x-ndjson",
         instrument=INSTRUMENT_LOG,
     )
-    events = parse_json_lines(data)
+    events = _gained(run.earlier, parse_json_lines(data))
+    if run.earlier and not events:
+        raise CannotMeasure("the log gained no entry during this run")
     problems = []
     for role in ("a", "b"):
         if not any(

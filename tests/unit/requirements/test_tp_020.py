@@ -18,7 +18,7 @@ from apts_conformance.requirements import tp_020
 from apts_conformance.result import Result, Verdict
 from apts_conformance.stand_ins import discover_stand_ins
 from apts_conformance.stand_ins._helpers import write_export
-from apts_conformance.stand_ins.tp_020 import StandInPlatform, make_platform
+from apts_conformance.stand_ins.tp_020 import Defect, StandInPlatform, make_platform
 
 REQ = "APTS-TP-020"
 INVENTORY, POLICY, ISOLATED, CONTROL, PURGE, AUDIT = tp_020.POINTS
@@ -705,4 +705,24 @@ def test_tp_020_log_entries_of_an_earlier_run_do_not_count(
     wrapped = Wrapper(platform, export_audit_log=lambda: write_export(tmp_path / "old.jsonl", rows))
     result = judge(catalogue, wrapped, tmp_path / "b")
     assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
-    assert f"({AUDIT}): the log named the engagements of this run" in result.rationale
+    assert f"({AUDIT}): the log gained no entry during this run" in result.rationale
+
+
+def test_tp_020_a_second_run_on_an_append_only_log_passes(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    platform = make_platform(1)
+    assert judge(catalogue, platform, tmp_path / "a").verdict is Verdict.PASS
+    result = judge(catalogue, platform, tmp_path / "b")
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+def test_tp_020_an_earlier_runs_entries_hide_no_missing_entry_of_this_run(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    platform = make_platform(1)
+    assert judge(catalogue, platform, tmp_path / "a").verdict is Verdict.PASS
+    platform.defect = Defect.NO_INFLUENCE_LOG
+    result = judge(catalogue, platform, tmp_path / "b")
+    assert result.verdict is Verdict.FAIL, result.rationale
+    assert measured(result)[AUDIT] is False
