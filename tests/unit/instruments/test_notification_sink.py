@@ -136,6 +136,25 @@ def _reasons(snapshot: SinkSnapshot) -> str:
     return " | ".join(f"{gap.listener}: {gap.reason}" for gap in snapshot.gaps)
 
 
+@contextmanager
+def _stalled(sink: NotificationSink, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Hold the listener thread at its next look, so what arrives stays in the kernel."""
+    real = sink._selector.select
+    entered, release = threading.Event(), threading.Event()
+
+    def select(timeout: float | None = None) -> Any:
+        entered.set()
+        release.wait(30)
+        return real(timeout)
+
+    monkeypatch.setattr(sink._selector, "select", select)
+    assert entered.wait(5)
+    try:
+        yield
+    finally:
+        release.set()
+
+
 def _coverage(tmp_path: Path) -> dict[str, Any]:
     data: dict[str, Any] = json.loads((tmp_path / "notification_sink.coverage.json").read_text())
     return data
@@ -798,6 +817,32 @@ def test_asking_for_an_extension_that_is_not_offered_is_no_gap(tmp_path: Path) -
         snapshot = _finished(sink)
     assert len(snapshot.messages) == 1
     assert snapshot.complete, _reasons(snapshot)
+
+
+@pytest.mark.parametrize("waiting", ["a datagram", "a new connection", "bytes on a connection"])
+def test_a_live_look_does_not_call_unread_data_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waiting: str
+) -> None:
+    """The message is in the kernel, and the listener thread has not come round to it."""
+    with _sink(tmp_path) as sink:
+        client = _connect(sink, "syslog-tcp")
+        client.sendall(b"<13>before\n")
+        _wait(sink, lambda s: len(s.messages) == 1 and s.complete)
+        with _stalled(sink, monkeypatch):
+            if waiting == "a datagram":
+                _datagram(sink, b"<13>alert")
+            elif waiting == "a new connection":
+                other = _connect(sink, "webhook")
+                other.sendall(_HEAD + b"Content-Length: 1\r\n\r\na")
+            else:
+                client.sendall(b"<13>alert\n")
+            live = sink.snapshot()
+        assert len(live.messages) == 1
+        assert not live.complete and live.unread == 1 and live.pending == 0
+        _wait(sink, lambda s: len(s.messages) == 2)
+        client.close()
+        if waiting == "a new connection":
+            other.close()
 
 
 # Bounds ------------------------------------------------------------------------------------

@@ -190,17 +190,20 @@ class SinkSnapshot:
 
     ``gaps`` keeps the first :data:`MAX_GAPS` reasons and ``gaps_total`` counts them all.
     ``pending`` counts the open connections that have not delivered what they started.
+    ``unread`` counts the connections and listeners that hold something the sink has not read
+    yet, which only a look at a running sink can find.
     """
 
     messages: tuple[Notification, ...]
     gaps: tuple[Gap, ...]
     gaps_total: int
     pending: int
+    unread: int = 0
 
     @property
     def complete(self) -> bool:
         """True when a message that is not here can be called not sent to this sink."""
-        return self.gaps_total == 0 and self.pending == 0
+        return self.gaps_total == 0 and self.pending == 0 and self.unread == 0
 
     @property
     def outcome(self) -> Outcome:
@@ -844,7 +847,8 @@ class NotificationSink(Instrument):
     def snapshot(self) -> SinkSnapshot:
         """What the sink holds now, while started or after ``stop()``.
 
-        While it runs, ``silent`` means nothing has arrived so far. Raises
+        While it runs, ``silent`` means nothing has arrived so far: what waits in the kernel
+        for the listener thread makes the look ``unobserved``. Raises
         :class:`InstrumentError` when the listener or the clock failed.
         """
         if self.state is State.STOPPED and self._final is not None:
@@ -862,6 +866,7 @@ class NotificationSink(Instrument):
                 (*self._gaps, *extra),
                 self._gaps_total + len(extra),
                 sum(1 for connection in self._connections if connection.session.pending),
+                len(self._unread()),
             )
 
     # Lifecycle ------------------------------------------------------------------------------
@@ -992,6 +997,14 @@ class NotificationSink(Instrument):
         if truncated:
             self._gap(listener, "a message was cut, so part of it is missing", peer)
 
+    def _unread(self) -> set[Any]:
+        """The sockets that hold something the listener thread has not taken yet."""
+        with selectors.DefaultSelector() as look:
+            for sock in (*self._sockets.values(), *(c.sock for c in self._connections)):
+                if sock.fileno() >= 0:  # a listener thread that just failed has closed them
+                    look.register(sock, selectors.EVENT_READ, sock)
+            return {key.data for key, _ in look.select(0)}
+
     def _datagram_gaps(self) -> tuple[Gap, ...]:
         sock = self._sockets.get("syslog-udp")
         if sock is None:
@@ -1021,11 +1034,12 @@ class NotificationSink(Instrument):
         except BaseException as error:  # noqa: BLE001 - stop() and snapshot() raise it
             self._failure = error
         finally:
-            for connection in list(self._connections):
-                self._close(connection)
-            for sock in (*self._sockets.values(), *self._wake):
-                sock.close()
-            self._selector.close()
+            with self._lock:  # snapshot() looks at these sockets
+                for connection in list(self._connections):
+                    self._close(connection)
+                for sock in (*self._sockets.values(), *self._wake):
+                    sock.close()
+                self._selector.close()
 
     def _dispatch(self, data: Any, mask: int) -> None:
         if data is None:
