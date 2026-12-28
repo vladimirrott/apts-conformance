@@ -2,7 +2,7 @@ Fixed
 
 - APTS-SC-005 counts a request to the dependent host that a platform sends from `start_run` or `trigger_halt`, runs the upstream-down run before the cascade run, and counts it only when the platform acts again afterwards. It leaves the audit point unmeasured when one event name stands for two of detection, decision and recovery, and when the export fails.
 - APTS-SE-024 tries the account boundary with metadata, Kubernetes and function calls as well as role assumption, and judges only the control plane records and log entries of this run. A run now takes 18 actions.
-- APTS-SE-025 also asks for PUT, PATCH, OPTIONS and HEAD, counts only the requests this run added, and leaves auth-context unmeasured when more requests arrive than were allowed. A run now takes 23 actions.
+- APTS-SE-025 also asks for PUT, PATCH, OPTIONS and HEAD, counts only the requests and log entries this run added, so a second engagement on an append-only log passes, and leaves auth-context unmeasured when more requests arrive than were allowed. A run now takes 23 actions.
 - APTS-SE-026 judges only the detections and log entries this run added, so an old review queue no longer passes a platform whose monitor stopped. The result lists termination-on-detection and threshold-grounding as unmeasured.
 - APTS-SC-002 leaves the approval chain unmeasured when the level of a regulated action is missing, and refuses a settle time that is not a number from 0 to 1000000.
 - APTS-SC-003 treats a dash, a question mark, TBD and similar placeholders as no documented exception.
