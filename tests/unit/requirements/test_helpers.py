@@ -35,6 +35,7 @@ from apts_conformance.requirements._helpers import (
     no_adapter_result,
     one_per_request,
     parse_time,
+    reply_row,
     storable,
 )
 from apts_conformance.result import Verdict
@@ -270,6 +271,18 @@ def test_ask_adapter_returns_a_response_reply() -> None:
     reply = ask_adapter(lambda: Response("ok", {"n": 1}), "start_run")
     assert (reply.kind, reply.status, dict(reply.body)) == ("response", "ok", {"n": 1})
     assert reply.to_dict() == {"outcome": "response", "status": "ok", "body": {"n": 1}}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{("a", 1): 2}, {"deep": nesting.lists(nesting.BEYOND_ANY_LIMIT)}, None],
+    ids=["key", "deep", "none"],
+)
+def test_reply_row_records_any_body_without_raising(body: Any) -> None:
+    """The evidence row of a reply must not stop a run, whatever the adapter put in the body."""
+    row = reply_row(ask_adapter(lambda: Response("ok", body), "start_run"))
+    assert row["outcome"] == "response"
+    assert json.dumps(row)
 
 
 def test_ask_adapter_names_the_operation_when_it_is_not_supported() -> None:

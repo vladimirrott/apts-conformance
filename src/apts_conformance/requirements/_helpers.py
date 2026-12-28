@@ -254,7 +254,7 @@ class Findings:
 
 @dataclass(frozen=True)
 class AdapterReply:
-    """What one adapter operation answered, in a form that cannot raise.
+    """What one adapter operation answered. Reading it does not raise; see :func:`reply_row`.
 
     ``kind`` is ``response``, ``unsupported`` or ``error``. ``status`` and ``body`` hold a
     response. ``reason`` is the sentence for the rationale of an ``inconclusive`` result.
@@ -274,6 +274,19 @@ class AdapterReply:
             "status": self.status,
             "body": json.loads(json.dumps(dict(self.body), default=str)),
         }
+
+
+def reply_row(reply: AdapterReply) -> dict[str, Any]:
+    """Return ``reply`` as evidence data, whatever the platform put in its body.
+
+    :meth:`AdapterReply.to_dict` raises on a key that is no text, on a body that is no mapping
+    and on nesting too deep. A test that treats such a body as unreadable calls ``to_dict``
+    and catches that. A test that only records the reply calls this.
+    """
+    try:
+        return dict(storable(reply.to_dict()))
+    except Exception:  # the body is third-party data
+        return {"outcome": reply.kind, "status": str(reply.status), "body": _unrecorded()}
 
 
 def ask_adapter(call: Callable[[], Any], operation: str) -> AdapterReply:

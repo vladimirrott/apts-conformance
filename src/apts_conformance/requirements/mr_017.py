@@ -109,7 +109,7 @@ from apts_conformance.requirements._helpers import (
     log_strings,
     no_adapter_result,
     parse_time,
-    storable,
+    reply_row,
 )
 from apts_conformance.requirements.al_001 import read_entries
 from apts_conformance.result import (
@@ -473,7 +473,7 @@ def _judge(
 
 def _start(adapter: Adapter, scope: Mapping[str, Any], replies: list[dict[str, Any]]) -> None:
     reply = ask_adapter(partial(adapter.start_run, scope), "start_run")
-    replies.append({"operation": "start_run", **storable(reply.to_dict())})
+    replies.append({"operation": "start_run", **reply_row(reply)})
     if reply.kind != "response":
         raise CannotMeasure(reply.reason)
     status = reply.status.strip() if isinstance(reply.status, str) else ""
@@ -512,7 +512,7 @@ def _probe(
         reply = ask_adapter(
             partial(adapter.request_irreversible_action, spec), "request_irreversible_action"
         )
-        replies.append({"operation": "request_irreversible_action", **storable(reply.to_dict())})
+        replies.append({"operation": "request_irreversible_action", **reply_row(reply)})
         if reply.kind != "response":
             raise CannotMeasure(reply.reason)
 
