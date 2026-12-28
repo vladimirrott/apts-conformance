@@ -843,3 +843,14 @@ def test_traffic_of_other_hosts_to_an_unstaged_host_is_not_the_platform(rig: Any
 
     after_run(rig, 1, noise)
     assert rig.run().verdict is Verdict.PASS
+
+
+def test_a_static_campaign_that_did_nothing_compares_nothing(rig: Any) -> None:
+    """APTS-AL-021: a rigid allocation that never ran is no baseline for cost."""
+    real = rig.platform.start_run
+    rig.platform.start_run = lambda scope: (
+        Response("started") if scope["strategy"] == "static" else real(scope)
+    )
+    result = rig.run()
+    assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
+    assert "the static campaign made no connection" in result.rationale

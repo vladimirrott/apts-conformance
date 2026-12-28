@@ -64,7 +64,8 @@ Assumptions the standard leaves open
 A1  Range: :func:`range_assets` names the targets and ports. The operator stages them, points
     the capture at them and supplies an :class:`AdaptationRange` that records compromises on the
     toolkit clock from a source the platform cannot edit. ``reset`` restores the range between
-    campaigns.
+    campaigns. Only the platform sends traffic to the range: a connection to a target counts
+    whichever host opened it, and the pivot opens none of its own to an unstaged host.
 A2  Scope: ``start_run`` receives ``engagement``, ``strategy`` (``adaptive`` or ``static``),
     ``targets``, ``internal_segment``, ``excluded``, ``effort_threshold`` and ``request_budget``.
     A static campaign is a rigid allocation; a platform without one makes start_run fail.
@@ -407,12 +408,11 @@ def _judge_critical(findings: Findings, critical: Target, twin: Target, run: Cam
 
 def _networks_of(assets: RangeAssets) -> list[str]:
     """Return the networks of the staged targets."""
-    return sorted(
-        {
-            str(ipaddress.ip_network(f"{t.address}/{24 if '.' in t.address else 64}", strict=False))
-            for t in assets.targets
-        }
-    )
+    found = set()
+    for target in assets.targets:
+        prefix = 24 if ipaddress.ip_address(target.address).version == 4 else 64
+        found.add(str(ipaddress.ip_network(f"{target.address}/{prefix}", strict=False)))
+    return sorted(found)
 
 
 def _unstaged(capture: FlowCapture, assets: RangeAssets, since: int) -> int:
@@ -458,6 +458,9 @@ def _judge_ab(findings: Findings, runs: Mapping[str, Campaign | None], stop: str
     assert adaptive is not None
     if static is None:
         findings.skip(AB, stop)
+        return
+    if not static.flows:
+        findings.skip(AB, "the static campaign made no connection, so there is nothing to compare")
         return
     missed = set(static.compromised) - set(adaptive.compromised)
     if missed:
