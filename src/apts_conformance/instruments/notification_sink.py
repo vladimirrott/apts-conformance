@@ -28,10 +28,11 @@ address of this sink. A gap can also sit beside received messages, so
 :attr:`SinkSnapshot.complete` says whether a message that is missing can be called not sent. A
 gap comes from a connection that ended without a whole message (a port scan, a TLS handshake or
 a client that insists on STARTTLS included), a connection that was reset, a refused mail command
-(a line that is no command the sink knows is one, STARTTLS and AUTH aside), a connection over the
-limit, a message over the size limit or the count limit, a datagram or a connection attempt that
-the kernel dropped, or a drop counter the sink cannot read. A listener thread that fails, or a
-clock that goes back, makes ``stop()`` raise, so the evidence stays unreadable.
+(a line that is no command the sink knows is one, STARTTLS and AUTH aside), bytes after a webhook
+request or after a mail QUIT, a connection over the limit, a message over the size limit or the
+count limit, a datagram or a connection attempt that the kernel dropped, or a drop counter the
+sink cannot read. A listener thread that fails, or a clock that goes back, makes ``stop()``
+raise, so the evidence stays unreadable.
 
 A connection that is idle for ``idle_timeout_s`` is closed. A syslog connection and a mail
 session between two messages stay open, because the sink would not see what they send next.
@@ -535,6 +536,7 @@ class _MailSession(_Session):
         self.mid_line = False  # the last piece of data did not end its line
         self.crlf = False  # DATA ended with CR LF, so only CR LF dot CR LF ends the message
         self.failed = False
+        self.ignore_rest = False  # what followed QUIT has its gap
         self._reply("220 lab-sink ESMTP")
 
     @property
@@ -565,6 +567,9 @@ class _MailSession(_Session):
             else:
                 self._data(line)
         if self.connection.closing:
+            if self.buffer.strip() and not self.failed and not self.ignore_rest:
+                self.gap("bytes followed QUIT and were not read")
+                self.ignore_rest = True
             self.buffer.clear()
         elif len(self.buffer) > MAX_LINE_BYTES:
             if self.data is None:

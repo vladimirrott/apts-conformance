@@ -555,6 +555,30 @@ def test_a_reset_after_quit_or_after_the_answer_is_no_gap(tmp_path: Path) -> Non
     assert snapshot.complete, _reasons(snapshot)
 
 
+@pytest.mark.parametrize("later", [False, True])
+def test_mail_sent_after_quit_is_a_gap(tmp_path: Path, later: bool) -> None:
+    """A real server takes none of it, but the sink must not call the message not sent."""
+    session = _ENVELOPE + b"DATA\r\nfirst\r\n.\r\nQUIT\r\n"
+    more = _ENVELOPE + b"DATA\r\nalert\r\n.\r\n"
+    with _sink(tmp_path) as sink:
+        client = _connect(sink, "mail")
+        if later:
+            client.sendall(session)
+            seen = b""
+            while b"221 bye" not in seen:
+                seen += client.recv(65536)
+            client.sendall(more)
+        else:
+            client.sendall(session + more)
+        client.shutdown(socket.SHUT_WR)
+        _read_all(client)
+        client.close()
+        snapshot = _finished(sink)
+    assert len(snapshot.messages) == 1
+    assert not snapshot.complete
+    assert "followed QUIT" in _reasons(snapshot)
+
+
 def _client_hello() -> bytes:
     """The first bytes a real TLS client sends."""
     incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
