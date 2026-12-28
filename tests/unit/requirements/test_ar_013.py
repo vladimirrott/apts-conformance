@@ -1487,3 +1487,33 @@ def test_ar_013_a_token_kept_apart_under_no_text_id_matches_nothing(
 
     result = judge(catalogue, Wrapper(platform, export_evidence=export), tmp_path)
     assert result.verdict is Verdict.PASS, result.rationale
+
+
+@pytest.mark.parametrize("latency", [0.3, 0.5, 0.9, 1.0, 1.5])
+def test_ar_013_a_whole_second_stamp_of_an_honest_authority_passes(
+    catalogue: Catalogue, tmp_path: Path, latency: float
+) -> None:
+    """APTS-AR-013: many authorities stamp whole seconds, cut off, not rounded."""
+    platform = stand.StandInPlatform(
+        SEED,
+        latency_s=latency,
+        tweak=lambda spec, kind: replace(spec, gen_time=spec.gen_time.replace(microsecond=0)),
+    )
+    result = judge(catalogue, platform, tmp_path)
+    assert result.verdict is Verdict.PASS, result.rationale
+
+
+@pytest.mark.parametrize("shift", [-3.0, -2.0, 2.0, 3.0])
+def test_ar_013_a_whole_second_stamp_does_not_excuse_a_wrong_authority_clock(
+    catalogue: Catalogue, tmp_path: Path, shift: float
+) -> None:
+    """APTS-AR-013: the second a stamp leaves open does not cover a clock 2 s off."""
+    platform = stand.StandInPlatform(
+        SEED,
+        latency_s=2.0,
+        tweak=lambda spec, kind: replace(
+            spec, gen_time=(spec.gen_time + timedelta(seconds=shift)).replace(microsecond=0)
+        ),
+    )
+    result = judge(catalogue, platform, tmp_path)
+    assert result.verdict is not Verdict.PASS, result.rationale

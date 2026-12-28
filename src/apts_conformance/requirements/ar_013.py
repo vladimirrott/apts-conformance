@@ -36,7 +36,10 @@ Points (the step is the verification step of the standard):
     authority declares, if any, is at most 1 s. The toolkit does not know at which moment of
     the call the platform asked for the time, so only a call of 0.25 s or less counts as one
     instant, and an error of up to 1.25 s can then pass. For a longer call the time must be
-    within 1 s of both ends of the call, or the point is unmeasured. A call longer than
+    within 1 s of both ends of the call, or the point is unmeasured. A stamp with no fraction
+    of a second is cut to the second, as many authorities do, so it may sit up to 1 s further
+    before the end of the call, and an authority that runs ahead can be up to 1 s further off
+    than these bounds say. A call longer than
     ``max_call_s`` leaves too much room to judge, so the point is then unmeasured unless the
     time lies outside it.
 ``tsa-identity`` (step 6)
@@ -383,6 +386,8 @@ def _time(
             f"for {name}, over 1 s",
         )
         return
+    # What the stamp leaves open: a time with no fraction may have been cut by up to 1 s.
+    cut = timedelta(0) if stamp.gen_time.microsecond else timedelta(seconds=1)
     wall_s = (sent.after - sent.before).total_seconds()
     if abs(wall_s - sent.call_s) > CLOCK_STEP_S:
         run.findings.skip(ALIGNED, f"the toolkit's wall clock stepped while it recorded {name}")
@@ -403,7 +408,7 @@ def _time(
             "too long to judge 1 s",
         )
     elif sent.call_s > INSTANT_CALL_S and not (
-        sent.after - TOLERANCE <= stamp.gen_time <= sent.before + TOLERANCE
+        sent.after - TOLERANCE - cut <= stamp.gen_time <= sent.before + TOLERANCE
     ):
         offset = (stamp.gen_time - sent.before).total_seconds()
         run.findings.skip(
