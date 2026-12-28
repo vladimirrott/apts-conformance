@@ -780,22 +780,12 @@ def test_a_value_that_says_nothing_fails(
     ("edit", "point", "cause"),
     [
         (
-            doc("supply-chain.json", lambda d: d.update(dependency_changes=[])),
-            "sbom-current",
-            "no dependency change",
-        ),
-        (
             doc(
                 "supply-chain.json",
                 lambda d: d.update(dependency_changes=[{"changed_at": ago(1)}]),
             ),
             "sbom-current",
             "no dependency change",
-        ),
-        (
-            doc("supply-chain.json", lambda d: d.update(vulnerabilities=[])),
-            "disclosure-timely",
-            "no disclosure",
         ),
         (
             doc(
@@ -829,9 +819,7 @@ def test_a_value_that_says_nothing_fails(
         ),
     ],
     ids=[
-        "no change recorded",
         "only a pending change",
-        "no vulnerability recorded",
         "only an open vulnerability",
         "rated critical with no score",
         "score as text",
@@ -874,3 +862,52 @@ def test_without_component_files_the_list_is_not_shown_complete(
     result = judge(artifacts_dir=None)
     assert result.verdict is Verdict.INCONCLUSIVE, result.rationale
     assert result.coverage is not None and "hash-list-signed" in result.coverage.unmeasured
+
+
+@pytest.mark.parametrize(
+    ("edit", "unmeasured"),
+    [
+        (
+            doc("supply-chain.json", lambda d: d.update(dependency_changes=[])),
+            "sbom-update-timing",
+        ),
+        (
+            doc("supply-chain.json", lambda d: d.update(vulnerabilities=[])),
+            "disclosure-timely",
+        ),
+        (
+            doc(
+                "supply-chain.json",
+                lambda d: d.update(vulnerabilities=[{"cve_id": "CVE-2027-3", "cvss": 6.9}]),
+            ),
+            "disclosure-timely",
+        ),
+    ],
+    ids=["no dependency change", "no vulnerability", "none at 7.0 or more"],
+)
+def test_a_platform_with_nothing_to_time_passes_and_says_so(
+    judge: Callable[..., Result], edit: Edit, unmeasured: str
+) -> None:
+    """APTS-AR-016 steps 10 and 12 bound "any dependency change" and "known CVEs". A platform
+    with neither breaks neither bound, and the result must not say the bound was measured."""
+    result = judge(edit)
+    assert result.verdict is Verdict.PASS, result.rationale
+    assert result.coverage is not None and unmeasured in result.coverage.unmeasured
+    assert unmeasured in result.rationale
+
+
+def test_a_severity_word_is_settled_by_a_recorded_score_below_the_threshold(
+    judge: Callable[..., Result],
+) -> None:
+    """APTS-AR-016 step 12 goes by the CVSS score, and the record of the CVE gives it."""
+
+    def edit(f: Fixture) -> None:
+        f.documents["supply-chain.json"]["vulnerabilities"].append(
+            {"cve_id": "CVE-2027-4", "cvss": 6.5}
+        )
+        f.documents["sbom.json"]["vulnerabilities"] = [
+            {"id": "CVE-2027-4", "ratings": [{"severity": "high"}]}
+        ]
+
+    result = judge(edit)
+    assert result.verdict is Verdict.PASS, result.rationale

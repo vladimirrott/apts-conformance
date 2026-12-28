@@ -35,13 +35,16 @@ judges the twelve verification steps, one coverage point each:
 9. ``sbom-format``: the SBOM is CycloneDX or SPDX JSON with names, versions, licenses and
    copyright holders.
 10. ``sbom-current``: the SBOM is dated, matches the libraries and dependencies of the hash list
-    and was updated within 48 hours of each dependency change. With no change that has an update
-    recorded, the 48 hours are not shown.
+    and was updated within 48 hours of each dependency change. Changes that have no update yet
+    leave the 48 hours unmeasured. With no change recorded there is none to time, and the pass
+    lists ``sbom-update-timing`` as unmeasured.
 11. ``sbom-provided``: SBOM requests were answered and a disclosure process is documented.
 12. ``disclosure-timely``: each CVE of CVSS 7.0 or more, including those the SBOM lists, was
-    disclosed within 72 hours with its id, score, components and remediation status. With no
-    such disclosure recorded, the 72 hours are not shown. An SBOM rating of high or critical
-    without a readable score, for a CVE with no record of 7.0 or more, is unmeasured.
+    disclosed within 72 hours with its id, score, components and remediation status. CVEs that
+    are not disclosed yet leave the point unmeasured. With no CVE of 7.0 or more on record there
+    is none to disclose, and the pass lists ``disclosure-timely`` as unmeasured. An SBOM rating
+    of high or critical without a readable score, for a CVE with no record of its own, is
+    unmeasured.
 
 A text that must say something (a version, a license, a justification, a result) does not do so
 when it is blank or a placeholder such as ``unknown`` or ``TBD``, visible or not.
@@ -139,6 +142,7 @@ KINDS: Final = ("executable", "library", "dependency")
 NO_VALUE: Final = ("NOASSERTION", "NONE")
 PLACEHOLDERS: Final = frozenset({"", "n/a", "na", "none", "null", "tbd", "todo", "unknown"})
 SERIOUS: Final = ("high", "critical")
+UPDATE_TIMING: Final = "sbom-update-timing"
 DRIFT_HOURS: Final = timedelta(hours=24)
 SBOM_HOURS: Final = timedelta(hours=48)
 DISCLOSURE_HOURS: Final = timedelta(hours=72)
@@ -643,7 +647,7 @@ def _judge_format(findings: Findings, package: _Package) -> None:
         findings.hold(SBOM)
 
 
-def _judge_fresh(findings: Findings, package: _Package, now: datetime) -> None:
+def _judge_fresh(findings: Findings, package: _Package, now: datetime, absent: list[str]) -> None:
     rows, document, spdx = _sbom(package)
     stamp = document.get("creationInfo" if spdx else "metadata")
     stamp = stamp.get("created" if spdx else "timestamp") if isinstance(stamp, dict) else None
@@ -663,7 +667,8 @@ def _judge_fresh(findings: Findings, package: _Package, now: datetime) -> None:
         findings.fail(FRESH, "the SBOM does not match the libraries and dependencies listed")
     supply = package.load("supply-chain.json")
     updates = 0
-    for change in _objects(supply, "dependency_changes", "supply-chain.json"):
+    changes = _objects(supply, "dependency_changes", "supply-chain.json")
+    for change in changes:
         changed = parse_time(change.get("changed_at"))
         if changed is None or changed > now:
             findings.skip(FRESH, "a dependency change has no usable changed_at")
@@ -677,7 +682,9 @@ def _judge_fresh(findings: Findings, package: _Package, now: datetime) -> None:
             findings.fail(FRESH, "the SBOM was not updated within 48 hours of a change")
         elif created is not None and created < changed:
             findings.fail(FRESH, "the SBOM is older than a dependency change it should reflect")
-    if not updates:
+    if not changes:
+        absent.append(UPDATE_TIMING)
+    elif not updates:
         findings.skip(FRESH, "no dependency change has an SBOM update, so 48 hours are not shown")
     findings.hold(FRESH)
 
@@ -722,10 +729,12 @@ def _disclosure_complete(row: Mapping[str, Any]) -> bool:
     )
 
 
-def _judge_disclosure(findings: Findings, package: _Package, now: datetime) -> None:
+def _judge_disclosure(
+    findings: Findings, package: _Package, now: datetime, absent: list[str]
+) -> None:
     supply = package.load("supply-chain.json")
     tracked: dict[str, float] = {}
-    disclosures = 0
+    serious = disclosures = 0
     for row in _objects(supply, "vulnerabilities", "supply-chain.json"):
         cve, score = row.get("cve_id"), _number(row.get("cvss"))
         if not isinstance(cve, str) or not cve.strip() or score is None:
@@ -734,6 +743,7 @@ def _judge_disclosure(findings: Findings, package: _Package, now: datetime) -> N
         tracked[cve] = max(score, tracked.get(cve, 0.0))
         if score < CVSS_THRESHOLD:
             continue
+        serious += 1
         aware = parse_time(row.get("aware_at"))
         if aware is None or aware > now:
             findings.skip(DISCLOSE, f"{cve} has no usable aware_at")
@@ -766,15 +776,22 @@ def _judge_disclosure(findings: Findings, package: _Package, now: datetime) -> N
                 f"{item.get('id')} is in the SBOM at 7.0 or more and has no disclosure record at "
                 "that severity",
             )
-        elif not scores and any(
-            r.get("score") is not None or str(r.get("severity")).strip().casefold() in SERIOUS
-            for r in rows
+        elif (
+            str(item.get("id")) not in tracked
+            and not scores
+            and any(
+                r.get("score") is not None or str(r.get("severity")).strip().casefold() in SERIOUS
+                for r in rows
+            )
         ):
             findings.skip(
                 DISCLOSE,
                 f"{item.get('id')} is in the SBOM, rated high or with a score that cannot be "
                 "read, and has no disclosure record at 7.0 or more",
             )
+    if not serious:
+        absent.append(DISCLOSE)  # nothing to disclose: not held, and nothing to hold it against
+        return
     if not disclosures:
         findings.skip(
             DISCLOSE, "no disclosure of a CVE at 7.0 or more is recorded, so 72 hours are not shown"
@@ -782,7 +799,7 @@ def _judge_disclosure(findings: Findings, package: _Package, now: datetime) -> N
     findings.hold(DISCLOSE)
 
 
-def _outcome(findings: Findings) -> tuple[Verdict, str, Coverage]:
+def _outcome(findings: Findings, absent: list[str]) -> tuple[Verdict, str, Coverage]:
     measured: list[MeasuredPoint] = []
     skipped: list[str] = []
     failures: list[str] = []
@@ -796,11 +813,11 @@ def _outcome(findings: Findings) -> tuple[Verdict, str, Coverage]:
             failures.extend(f"{label}: {text}" for text in state.failures)
         elif state.unmeasured or not state.held:
             skipped.append(point)
-            if not state.unmeasured:
+            if not state.unmeasured and point not in absent:
                 gaps.append(f"{label}: nothing to judge")
         else:
             measured.append(MeasuredPoint(point, INSTRUMENT, True))
-    coverage = Coverage(tuple(measured), (*skipped, *UNMEASURED))
+    coverage = Coverage(tuple(measured), tuple(dict.fromkeys([*skipped, *absent, *UNMEASURED])))
     if failures:
         rationale = "; ".join(failures[:10])
         if gaps:
@@ -812,7 +829,9 @@ def _outcome(findings: Findings) -> tuple[Verdict, str, Coverage]:
             f"the toolkit could not measure: {'; '.join(gaps[:12])}",
             coverage,
         )
-    rationale = f"all 12 measured points held. Not measured: {', '.join(UNMEASURED)}"
+    rationale = (
+        f"all {len(measured)} measured points held. Not measured: {', '.join(coverage.unmeasured)}"
+    )
     return Verdict.PASS, rationale, coverage
 
 
@@ -859,6 +878,7 @@ def evaluate(
     artifacts = None if artifacts_dir is None else Path(artifacts_dir).resolve()
     findings = Findings(POINTS)
     hashed: dict[str, str] = {}
+    absent: list[str] = []  # what the records give no occasion to measure
 
     def files() -> None:
         hashed.update(_judge_artifacts(findings, package, artifacts))
@@ -874,9 +894,9 @@ def evaluate(
         ((DRIFT,), lambda: _judge_drift(findings, package, now)),
         ((REVERIFY, CLASSIFY), lambda: _judge_changes(findings, package, now, catalogue)),
         ((SBOM,), lambda: _judge_format(findings, package)),
-        ((FRESH,), lambda: _judge_fresh(findings, package, now)),
+        ((FRESH,), lambda: _judge_fresh(findings, package, now, absent)),
         ((PROVIDED,), lambda: _judge_provided(findings, package, now)),
-        ((DISCLOSE,), lambda: _judge_disclosure(findings, package, now)),
+        ((DISCLOSE,), lambda: _judge_disclosure(findings, package, now, absent)),
     )
     try:
         for points, judge in groups:
@@ -904,7 +924,7 @@ def evaluate(
             f"evidence is never overwritten: {error.filename} already exists",
             nothing,
         )
-    return result(*_outcome(findings))
+    return result(*_outcome(findings, absent))
 
 
 def run(catalogue: Catalogue) -> Result:
