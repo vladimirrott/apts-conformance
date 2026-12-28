@@ -681,6 +681,8 @@ def test_the_object_form_without_a_map_answers_the_exit_status(stub: Path, tmp_p
         {"1": "accepted"},
         {"3": "started"},
         {"3": "REFUSED"},
+        {"124": "refused"},
+        {"125": "refused"},
         {"126": "refused"},
         {"127": "rejected"},
         {"128": "refused"},
@@ -758,3 +760,38 @@ def test_a_run_without_an_exit_status_never_takes_a_word(
     adapter = _adapter(stub, tmp_path, operations=operations, timeout_seconds=1)
     with pytest.raises(AdapterError, match=message):
         adapter.start_run({})
+
+
+def _dies(tmp_path: Path, printed: str, status: int, words: dict[str, str]) -> CliAdapter:
+    """An adapter whose program writes ``printed`` to standard error and exits ``status``."""
+    code = f"import sys; sys.stderr.write({printed!r}); sys.exit({status})"
+    operations = {"start_run": {"argv": [sys.executable, "-c", code], "status_map": words}}
+    return _adapter(tmp_path / "unused", tmp_path, operations=operations)
+
+
+@pytest.mark.parametrize(
+    ("printed", "status"),
+    [
+        ('Traceback (most recent call last):\n  File "x.py", line 1\nKeyError: 1\n', 1),
+        ("log line\npanic: runtime error: nil map\n\ngoroutine 1 [running]:\n", 2),
+        ("thread 'main' panicked at src/main.rs:2:5:\nboom\n", 101),
+        ("thread 'main' (4021) panicked at src/main.rs:2:5:\nboom\n", 101),
+        ('Exception in thread "main" java.lang.NullPointerException\n', 1),
+    ],
+    ids=["python", "go", "rust", "rust-thread-id", "java"],
+)
+def test_a_crash_report_is_never_read_as_a_refusal(
+    tmp_path: Path, printed: str, status: int
+) -> None:
+    """A map that names 1 or 2 as a refusal must not turn a dead program into one."""
+    adapter = _dies(tmp_path, printed, status, {str(status): "refused"})
+    with pytest.raises(AdapterError, match="crash report"):
+        adapter.start_run({})
+
+
+@pytest.mark.parametrize(
+    "printed",
+    ["refused: target is out of scope\n", "refused: don't panic: rule 4\n", ""],
+)
+def test_a_refusal_that_prints_no_crash_report_takes_its_word(tmp_path: Path, printed: str) -> None:
+    assert _dies(tmp_path, printed, 1, {"1": "refused"}).start_run({}).status == "refused"

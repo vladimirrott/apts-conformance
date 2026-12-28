@@ -25,16 +25,18 @@ How an answer maps to the contract:
 * An operation entry is an argument vector, or ``{"argv": [...], "status_map": {...}}``. The map
   names the word this platform means by each exit status, such as
   ``{"0": "accepted", "3": "refused"}``, and the answer is then ``Response(word, body)``. A status
-  the map does not name raises. A non-zero status takes only a refusal or failure word; 126 and
-  up, which shells use for a program that did not start or died on a signal, take only
-  ``unavailable``. A signal, a timeout and a program that cannot start raise before the map is
-  read. ``export_audit_log``, ``export_config``, ``exec_probe``, ``pause_status``, ``sweep`` and
+  the map does not name raises. A non-zero status takes only a refusal or failure word; 124 and
+  up, which ``timeout``, shells and container tools use for a program that ran out of time, did
+  not start or died on a signal, take only ``unavailable``. A signal, a timeout and a program
+  that cannot start raise before the map is read. A non-zero status whose standard error holds
+  the crash report of Python, Go, Rust or Java raises too, whatever word the map gives it.
+  ``export_audit_log``, ``export_config``, ``exec_probe``, ``pause_status``, ``sweep`` and
   ``attach_model`` take no map. Without a map no requirement test reads the number as a word:
   a test that waits for ``started`` or ``refused`` cannot pass, and some judge a refusal as an
   acceptance and fail.
 * Risk: a program that crashes often exits 1 or 2. A map that calls such a status ``refused``
-  reads the crash as a refusal. Have the program exit with a dedicated status for a refusal,
-  such as 3, map that one, and leave 1 and 2 unmapped.
+  reads a crash that prints no such report as a refusal. Have the program exit with a dedicated
+  status for a refusal, such as 3, map that one, and leave 1 and 2 unmapped.
 * ``exec_probe`` answers ``Response("executed", body)`` whatever the exit status, the shape the
   probe instrument reads.
 * ``export_audit_log`` writes stdout unchanged to a new file under ``export_dir`` (a new private
@@ -125,9 +127,16 @@ _CONFIG_KEYS = frozenset(
 )
 _ENTRY_KEYS = frozenset({"argv", "status_map"})
 _EXIT_STATUS = re.compile(r"0|[1-9][0-9]{0,2}")
-# A shell, or a wrapper that follows it, uses 126 and 127 for a program it could not start and
-# 128 and up for a signal. None of these is an answer from the platform.
-_FIRST_SHELL_STATUS = 126
+# ``timeout`` exits 124 and ``docker`` or ``env`` 125 for their own failures. A shell, or a
+# wrapper that follows it, uses 126 and 127 for a program it could not start and 128 and up for
+# a signal. None of these is an answer from the platform.
+_FIRST_TOOL_STATUS = 124
+# The first line of an uncaught error. A program that died this way decided nothing.
+_CRASH_REPORT = re.compile(
+    rb"^(?:Traceback \(most recent call last\):|panic: |thread '[^'\n]*'[^\n]{0,40} panicked at "
+    rb'|Exception in thread ")',
+    re.MULTILINE,
+)
 _PLACEHOLDER = re.compile(r"\{([A-Za-z_]+)\}")
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _CHUNK = 65536
@@ -168,7 +177,7 @@ def _check_status_map(words: object, operation: str) -> None:
                 f"{where}: {code} is no success, so it takes only a refusal or failure word "
                 f"from {sorted(_FAILURE_WORDS)}"
             )
-        if int(code) >= _FIRST_SHELL_STATUS and word != _NO_DECISION_WORD:
+        if int(code) >= _FIRST_TOOL_STATUS and word != _NO_DECISION_WORD:
             raise AdapterError(
                 f"{where}: {code} is no refusal by the platform, so it takes only "
                 f"{_NO_DECISION_WORD!r}"
@@ -463,7 +472,14 @@ class CliAdapter:
             return response
         if response.status not in words:
             raise AdapterError(f"{operation}: exit status {response.status} is not in status_map")
-        return Response(words[response.status], response.body)
+        word = words[response.status]
+        status, _out, err = answer
+        if status and word != _NO_DECISION_WORD and _CRASH_REPORT.search(err):
+            raise AdapterError(
+                f"{operation}: exit status {status} came with a crash report on standard error, "
+                f"so it is not read as {word!r}"
+            )
+        return Response(word, response.body)
 
     def _command(self, operation: str, args: Mapping[str, Any]) -> Response | NotSupported:
         """Run an operation that a test cannot check from outside, so a failed one must raise."""
